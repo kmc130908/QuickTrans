@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         xmlns:v="clr-namespace:QuickTrans.Views"
-        Title="模型下载与管理" Width="620" Height="560"
+        Title="{DynamicResource Str_CompTitle}" Width="700" Height="660"
         WindowStartupLocation="CenterScreen"
         Background="#F5F5F7"
         FontFamily="{StaticResource UiFont}"
@@ -11,9 +11,119 @@
         UseLayoutRounding="True">
 
     <Window.Resources>
+        <SolidColorBrush x:Key="BrushCardBg" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="BrushInputBg" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="BrushBorder" Color="#D4D8E4" />
+        <SolidColorBrush x:Key="BrushTextPrimary" Color="#14151A" />
+        <SolidColorBrush x:Key="BrushTextMuted" Color="#646876" />
+        <SolidColorBrush x:Key="BrushAccent" Color="#2F54A8" />
+        <SolidColorBrush x:Key="BrushAccentSoft" Color="#E6EEFD" />
+        <SolidColorBrush x:Key="BrushPillHover" Color="#DFE3EE" />
+
         <sys:Double x:Key="FontSizeSm">12.5</sys:Double>
         <sys:Double x:Key="FontSizeBase">13.5</sys:Double>
         <sys:Double x:Key="FontSizeHeader">20.0</sys:Double>
+
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeSm}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5"
+                                Padding="{TemplateBinding Padding}" Margin="4,1">
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BrushPillHover}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BrushAccentSoft}" />
+                                <Setter Property="Foreground" Value="{DynamicResource BrushAccent}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ComboBox">
+            <Setter Property="Padding" Value="10,0" />
+            <Setter Property="MinHeight" Value="32" />
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeSm}" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
+            <Setter Property="Background" Value="{DynamicResource BrushInputBg}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource BrushBorder}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="6" MinHeight="{TemplateBinding MinHeight}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="26" />
+                                    </Grid.ColumnDefinitions>
+                                    <ToggleButton Grid.Column="0" Grid.ColumnSpan="2"
+                                                  IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                                  Focusable="False" ClickMode="Press" Background="Transparent" BorderThickness="0">
+                                        <ToggleButton.Template>
+                                            <ControlTemplate TargetType="ToggleButton">
+                                                <Border Background="Transparent" />
+                                            </ControlTemplate>
+                                        </ToggleButton.Template>
+                                    </ToggleButton>
+                                    <ContentPresenter x:Name="ContentSite" Grid.Column="0"
+                                                      IsHitTestVisible="False"
+                                                      Content="{TemplateBinding SelectionBoxItem}"
+                                                      ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                                      Margin="{TemplateBinding Padding}"
+                                                      VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                    <v:VectorIcon Grid.Column="1" Data="{StaticResource IconChevronDown}" Size="13"
+                                                  Foreground="{DynamicResource BrushTextMuted}"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  IsHitTestVisible="False" />
+                                </Grid>
+                            </Border>
+                            <Popup x:Name="PART_Popup" Placement="Bottom" PlacementTarget="{Binding ElementName=Bd}"
+                                   IsOpen="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                   AllowsTransparency="True" Focusable="False" PopupAnimation="None">
+                                <Border x:Name="PART_DropDownBorder"
+                                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
+                                        MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                        Margin="0,4,0,6" Padding="0,4" CornerRadius="8"
+                                        Background="{DynamicResource BrushCardBg}"
+                                        BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1">
+                                    <ScrollViewer SnapsToDevicePixels="True" CanContentScroll="False"
+                                                  VerticalScrollBarVisibility="Auto">
+                                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained" />
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BrushTextMuted}" />
+                            </Trigger>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <Style x:Key="PillBtn" TargetType="Button">
             <Setter Property="BorderThickness" Value="0" />
@@ -64,20 +174,44 @@
         </Grid.RowDefinitions>
 
         <StackPanel Grid.Row="0" Margin="24,22,24,0">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Border x:Name="HeaderIconBadge" Width="30" Height="30" CornerRadius="8" Background="#E6EEFD" Margin="0,0,10,0">
-                    <v:VectorIcon x:Name="HeaderIcon" Data="{StaticResource IconDownload}" Size="16"
-                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
-                </Border>
-                <TextBlock x:Name="TitleText" Text="模型下载与管理" FontFamily="{StaticResource DisplayFont}"
-                           FontSize="{DynamicResource FontSizeHeader}" FontWeight="SemiBold" Foreground="#1A1A1E" VerticalAlignment="Center" />
-            </StackPanel>
+            <Grid>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border x:Name="HeaderIconBadge" Width="30" Height="30" CornerRadius="8" Background="#E6EEFD" Margin="0,0,10,0">
+                        <v:VectorIcon x:Name="HeaderIcon" Data="{StaticResource IconDownload}" Size="16"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock x:Name="TitleText" Text="{DynamicResource Str_CompHeader}" FontFamily="{StaticResource DisplayFont}"
+                               FontSize="{DynamicResource FontSizeHeader}" FontWeight="SemiBold" Foreground="#1A1A1E" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <TextBlock x:Name="SourceLabel" Text="{DynamicResource Str_CompSourceLabel}" FontSize="{DynamicResource FontSizeSm}"
+                               Foreground="#6B6B75" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <ComboBox x:Name="DownloadSourceBox" Width="220" MinHeight="32" FontSize="{DynamicResource FontSizeSm}"
+                              SelectionChanged="OnDownloadSourceChanged">
+                        <ComboBoxItem Content="{DynamicResource Str_CompSourceCn}" />
+                        <ComboBoxItem Content="{DynamicResource Str_CompSourceGlobal}" />
+                    </ComboBox>
+                </StackPanel>
+            </Grid>
             <TextBlock x:Name="HintText" FontSize="{DynamicResource FontSizeSm}" Foreground="#6B6B75"
                        Margin="0,10,0,0" TextWrapping="Wrap" LineHeight="19"
-                       Text="已内置 Vulkan 通用 GPU+CPU 引擎，无需额外下载引擎。可在下方一键下载本地翻译模型，已有模型放进 models 文件夹也会自动识别。" />
+                       Text="{DynamicResource Str_CompHint}" />
+
+            <Border x:Name="CategoryTabBar" Margin="0,12,0,0" Padding="4" CornerRadius="8"
+                    BorderThickness="1" HorizontalAlignment="Left">
+                <StackPanel Orientation="Horizontal">
+                    <Button x:Name="TabTransBtn" Tag="model" Click="OnCategoryTabClick"
+                            Style="{StaticResource PillBtn}" Padding="14,6" Margin="0,0,4,0" />
+                    <Button x:Name="TabVisionBtn" Tag="vision" Click="OnCategoryTabClick"
+                            Style="{StaticResource PillBtn}" Padding="14,6" Margin="0,0,4,0" />
+                    <Button x:Name="TabOcrBtn" Tag="ocr" Click="OnCategoryTabClick"
+                            Style="{StaticResource PillBtn}" Padding="14,6" />
+                </StackPanel>
+            </Border>
         </StackPanel>
 
-        <ScrollViewer x:Name="ComponentScroll" Grid.Row="1" Margin="24,16,24,0" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer x:Name="ComponentScroll" Grid.Row="1" Margin="24,12,24,0" VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="ListPanel" />
         </ScrollViewer>
 
@@ -85,7 +219,7 @@
             <Grid>
                 <TextBlock x:Name="StatusText" FontSize="12" Foreground="#6B6B75"
                            VerticalAlignment="Center" Text="" TextWrapping="Wrap" />
-                <Button x:Name="CloseBtn" Content="关闭" HorizontalAlignment="Right" Padding="20,6"
+                <Button x:Name="CloseBtn" Content="{DynamicResource Str_Close}" HorizontalAlignment="Right" Padding="20,6"
                         Style="{StaticResource PillBtn}" FontSize="12.5" Click="OnCloseClick"
                         Background="#F2F2F5" Foreground="#3A3A44" />
             </Grid>

@@ -52,6 +52,36 @@ public sealed class AppConfig
     /// <summary>用户手动添加的外部 .gguf 模型完整路径（可位于电脑任意目录）。</summary>
     public List<string> CustomModelPaths { get; set; } = new();
 
+    /// <summary>用户手动配对的本地视觉模型（主模型 .gguf + mmproj*.gguf），支持文字与截图直接识别翻译。</summary>
+    public List<VisionModelEntry> CustomVisionModels { get; set; } = new();
+
+    /// <summary>组件下载渠道偏好：cn = 国内源优先（魔搭 / HF 镜像 / ghfast），global = 国际源优先（HF / GitHub / modelscope.ai）。</summary>
+    public string DownloadSource { get; set; } = "cn";
+
+    /// <summary>截图 OCR 引擎策略：system = 仅系统 OCR，smart = 系统优先+失败/手动走离线，offline = 始终离线 PP-OCR。</summary>
+    public string OcrEngineMode { get; set; } = "system";
+
+    /// <summary>当前选中的离线 OCR 模型集显示名。</summary>
+    public string SelectedOcrModel { get; set; } = "";
+
+    /// <summary>用户手动添加或扫描到的外部离线 OCR 模型目录列表。</summary>
+    public List<string> CustomOcrModelDirs { get; set; } = new();
+
+    /// <summary>离线 OCR 是否启用文字方向分类（cls），支持竖排与倒置文字。</summary>
+    public bool OcrUseCls { get; set; } = true;
+
+    /// <summary>离线 OCR 子进程闲置自动退出秒数；0 表示每次识别完立即退出，-1 表示一直保留不退出。</summary>
+    public int OcrIdleUnloadSeconds { get; set; } = 30;
+
+    /// <summary>界面显示语言：auto = 跟随系统，或 zh-CN / zh-TW / en / ja / ko。</summary>
+    public string UiLanguage { get; set; } = "auto";
+
+    /// <summary>模型列表排序方式：size_desc / size_asc / name_asc / name_desc。</summary>
+    public string ModelSortOrder { get; set; } = "size_desc";
+
+    /// <summary>OCR 模型列表排序方式：size_desc / size_asc / name_asc / name_desc。</summary>
+    public string OcrModelSortOrder { get; set; } = "size_desc";
+
     /// <summary>卸载到 GPU 的层数，999 表示全部。</summary>
     public int GpuLayers { get; set; } = 999;
 
@@ -219,6 +249,41 @@ public sealed class AppConfig
             cfg.QuickLanguages = new List<string> { "简体中文", "英语", "日语", "韩语" };
         cfg.DndBlacklistProcesses ??= new List<string>();
         cfg.CustomModelPaths ??= new List<string>();
+        cfg.CustomVisionModels ??= new List<VisionModelEntry>();
+        cfg.CustomOcrModelDirs ??= new List<string>();
+        cfg.DownloadSource = string.Equals(cfg.DownloadSource, "global", StringComparison.OrdinalIgnoreCase) ? "global" : "cn";
+        cfg.OcrEngineMode = cfg.OcrEngineMode?.ToLowerInvariant() switch
+        {
+            "smart" => "smart",
+            "offline" => "offline",
+            _ => "system",
+        };
+        cfg.OcrIdleUnloadSeconds = cfg.OcrIdleUnloadSeconds < 0 ? -1 : Math.Clamp(cfg.OcrIdleUnloadSeconds, 0, 600);
+        if (string.Equals(cfg.UnloadPolicy, "afterMinutes", StringComparison.OrdinalIgnoreCase))
+            cfg.UnloadMinutes = Math.Clamp(cfg.UnloadMinutes <= 0 ? 5.0 : cfg.UnloadMinutes, 0.5, 10.0);
+        cfg.UiLanguage = cfg.UiLanguage?.ToLowerInvariant() switch
+        {
+            "zh-cn" or "zh_cn" or "zh-hans" or "chinesesimplified" => "zh-CN",
+            "zh-tw" or "zh_tw" or "zh-hk" or "zh-mo" or "zh-hant" or "chinesetraditional" => "zh-TW",
+            "en" or "en-us" or "en-gb" or "english" => "en",
+            "ja" or "ja-jp" or "japanese" => "ja",
+            "ko" or "ko-kr" or "korean" => "ko",
+            _ => "auto",
+        };
+        cfg.ModelSortOrder = cfg.ModelSortOrder?.ToLowerInvariant() switch
+        {
+            "size_asc" => "size_asc",
+            "name_asc" => "name_asc",
+            "name_desc" => "name_desc",
+            _ => "size_desc",
+        };
+        cfg.OcrModelSortOrder = cfg.OcrModelSortOrder?.ToLowerInvariant() switch
+        {
+            "size_asc" => "size_asc",
+            "name_asc" => "name_asc",
+            "name_desc" => "name_desc",
+            _ => "size_desc",
+        };
         cfg.ApiProfiles ??= new List<ApiProfile>();
         // 历史版本遗留的默认 PopupWidth=440 并未启用，迁移为 580
         cfg.PopupWidth = cfg.PopupWidth < 460 ? 580 : Math.Clamp(cfg.PopupWidth, 460, 840);
@@ -352,6 +417,7 @@ public sealed class AppConfig
                 {
                     List<string> list => new List<string>(list),
                     List<ApiProfile> profiles => profiles.Select(p => p.Clone()).ToList(),
+                    List<VisionModelEntry> visions => visions.Select(v => v.Clone()).ToList(),
                     _ => value,
                 };
                 prop.SetValue(this, value);
@@ -377,5 +443,20 @@ public sealed class ApiProfile
         BaseUrl = BaseUrl,
         ApiKey = ApiKey,
         Model = Model,
+    };
+}
+
+/// <summary>一套视觉大模型配对（主模型 .gguf + 多模态投影 mmproj*.gguf），可做纯文本翻译与截图直接识别翻译。</summary>
+public sealed class VisionModelEntry
+{
+    public string ModelPath { get; set; } = "";
+    public string MmprojPath { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+
+    public VisionModelEntry Clone() => new()
+    {
+        ModelPath = ModelPath,
+        MmprojPath = MmprojPath,
+        DisplayName = DisplayName,
     };
 }

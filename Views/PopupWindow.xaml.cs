@@ -130,9 +130,12 @@ public partial class PopupWindow : Window
     private readonly DispatcherTimer _foregroundCheckTimer;
     private readonly DispatcherTimer _timedCloseTimer;
     private bool _hasResult;
+    private bool _isInferring;
+    private bool _isSpeaking;
     private bool _closed;
     private bool _positioned;
     private bool _inputMode;
+    private bool _editingSource;
     private bool _pinned;
 
     /// <summary>取字来源窗口句柄：前台窗口切走它就启动自动关闭倒计时。</summary>
@@ -151,8 +154,10 @@ public partial class PopupWindow : Window
 
     private bool _userMoved;
     private bool _dragging;
+    private bool _dragMoved;
     private POINT _dragStartMouse;
     private RECT _dragStartWin;
+    private long _sourceAttachTick;
 
     /// <summary>选中文字的屏幕矩形，有值就贴着它显示，否则跟随鼠标。</summary>
     private Int32Rect? _anchorRect;
@@ -176,6 +181,9 @@ public partial class PopupWindow : Window
     /// <summary>手动输入模式下按了回车。</summary>
     public event Action<string>? ManualTextSubmitted;
 
+    /// <summary>用户在浮窗内直接修改原文后提交重译。</summary>
+    public event Action<string>? SourceEditSubmitted;
+
     /// <summary>点了截图按钮。</summary>
     public event Action? OcrRequested;
 
@@ -193,6 +201,9 @@ public partial class PopupWindow : Window
 
     /// <summary>用户点了顶部历史图标。</summary>
     public event Action? HistoryRequested;
+
+    /// <summary>用户点击「高精度重识」，请求用离线 PP-OCRv5 重新识别本次截图。</summary>
+    public event Action? HighPrecisionOcrRequested;
 
     /// <summary>当前译文文本，供朗读使用。</summary>
     public string CurrentResult => ResultText.Text;
@@ -228,20 +239,20 @@ public partial class PopupWindow : Window
         {
             _autoCloseTimer.Stop();
 
-            // 用户关掉了自动消失或已钉住：计时到点也不关
-            if (!AutoCloseEnabled || _pinned) return;
-            if (_inputMode) return;
+            // 用户关掉了自动消失或已钉住/正在朗读：计时到点也不关
+            if (!AutoCloseEnabled || _pinned || _isSpeaking) return;
+            if (_inputMode || _editingSource) return;
             // 鼠标悬停暂停：按设置决定，勾选才暂停
             if (IsMouseOver && AutoClosePauseOnHover) return;
             Close();
         };
 
-        // 前台窗口检测：每 300ms 看前台窗口是否还是取字来源窗口。
-        // 只有切到别的窗口（前台离开来源窗口）才启动自动关闭倒计时。
+        // 前台窗口检测：每 150ms 看前台窗口是否还是取字来源窗口。
+        // 只有切到别的窗口（前台离开来源窗口）才启动自动关闭倒计时（0 秒切走响应更跟手）。
         // 继续操作来源窗口（滚动/点击）不算失焦，浮窗一直保留。
         _foregroundCheckTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(300),
+            Interval = TimeSpan.FromMilliseconds(150),
         };
         _foregroundCheckTimer.Tick += (_, _) => CheckForeground();
         _foregroundCheckTimer.Start();
@@ -255,8 +266,8 @@ public partial class PopupWindow : Window
         _timedCloseTimer.Tick += (_, _) =>
         {
             _timedCloseTimer.Stop();
-            if (!TimedCloseEnabled || _pinned) return;
-            if (_inputMode) return;
+            if (!TimedCloseEnabled || _pinned || _isInferring || _isSpeaking) return;
+            if (_inputMode || _editingSource) return;
             Close();
         };
 
@@ -349,6 +360,17 @@ public partial class PopupWindow : Window
     {
         if (e.ChangedButton != MouseButton.Left || e.LeftButton != MouseButtonState.Pressed) return;
         if (!IsLeftMousePhysicallyDown()) return;
+
+        // 双击原文区直接进入就地编辑，避免先被识别成拖动窗口
+        if (e.ClickCount >= 2
+            && SourceEditButton.Visibility == Visibility.Visible
+            && IsDescendantOf(e.OriginalSource as DependencyObject, SourceScroll))
+        {
+            e.Handled = true;
+            BeginSourceEdit();
+            return;
+        }
+
         if (IsInteractive(e.OriginalSource as DependencyObject)) return;
 
         var hwnd = new WindowInteropHelper(this).Handle;
@@ -357,8 +379,7 @@ public partial class PopupWindow : Window
 
         App.Log($"drag start: src={e.OriginalSource?.GetType().Name}");
         _dragging = true;
-        _userMoved = true;
-        Cursor = Cursors.SizeAll;
+        _dragMoved = false;
         CaptureMouse();
         e.Handled = true;
     }
@@ -379,9 +400,18 @@ public partial class PopupWindow : Window
             return;
         }
 
-        var x = _dragStartWin.Left + (cur.X - _dragStartMouse.X);
-        var y = _dragStartWin.Top + (cur.Y - _dragStartMouse.Y);
-        SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        var dx = cur.X - _dragStartMouse.X;
+        var dy = cur.Y - _dragStartMouse.Y;
+        if (!_dragMoved)
+        {
+            if (Math.Abs(dx) < 3 && Math.Abs(dy) < 3) return;
+            _dragMoved = true;
+            _userMoved = true;
+            Cursor = Cursors.SizeAll;
+        }
+
+        SetWindowPos(hwnd, IntPtr.Zero, _dragStartWin.Left + dx, _dragStartWin.Top + dy, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     private void OnDragEnd(object sender, MouseButtonEventArgs e)
@@ -394,9 +424,30 @@ public partial class PopupWindow : Window
     {
         if (!_dragging) return;
         _dragging = false;
+        _dragMoved = false;
         if (IsMouseCaptured) ReleaseMouseCapture();
         Cursor = Cursors.Arrow;
         FlushPending(force: true);
+    }
+
+    private static bool IsDescendantOf(DependencyObject? node, DependencyObject target)
+    {
+        var guard = 0;
+        while (node != null && guard++ < 48)
+        {
+            if (ReferenceEquals(node, target)) return true;
+            try
+            {
+                node = node is Visual
+                    ? VisualTreeHelper.GetParent(node)
+                    : LogicalTreeHelper.GetParent(node);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return false;
     }
 
     /// <summary>点到按钮、输入框、滚动条时不算拖动。</summary>
@@ -458,6 +509,12 @@ public partial class PopupWindow : Window
             if (code < 0)
             {
                 var cfg = QuickTrans.Models.AppConfig.Load();
+                QuickTrans.Services.I18n.Apply(cfg.UiLanguage, Resources);
+                AutoCloseEnabled = cfg.PopupAutoClose;
+                AutoCloseSeconds = cfg.PopupAutoCloseSeconds;
+                AutoClosePauseOnHover = cfg.PopupAutoClosePauseOnHover;
+                TimedCloseEnabled = cfg.PopupTimedCloseEnabled;
+                TimedCloseSeconds = cfg.PopupTimedCloseSeconds;
                 ApplyTheme(cfg.Theme, cfg.PopupOpacity);
                 ApplyLayoutAndFont(cfg);
                 ApplyTtsVisibility(cfg.TtsEnabled);
@@ -485,10 +542,12 @@ public partial class PopupWindow : Window
         return IntPtr.Zero;
     }
 
-    /// <summary>记录取字来源窗口句柄，前台窗口切走它才启动自动关闭。</summary>
+    /// <summary>记录取字来源窗口句柄，前台窗口切走它才启动自动关闭倒计时。</summary>
     public void SetSourceWindow(IntPtr sourceHwnd)
     {
         _sourceHwnd = sourceHwnd;
+        _lostFocusOnce = false;
+        _sourceAttachTick = Environment.TickCount64 + 450;
         App.Log($"source window set: {sourceHwnd}");
     }
 
@@ -531,7 +590,7 @@ public partial class PopupWindow : Window
         else if (_settingsHwnd == IntPtr.Zero && _historyHwnd == IntPtr.Zero)
         {
             _auxOpeningUntilTick = 0;
-            if (!_inputMode) SetNoActivate(true);
+            if (!_inputMode && !_editingSource) SetNoActivate(true);
             Topmost = true;
             ResumeStreaming();
         }
@@ -543,7 +602,7 @@ public partial class PopupWindow : Window
     /// </summary>
     public void StartTimedClose()
     {
-        if (!TimedCloseEnabled) return;
+        if (!TimedCloseEnabled || _isInferring || _isSpeaking) return;
 
         _timedCloseTimer.Interval = TimeSpan.FromSeconds(Math.Max(1, TimedCloseSeconds));
         _timedCloseTimer.Stop();
@@ -560,8 +619,8 @@ public partial class PopupWindow : Window
 
     private void CheckForeground()
     {
-        // 手动输入模式或已钉住浮窗不自动关闭
-        if (_inputMode || _pinned)
+        // 手动输入、原文编辑、已钉住或正在朗读时浮窗不自动关闭
+        if (_inputMode || _editingSource || _pinned || _isSpeaking)
         {
             _autoCloseTimer.Stop();
             _lostFocusOnce = false;
@@ -575,6 +634,9 @@ public partial class PopupWindow : Window
             _lostFocusOnce = false;
             return;
         }
+
+        if (Environment.TickCount64 < _sourceAttachTick)
+            return;
 
         // 来源窗口已经不存在（被关闭）→ 立即关浮窗
         if (!IsWindow(_sourceHwnd))
@@ -665,6 +727,8 @@ public partial class PopupWindow : Window
         RootBorder.Background = QuickTrans.Services.ThemeManager.Brush(alpha, t.CardBg);
         RootBorder.BorderBrush = QuickTrans.Services.ThemeManager.Brush(t.Border);
 
+        QuickTrans.Services.ThemeManager.ApplyPopupSurfaceBrushes(Resources, t);
+
         EngineBadge.Background = QuickTrans.Services.ThemeManager.Brush(t.AccentSoftBg);
         EngineText.Foreground = QuickTrans.Services.ThemeManager.Brush(t.Accent);
         StatusText.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextMuted);
@@ -685,10 +749,18 @@ public partial class PopupWindow : Window
         SourcePanel.Background = QuickTrans.Services.ThemeManager.Brush(panelAlpha, t.SubPanelBg);
         SourceAccentBar.Background = QuickTrans.Services.ThemeManager.Brush(t.Accent);
         SourceText.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextSecondary);
+        ReOcrButton.Background = QuickTrans.Services.ThemeManager.Brush(t.AccentSoftBg);
+        ReOcrButton.Foreground = QuickTrans.Services.ThemeManager.Brush(t.Accent);
+        SourceCopyButton.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
+        SourceCopyButton.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextPrimary);
+        SourceEditButton.Background = QuickTrans.Services.ThemeManager.Brush(t.AccentSoftBg);
+        SourceEditButton.Foreground = QuickTrans.Services.ThemeManager.Brush(t.Accent);
 
         InputPanel.Background = QuickTrans.Services.ThemeManager.Brush(panelAlpha, t.SubPanelBg);
         InputBox.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextPrimary);
         InputBox.CaretBrush = QuickTrans.Services.ThemeManager.Brush(t.TextPrimary);
+        InputCancelButton.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
+        InputCancelButton.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextSecondary);
         InputSubmitButton.Background = QuickTrans.Services.ThemeManager.Brush(t.Accent);
 
         ModePanel.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
@@ -735,7 +807,12 @@ public partial class PopupWindow : Window
         OcrBtnTitle.FontSize = Math.Round(12.5 * s, 1);
         SourceText.FontSize = Math.Round(13.5 * s, 1);
         SourceText.LineHeight = Math.Round(21.0 * s, 1);
+        ReOcrLabel.FontSize = Math.Round(11.5 * s, 1);
+        SourceCopyLabel.FontSize = Math.Round(11.5 * s, 1);
+        SourceEditLabel.FontSize = Math.Round(11.5 * s, 1);
         InputBox.FontSize = Math.Round(14.5 * s, 1);
+        InputSubmitTitle.FontSize = Math.Round(12.5 * s, 1);
+        InputCancelButton.FontSize = Math.Round(12.0 * s, 1);
 
         var modeSize = Math.Round(12.0 * s, 1);
         ModeTranslateBtn.FontSize = modeSize;
@@ -807,7 +884,7 @@ public partial class PopupWindow : Window
                 Margin = new Thickness(0, 2, 5, 2),
                 Background = isActive ? ActiveLangBg : IdleLangBg,
                 Foreground = isActive ? ActiveLangFg : IdleLangFg,
-                ToolTip = "翻译为" + lang,
+                ToolTip = QuickTrans.Services.I18n.Format("Str_PopupTranslateToTip", QuickTrans.Services.I18n.LangDisplayName(lang)),
             };
             btn.Click += (_, _) => LanguageRequested?.Invoke(lang);
             LangPanel.Children.Add(btn);
@@ -822,7 +899,7 @@ public partial class PopupWindow : Window
             Margin = new Thickness(0, 2, 0, 2),
             Background = IdleLangBg,
             Foreground = IdleLangFg,
-            ToolTip = "增删浮窗上显示的语言",
+            ToolTip = QuickTrans.Services.I18n.T("Str_PopupLangManageTip"),
         };
         edit.Click += (_, _) => ToggleLanguageEditor();
         LangPanel.Children.Add(edit);
@@ -852,7 +929,7 @@ public partial class PopupWindow : Window
             var enabled = _editingLanguages.Contains(lang);
             var btn = new Button
             {
-                Content = (enabled ? "✓ " : "") + lang,
+                Content = (enabled ? "✓ " : "") + QuickTrans.Services.I18n.LangDisplayName(lang),
                 Style = pillStyle,
                 Tag = lang,
                 FontSize = 11.5,
@@ -899,36 +976,43 @@ public partial class PopupWindow : Window
         QuickLanguagesChanged?.Invoke(_languages.ToList());
     }
 
-    private static string ShortLabel(string lang) => lang switch
-    {
-        "简体中文" => "中",
-        "繁体中文" or "繁體中文" => "繁",
-        "英语" => "英",
-        "日语" => "日",
-        "韩语" => "韩",
-        "法语" => "法",
-        "德语" => "德",
-        "西班牙语" => "西",
-        "俄语" => "俄",
-        _ => lang.Length > 2 ? lang[..2] : lang,
-    };
+    private static string ShortLabel(string lang) => QuickTrans.Services.I18n.LangShortLabel(lang);
 
     public void ShowSource(string source, string engineLabel)
     {
         _inputMode = false;
+        _editingSource = false;
         SourcePanel.Visibility = Visibility.Visible;
         InputPanel.Visibility = Visibility.Collapsed;
+        InputCancelButton.Visibility = Visibility.Collapsed;
+        InputSubmitTitle.Text = QuickTrans.Services.I18n.T("Str_PopupSubmitTranslate");
+        InputSubmitHint.Text = "Ctrl+Enter";
         SourceText.Text = source;
+        var showSourceActions = !string.IsNullOrWhiteSpace(source) && !string.Equals(engineLabel, "OCR", StringComparison.Ordinal);
+        SourceEditButton.Visibility = showSourceActions ? Visibility.Visible : Visibility.Collapsed;
+        SourceCopyButton.Visibility = showSourceActions ? Visibility.Visible : Visibility.Collapsed;
         _sourceScroll?.JumpToTop();
         _resultScroll?.JumpToTop();
         EngineText.Text = engineLabel;
         ResultText.Text = "";
         ResultText.Foreground = QuickTrans.Services.ThemeManager.Brush(_theme.TextPrimary);
-        StatusText.Text = "翻译中…";
+        StatusText.Text = QuickTrans.Services.I18n.T("Str_PopupTranslating");
         FooterPanel.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Collapsed;
         ReplaceButton.Visibility = Visibility.Collapsed;
         _hasResult = false;
+        _isInferring = true;
+        _timedCloseTimer.Stop();
+    }
+
+    /// <summary>单次视觉请求流式识别过程中更新原文框，不重置当前结果区。</summary>
+    public void UpdateStreamSource(string source, bool revealEditButton = false)
+    {
+        if (_closed || _inputMode || _editingSource) return;
+        SourceText.Text = source;
+        var showSourceActions = revealEditButton && !string.IsNullOrWhiteSpace(source);
+        SourceEditButton.Visibility = showSourceActions ? Visibility.Visible : Visibility.Collapsed;
+        SourceCopyButton.Visibility = showSourceActions ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>手动输入模式的翻译：输入框保持可见，用户改完可以再提交。</summary>
@@ -940,26 +1024,39 @@ public partial class PopupWindow : Window
         EngineText.Text = engineLabel;
         ResultText.Text = "";
         ResultText.Foreground = QuickTrans.Services.ThemeManager.Brush(_theme.TextPrimary);
-        StatusText.Text = $"翻译为 {targetLabel} …";
+        StatusText.Text = QuickTrans.Services.I18n.Format("Str_StatusTranslatingTo", targetLabel);
         FooterPanel.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Collapsed;
         _hasResult = false;
+        _isInferring = true;
+        _timedCloseTimer.Stop();
     }
 
     /// <summary>切到手动输入模式：拿掉 NOACTIVATE，允许用户直接打字。</summary>
     public void EnterInputMode(string hint)
     {
         _inputMode = true;
+        _editingSource = false;
+        _isInferring = false;
         _autoCloseTimer.Stop();
+        _timedCloseTimer.Stop();
 
         SourcePanel.Visibility = Visibility.Collapsed;
         InputPanel.Visibility = Visibility.Visible;
+        InputCancelButton.Visibility = Visibility.Collapsed;
+        InputSubmitTitle.Text = QuickTrans.Services.I18n.T("Str_PopupSubmitTranslate");
+        InputSubmitHint.Text = "Ctrl+Enter";
         // 输入模式下也把语言行露出来，打字前就能选目标语言
         FooterPanel.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Collapsed;
         ResultText.Text = "";
         StatusText.Text = hint;
 
+        ActivateInputFocus();
+    }
+
+    private void ActivateInputFocus()
+    {
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
         {
@@ -985,6 +1082,81 @@ public partial class PopupWindow : Window
         }), DispatcherPriority.Input);
     }
 
+    private void OnReOcrClick(object sender, RoutedEventArgs e)
+    {
+        ReOcrButton.IsEnabled = false;
+        HighPrecisionOcrRequested?.Invoke();
+    }
+
+    public void SetReOcrAvailable(bool available)
+    {
+        ReOcrButton.IsEnabled = available;
+        ReOcrButton.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnSourceEditClick(object sender, RoutedEventArgs e) => BeginSourceEdit();
+
+    private void OnSourceMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2 && SourceEditButton.Visibility == Visibility.Visible)
+        {
+            e.Handled = true;
+            BeginSourceEdit();
+        }
+    }
+
+    /// <summary>就地展开输入框修改当前原文（OCR 误识别或划词偏了时无需重选），改完回车即重译。</summary>
+    public void BeginSourceEdit()
+    {
+        if (_inputMode || _editingSource) return;
+        if (string.IsNullOrWhiteSpace(SourceText.Text)) return;
+
+        EndDrag();
+        _editingSource = true;
+        _autoCloseTimer.Stop();
+        _timedCloseTimer.Stop();
+
+        InputBox.Text = SourceText.Text;
+        InputSubmitTitle.Text = QuickTrans.Services.I18n.T("Str_PopupSubmitRetranslate");
+        InputSubmitHint.Text = "Enter";
+        InputCancelButton.Visibility = Visibility.Visible;
+
+        SourcePanel.Visibility = Visibility.Collapsed;
+        InputPanel.Visibility = Visibility.Visible;
+        ActivateInputFocus();
+    }
+
+    /// <summary>退出就地原文编辑状态并恢复 NOACTIVATE。</summary>
+    public void EndSourceEdit()
+    {
+        if (!_editingSource) return;
+        _editingSource = false;
+
+        InputCancelButton.Visibility = Visibility.Collapsed;
+        InputSubmitTitle.Text = QuickTrans.Services.I18n.T("Str_PopupSubmitTranslate");
+        InputSubmitHint.Text = "Ctrl+Enter";
+        InputPanel.Visibility = Visibility.Collapsed;
+        SourcePanel.Visibility = Visibility.Visible;
+
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            var wasForeground = GetForegroundWindow() == hwnd;
+            var ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+            SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+            if (wasForeground && _sourceHwnd != IntPtr.Zero && IsWindow(_sourceHwnd))
+            {
+                _sourceAttachTick = Environment.TickCount64 + 250;
+                SetForegroundWindow(_sourceHwnd);
+            }
+        }
+
+        if (_hasResult && TimedCloseEnabled && !_pinned && !_inputMode)
+            StartTimedClose();
+    }
+
+    private void OnInputCancelClick(object sender, RoutedEventArgs e) => EndSourceEdit();
+
     public bool IsInputMode => _inputMode;
 
     public void LeaveInputMode()
@@ -997,8 +1169,14 @@ public partial class PopupWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
         {
+            var wasForeground = GetForegroundWindow() == hwnd;
             var ex = GetWindowLong(hwnd, GWL_EXSTYLE);
             SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+            if (wasForeground && _sourceHwnd != IntPtr.Zero && IsWindow(_sourceHwnd))
+            {
+                _sourceAttachTick = Environment.TickCount64 + 250;
+                SetForegroundWindow(_sourceHwnd);
+            }
         }
     }
 
@@ -1007,11 +1185,13 @@ public partial class PopupWindow : Window
         ResultText.Text = "";
         _resultScroll?.JumpToTop();
         ResultText.Foreground = QuickTrans.Services.ThemeManager.Brush(_theme.TextPrimary);
-        StatusText.Text = $"翻译为 {targetLabel} …";
+        StatusText.Text = QuickTrans.Services.I18n.Format("Str_StatusTranslatingTo", targetLabel);
         FooterPanel.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Collapsed;
         ReplaceButton.Visibility = Visibility.Collapsed;
         _hasResult = false;
+        _isInferring = true;
+        _timedCloseTimer.Stop();
         if (!_inputMode) _autoCloseTimer.Stop();
     }
 
@@ -1079,6 +1259,8 @@ public partial class PopupWindow : Window
     public void StartStreaming()
     {
         if (_closed) return;   // 已关闭的浮窗不能再建渲染定时器，否则又会挂在 Dispatcher 上漏掉
+        _isInferring = true;
+        _timedCloseTimer.Stop();
         if (_renderTimer == null)
         {
             _renderTimer = new System.Windows.Threading.DispatcherTimer
@@ -1138,8 +1320,9 @@ public partial class PopupWindow : Window
             ResultScroll.ScrollToEnd();
     }
 
-    public void Finish()
+    public void Finish(bool isDict = false)
     {
+        _isInferring = false;
         // 翻译完成后才启动定时自动关闭（如果开启了）
         StartTimedClose();
 
@@ -1156,12 +1339,73 @@ public partial class PopupWindow : Window
             if (string.IsNullOrWhiteSpace(cleaned)) _hasResult = false;
         }
 
-        StatusText.Text = _hasResult ? $"完成 · {ResultText.Text.Length} 字" : "没有返回内容";
+        var sourceForCount = _inputMode ? (InputBox.Text ?? "") : (SourceText.Text ?? "");
+        StatusText.Text = _hasResult
+            ? FormatCompletionStatus(sourceForCount, ResultText.Text, _currentMode, isDict)
+            : QuickTrans.Services.I18n.T("Str_PopupEmptyResult");
         CopyButton.Visibility = _hasResult ? Visibility.Visible : Visibility.Collapsed;
         // 只有从外部窗口划词而来且已有译文时，才露出「替换」按钮
         ReplaceButton.Visibility = (_hasResult && !_inputMode && _sourceHwnd != IntPtr.Zero)
             ? Visibility.Visible
             : Visibility.Collapsed;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex WordTokenRegex =
+        new(@"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// 分开统计原文与结果长度（按语言智能区分中文字符数 / 英文词数，不计空格与标点）；
+    /// 单词词典模式不计音标/例句冗余，仅提示词典条目与原文词量。
+    /// </summary>
+    public static string FormatCompletionStatus(string source, string result, string mode, bool isDict)
+    {
+        var srcLabel = FormatUnitCount(source);
+        if (isDict)
+            return string.IsNullOrEmpty(srcLabel)
+                ? QuickTrans.Services.I18n.T("Str_PopupDictHeader")
+                : QuickTrans.Services.I18n.Format("Str_PopupDictSrc", srcLabel);
+
+        var resKind = string.Equals(mode, "polish", StringComparison.OrdinalIgnoreCase)
+            ? QuickTrans.Services.I18n.T("Str_PopupKindPolish")
+            : string.Equals(mode, "explain", StringComparison.OrdinalIgnoreCase)
+                ? QuickTrans.Services.I18n.T("Str_PopupKindExplain")
+                : QuickTrans.Services.I18n.T("Str_PopupKindTrans");
+        var resLabel = FormatUnitCount(result);
+
+        if (string.IsNullOrEmpty(srcLabel))
+            return string.IsNullOrEmpty(resLabel)
+                ? QuickTrans.Services.I18n.T("Str_PopupDone")
+                : QuickTrans.Services.I18n.Format("Str_PopupDoneSingle", resKind, resLabel);
+        if (string.IsNullOrEmpty(resLabel))
+            return QuickTrans.Services.I18n.Format("Str_PopupDoneSrcOnly", srcLabel);
+        return QuickTrans.Services.I18n.Format("Str_PopupDonePair", srcLabel, resKind, resLabel);
+    }
+
+    private static string FormatUnitCount(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+
+        var cjk = 0;
+        var nonWs = 0;
+        foreach (var ch in text)
+        {
+            if (char.IsWhiteSpace(ch)) continue;
+            nonWs++;
+            if ((ch >= '\u4E00' && ch <= '\u9FFF')
+                || (ch >= '\u3400' && ch <= '\u4DBF')
+                || (ch >= '\u3040' && ch <= '\u30FF')
+                || (ch >= '\uAC00' && ch <= '\uD7AF'))
+            {
+                cjk++;
+            }
+        }
+
+        if (nonWs == 0) return "";
+        var words = WordTokenRegex.Matches(text).Count;
+
+        if (cjk > 0) return QuickTrans.Services.I18n.Format("Str_UnitCjk", cjk + words);
+        if (words > 0) return QuickTrans.Services.I18n.Format("Str_UnitWords", words);
+        return QuickTrans.Services.I18n.Format("Str_UnitChars", nonWs);
     }
 
     /// <summary>去掉模型在译文前附加的常见套话。</summary>
@@ -1198,19 +1442,38 @@ public partial class PopupWindow : Window
 
     public void ShowError(string message)
     {
+        _isInferring = false;
         ResultText.Text = message;
         ResultText.Foreground = _theme.IsDark
             ? QuickTrans.Services.ThemeManager.Brush(Color.FromRgb(0xF0, 0x71, 0x67))
             : Brushes.Firebrick;
-        StatusText.Text = "失败";
+        StatusText.Text = QuickTrans.Services.I18n.T("Str_PopupFailed");
         CopyButton.Visibility = Visibility.Collapsed;
         ReplaceButton.Visibility = Visibility.Collapsed;
         _autoCloseTimer.Stop();
+        _timedCloseTimer.Stop();
     }
 
     private void OnInputKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        // 只认 Ctrl+Enter 提交（中文输入法激活时也可靠）。
+        if (_editingSource)
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                EndSourceEdit();
+                return;
+            }
+            if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+            {
+                e.Handled = true;
+                SubmitInput();
+                return;
+            }
+            return;
+        }
+
+        // 手动输入模式只认 Ctrl+Enter 提交（中文输入法激活时也可靠）。
         // 普通 Enter 让 TextBox 正常换行，这样粘贴多段文本时换行不会被吞掉。
         if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
@@ -1224,6 +1487,19 @@ public partial class PopupWindow : Window
     private void SubmitInput()
     {
         var text = InputBox.Text?.Trim();
+        if (_editingSource)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                EndSourceEdit();
+                return;
+            }
+            SourceText.Text = text;
+            EndSourceEdit();
+            SourceEditSubmitted?.Invoke(text);
+            return;
+        }
+
         if (string.IsNullOrEmpty(text)) return;
         ManualTextSubmitted?.Invoke(text);
     }
@@ -1246,7 +1522,9 @@ public partial class PopupWindow : Window
         PinButton.Background = _pinned
             ? QuickTrans.Services.ThemeManager.Brush(_theme.AccentSoftBg)
             : Brushes.Transparent;
-        PinButton.ToolTip = _pinned ? "已钉住（点击恢复自动关闭）" : "钉住浮窗（暂不自动关闭）";
+        PinButton.ToolTip = _pinned
+            ? QuickTrans.Services.I18n.T("Str_PopupUnpinTip")
+            : QuickTrans.Services.I18n.T("Str_PopupPinTip");
 
         if (_pinned)
         {
@@ -1278,15 +1556,30 @@ public partial class PopupWindow : Window
         SpeakRequested?.Invoke(ResultText.Text);
     }
 
-    /// <summary>设置喇叭按钮的朗读中状态（App 层朗读开始/停止时回调）。</summary>
+    /// <summary>设置喇叭按钮的朗读中状态（App 层朗读开始/停止时回调）；朗读期间暂停自动与定时关闭。</summary>
     public void SetSpeaking(bool speaking)
     {
+        var wasSpeaking = _isSpeaking;
+        _isSpeaking = speaking;
+
+        if (speaking)
+        {
+            _timedCloseTimer.Stop();
+            _autoCloseTimer.Stop();
+        }
+        else if (wasSpeaking && !_closed && _hasResult && TimedCloseEnabled && !_pinned && !_inputMode && !_editingSource && !_isInferring)
+        {
+            StartTimedClose();
+        }
+
         // 朗读中高亮，提示用户再点一下停止
         SpeakButton.Opacity = speaking ? 1.0 : 0.85;
         SpeakButton.Foreground = speaking
             ? QuickTrans.Services.ThemeManager.Brush(_theme.Accent)
             : QuickTrans.Services.ThemeManager.Brush(_theme.TextPrimary);
-        SpeakButton.ToolTip = speaking ? "停止朗读" : "朗读译文";
+        SpeakButton.ToolTip = speaking
+            ? QuickTrans.Services.I18n.T("Str_PopupSpeakStopTip")
+            : QuickTrans.Services.I18n.T("Str_PopupSpeakStartTip");
     }
 
     /// <summary>根据配置决定是否显示喇叭按钮。</summary>
@@ -1323,14 +1616,15 @@ public partial class PopupWindow : Window
                 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN)
                 && Marshal.ReadInt32(lParam) == VK_ESCAPE
                 && IsVisible
-                && !_closed)
+                && !_closed
+                && !_editingSource)
             {
                 var fg = GetForegroundWindow();
                 // 设置页/历史窗在前台时，Esc 属于它们，不关闭浮窗
                 if (fg != _settingsHwnd && fg != _historyHwnd)
                 {
                     Dispatcher.BeginInvoke(
-                        new Action(() => { if (IsVisible && !_closed) Close(); }),
+                        new Action(() => { if (IsVisible && !_closed && !_editingSource) Close(); }),
                         DispatcherPriority.Input);
                 }
             }
@@ -1344,30 +1638,42 @@ public partial class PopupWindow : Window
         return CallNextHookEx(_escHook, nCode, wParam, lParam);
     }
 
+    private async Task CopyTextToClipboardAsync(string text, string successKey)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        QuickTrans.Services.ClipboardWatcher.SuppressFor(700);
+        // 子进程里的 SuppressFor 只作用于自己，必须等主进程确认已跳过这次写入；
+        // 否则快速点两次「复制」会被主进程当成连按两次 Ctrl+C，反过来触发翻译。
+        try { await QuickTrans.Services.AppIpcClient.SendAsync("SUPPRESS_CLIPBOARD\t1200", connectTimeoutMs: 400); }
+        catch { }
+
+        var ok = QuickTrans.Services.TextGrabber.TrySetClipboardText(text, excludeFromHistory: false);
+        StatusText.Text = QuickTrans.Services.I18n.T(ok ? successKey : "Str_PopupCopyFail");
+    }
+
     private async void OnCopyClick(object sender, RoutedEventArgs e)
     {
         if (!_hasResult) return;
-        try
-        {
-            QuickTrans.Services.ClipboardWatcher.SuppressFor(700);
-            // 子进程里的 SuppressFor 只作用于自己，必须等主进程确认已跳过这次写入；
-            // 否则快速点两次「复制」会被主进程当成连按两次 Ctrl+C，反过来触发翻译。
-            try { await QuickTrans.Services.AppIpcClient.SendAsync("SUPPRESS_CLIPBOARD\t1200", connectTimeoutMs: 400); }
-            catch { }
-            Clipboard.SetText(ResultText.Text);
-            StatusText.Text = "已复制";
-        }
-        catch
-        {
-            StatusText.Text = "复制失败";
-        }
+        await CopyTextToClipboardAsync(ResultText.Text, "Str_PopupCopied");
+    }
+
+    private async void OnSourceCopyClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(SourceText.Text)) return;
+        await CopyTextToClipboardAsync(SourceText.Text, "Str_PopupSourceCopied");
     }
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
     protected override void OnKeyDown(System.Windows.Input.KeyEventArgs e)
     {
-        if (e.Key == Key.Escape) Close();
+        if (e.Key == Key.Escape)
+        {
+            if (_editingSource) EndSourceEdit();
+            else Close();
+            e.Handled = true;
+            return;
+        }
         base.OnKeyDown(e);
     }
 

@@ -28,10 +28,14 @@ public partial class App : System.Windows.Application
     private WinForms.ToolStripMenuItem? _translateItem;
     private WinForms.ToolStripMenuItem? _ocrItem;
     private WinForms.ToolStripMenuItem? _replaceItem;
+    private WinForms.ToolStripMenuItem? _inputItem;
+    private WinForms.ToolStripMenuItem? _historyItem;
     private WinForms.ToolStripMenuItem? _versionItem;
     private WinForms.ToolStripMenuItem? _modelMenu;
+    private WinForms.ToolStripMenuItem? _ocrModelMenu;
     private WinForms.ToolStripMenuItem? _apiMenu;
     private WinForms.ToolStripMenuItem? _deviceMenu;
+    private WinForms.ToolStripMenuItem? _exitItem;
     private HotkeyManager? _hotkey;
     private HotkeyManager? _ocrHotkey;
     private HotkeyManager? _replaceHotkey;
@@ -144,7 +148,9 @@ public partial class App : System.Windows.Application
         _mutex = new Mutex(true, @"Local\QuickTrans_SingleInstance", out var isNew);
         if (!isNew)
         {
-            WinForms.MessageBox.Show("QuickTrans 已经在运行了，看任务栏右下角的托盘图标。",
+            var quickCfg = AppConfig.Load();
+            I18n.Apply(quickCfg.UiLanguage);
+            WinForms.MessageBox.Show(I18n.T("Str_AlreadyRunning"),
                 "QuickTrans", WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Information);
             Shutdown();
             return;
@@ -152,9 +158,27 @@ public partial class App : System.Windows.Application
 
         _ownsMutex = true;
 
+        var isFirstConfig = !File.Exists(AppConfig.ConfigPath);
         _config = AppConfig.Load();
+        var installLang = ParseInstallLangArg();
+        if (!string.IsNullOrEmpty(installLang) && (isFirstConfig || !_config.WelcomeShown))
+        {
+            _config.UiLanguage = installLang;
+            _config.TargetLanguage = I18n.DefaultTargetLanguageForUi(installLang);
+            _config.QuickLanguages = I18n.DefaultQuickLanguagesForUi(installLang);
+            _config.Save();
+        }
+        else if (isFirstConfig)
+        {
+            var osLang = I18n.ResolveLanguageCode("auto");
+            _config.TargetLanguage = I18n.DefaultTargetLanguageForUi(osLang);
+            _config.QuickLanguages = I18n.DefaultQuickLanguagesForUi(osLang);
+            _config.Save();
+        }
+
+        I18n.Apply(_config.UiLanguage);
         Log($"config: hotkey={_config.Hotkey} ocr={_config.OcrHotkey} engine={_config.Engine} " +
-            $"model={_config.SelectedModel} unload={_config.UnloadPolicy}/{_config.UnloadMinutes}min");
+            $"model={_config.SelectedModel} uiLang={_config.UiLanguage} target={_config.TargetLanguage} unload={_config.UnloadPolicy}/{_config.UnloadMinutes}min");
 
         // 上次被强杀/崩溃时可能留下占显存的 llama-server，启动先清一遍
         var orphans = EngineManager.KillOrphanServers();
@@ -173,7 +197,7 @@ public partial class App : System.Windows.Application
         SetupIdleTimer();
         _ipc = new AppIpcServer(HandleIpcAsync);
 
-        if (_config.PrewarmModel && string.Equals(_config.Engine, "local", StringComparison.OrdinalIgnoreCase))
+        if (_config.PrewarmModel)
             _ = PrewarmAsync();
 
         if (e.Args.Any(a => a.Equals("--settings", StringComparison.OrdinalIgnoreCase)))
@@ -193,8 +217,8 @@ public partial class App : System.Windows.Application
         {
             try
             {
-                _tray?.ShowBalloonTip(8000, "新版本已下载",
-                    "打开设置 → 关于与更新 → 重启并更新，即可完成升级。",
+                _tray?.ShowBalloonTip(8000, I18n.T("Str_PendingUpdateTitle"),
+                    I18n.T("Str_PendingUpdateBody"),
                     WinForms.ToolTipIcon.Info);
             }
             catch { }
@@ -221,7 +245,7 @@ public partial class App : System.Windows.Application
             _config.WelcomeShown = true;
             _config.Save();
             var needGuideAfterWelcome = !_config.ComponentHintShown && _engine != null
-                && _engine.ScanModels(_config.CustomModelPaths).Count == 0;
+                && _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels).Count == 0;
             if (needGuideAfterWelcome)
             {
                 _config.ComponentHintShown = true;
@@ -231,6 +255,7 @@ public partial class App : System.Windows.Application
             Dispatcher.BeginInvoke(new Action(async () =>
             {
                 await RunChildWindowAndWaitAsync("--welcome-child");
+                OpenSettings();
                 if (needGuideAfterWelcome) OpenComponentManager();
             }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
@@ -239,7 +264,7 @@ public partial class App : System.Windows.Application
         var guided = false;
         if (!interrupted && !_config.ComponentHintShown && _engine != null)
         {
-            var needModel = _engine.ScanModels(_config.CustomModelPaths).Count == 0;
+            var needModel = _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels).Count == 0;
             if (needModel)
             {
                 guided = true;
@@ -269,17 +294,17 @@ public partial class App : System.Windows.Application
                     ? _config.ApiModel
                     : _config.ApiType switch
                     {
-                        "baidu" => "百度翻译",
-                        "youdao" => "有道智云",
-                        "google" => "谷歌翻译",
+                        "baidu" => I18n.T("Str_ApiTypeBaidu"),
+                        "youdao" => I18n.T("Str_ApiTypeYoudao"),
+                        "google" => I18n.T("Str_ApiTypeGoogle"),
                         _ => "",
                     };
-            return string.IsNullOrWhiteSpace(tag) ? "在线接口" : $"在线 · {tag}";
+            return string.IsNullOrWhiteSpace(tag) ? I18n.T("Str_EngineOnline") : I18n.Format("Str_EngineOnlineFmt", tag);
         }
 
-        var name = string.IsNullOrWhiteSpace(_config.SelectedModel) ? "本地模型" : _config.SelectedModel;
+        var name = string.IsNullOrWhiteSpace(_config.SelectedModel) ? I18n.T("Str_EngineLocal") : _config.SelectedModel;
         if (name.Length > 26) name = name[..26] + "…";
-        return "本地 · " + name;
+        return I18n.Format("Str_EngineLocalFmt", name);
     }
 
     // ---------- 托盘 ----------
@@ -289,7 +314,7 @@ public partial class App : System.Windows.Application
         _tray = new WinForms.NotifyIcon
         {
             Icon = CreateTrayIcon(_config.TrayIconStyle),
-            Text = "QuickTrans · 划词翻译",
+            Text = I18n.T("Str_TrayTooltip"),
             Visible = true,
         };
 
@@ -298,14 +323,14 @@ public partial class App : System.Windows.Application
         _trayMenu = new WinForms.ContextMenuStrip();
         _trayMenu.Opening += (_, _) => RefreshTrayMenuTheme();
 
-        _translateItem = new WinForms.ToolStripMenuItem("翻译选中文本")
+        _translateItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayTranslate"))
         {
             ShortcutKeyDisplayString = _config.Hotkey,
             Tag = new TrayMenuItemTag(TrayIconKind.Translate),
         };
         _translateItem.Click += async (_, _) => await TranslateSelectionAsync();
 
-        _ocrItem = new WinForms.ToolStripMenuItem("截图翻译")
+        _ocrItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayOcr"))
         {
             ShortcutKeyDisplayString = _config.OcrHotkey,
             Tag = new TrayMenuItemTag(TrayIconKind.Ocr),
@@ -313,29 +338,29 @@ public partial class App : System.Windows.Application
         _ocrItem.Click += async (_, _) => await StartOcrAsync();
 
         var repKey = string.IsNullOrWhiteSpace(_config.ReplaceHotkey) ? "Alt+R" : _config.ReplaceHotkey;
-        _replaceItem = new WinForms.ToolStripMenuItem("替换翻译")
+        _replaceItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayReplace"))
         {
             ShortcutKeyDisplayString = repKey,
             Tag = new TrayMenuItemTag(TrayIconKind.Replace),
         };
         _replaceItem.Click += async (_, _) => await ReplaceSelectionAsync();
 
-        var inputItem = new WinForms.ToolStripMenuItem("手动输入翻译")
+        _inputItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayInput"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.Input),
         };
-        inputItem.Click += (_, _) => OpenInputPopup();
+        _inputItem.Click += (_, _) => OpenInputPopup();
 
-        var historyItem = new WinForms.ToolStripMenuItem("翻译历史…")
+        _historyItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayHistory"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.History),
         };
-        historyItem.Click += (_, _) => OpenHistory();
+        _historyItem.Click += (_, _) => OpenHistory();
 
         var verBadge = UpdateService.IsLiteBuild
-            ? $"v{UpdateService.CurrentVersion} 轻量版"
+            ? $"v{UpdateService.CurrentVersion}{I18n.T("Str_LiteSuffix")}"
             : $"v{UpdateService.CurrentVersion}";
-        _versionItem = new WinForms.ToolStripMenuItem("当前版本")
+        _versionItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayVersion"))
         {
             ShortcutKeyDisplayString = verBadge,
             Enabled = false,
@@ -343,50 +368,61 @@ public partial class App : System.Windows.Application
         };
 
         var hasPending = UpdateService.HasPendingUpdate();
-        _updateItem = new WinForms.ToolStripMenuItem(hasPending ? "重启并更新…" : "检查更新")
+        _updateItem = new WinForms.ToolStripMenuItem(hasPending ? I18n.T("Str_TrayRestartUpdate") : I18n.T("Str_TrayCheckUpdate"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.Update, IsAccent: hasPending),
         };
         _updateItem.Click += async (_, _) => await OnTrayUpdateClickAsync();
 
-        _modelMenu = new WinForms.ToolStripMenuItem("切换本地模型")
+        _modelMenu = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayModel"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.Model),
         };
+        _modelMenu.DropDownItems.Add(new WinForms.ToolStripMenuItem("…"));
         _modelMenu.DropDownOpening += (_, _) => FillModelMenu(_modelMenu);
 
-        _apiMenu = new WinForms.ToolStripMenuItem("切换在线接口")
+        _ocrModelMenu = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayOcrModel"))
+        {
+            Tag = new TrayMenuItemTag(TrayIconKind.Ocr),
+        };
+        _ocrModelMenu.DropDownItems.Add(new WinForms.ToolStripMenuItem("…"));
+        _ocrModelMenu.DropDownOpening += (_, _) => FillOcrModelMenu(_ocrModelMenu);
+
+        _apiMenu = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayApi"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.Api),
         };
+        _apiMenu.DropDownItems.Add(new WinForms.ToolStripMenuItem("…"));
         _apiMenu.DropDownOpening += (_, _) => FillApiMenu(_apiMenu);
 
-        _deviceMenu = new WinForms.ToolStripMenuItem("本地推理设备")
+        _deviceMenu = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayDevice"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.Device),
         };
+        _deviceMenu.DropDownItems.Add(new WinForms.ToolStripMenuItem("…"));
         _deviceMenu.DropDownOpening += (_, _) => FillDeviceMenu(_deviceMenu);
 
-        var exitItem = new WinForms.ToolStripMenuItem("退出")
+        _exitItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayExit"))
         {
             Tag = new TrayMenuItemTag(TrayIconKind.Exit, IsDanger: true),
         };
-        exitItem.Click += (_, _) => ExitApp();
+        _exitItem.Click += (_, _) => ExitApp();
 
         _trayMenu.Items.Add(_translateItem);
         _trayMenu.Items.Add(_ocrItem);
         _trayMenu.Items.Add(_replaceItem);
-        _trayMenu.Items.Add(inputItem);
-        _trayMenu.Items.Add(historyItem);
+        _trayMenu.Items.Add(_inputItem);
+        _trayMenu.Items.Add(_historyItem);
         _trayMenu.Items.Add(new WinForms.ToolStripSeparator());
         _trayMenu.Items.Add(_modelMenu);
+        _trayMenu.Items.Add(_ocrModelMenu);
         _trayMenu.Items.Add(_apiMenu);
         _trayMenu.Items.Add(_deviceMenu);
         _trayMenu.Items.Add(new WinForms.ToolStripSeparator());
         _trayMenu.Items.Add(_versionItem);
         _trayMenu.Items.Add(_updateItem);
         _trayMenu.Items.Add(new WinForms.ToolStripSeparator());
-        _trayMenu.Items.Add(exitItem);
+        _trayMenu.Items.Add(_exitItem);
 
         RefreshTrayMenuTheme();
 
@@ -397,12 +433,44 @@ public partial class App : System.Windows.Application
         };
     }
 
+    private void RefreshTrayMenuTexts()
+    {
+        if (_tray != null) _tray.Text = I18n.T("Str_TrayTooltip");
+        if (_translateItem != null) _translateItem.Text = I18n.T("Str_TrayTranslate");
+        if (_ocrItem != null) _ocrItem.Text = I18n.T("Str_TrayOcr");
+        if (_replaceItem != null) _replaceItem.Text = I18n.T("Str_TrayReplace");
+        if (_inputItem != null) _inputItem.Text = I18n.T("Str_TrayInput");
+        if (_historyItem != null) _historyItem.Text = I18n.T("Str_TrayHistory");
+        if (_modelMenu != null) _modelMenu.Text = I18n.T("Str_TrayModel");
+        if (_ocrModelMenu != null) _ocrModelMenu.Text = I18n.T("Str_TrayOcrModel");
+        if (_apiMenu != null) _apiMenu.Text = I18n.T("Str_TrayApi");
+        if (_deviceMenu != null) _deviceMenu.Text = I18n.T("Str_TrayDevice");
+        if (_versionItem != null)
+        {
+            _versionItem.Text = I18n.T("Str_TrayVersion");
+            _versionItem.ShortcutKeyDisplayString = UpdateService.IsLiteBuild
+                ? $"v{UpdateService.CurrentVersion}{I18n.T("Str_LiteSuffix")}"
+                : $"v{UpdateService.CurrentVersion}";
+        }
+        if (_updateItem != null && !_checkingUpdate)
+        {
+            if (UpdateService.HasPendingUpdate())
+                _updateItem.Text = I18n.T("Str_TrayRestartUpdate");
+            else if (_pendingUpdate != null)
+                _updateItem.Text = I18n.Format("Str_UpdateFoundTray", _pendingUpdate.Version);
+            else
+                _updateItem.Text = I18n.T("Str_TrayCheckUpdate");
+        }
+        if (_exitItem != null) _exitItem.Text = I18n.T("Str_TrayExit");
+    }
+
     private void RefreshTrayMenuTheme()
     {
         if (_trayMenu == null || _trayRenderer == null) return;
 
         var palette = ThemeManager.Resolve(_config.Theme);
         _trayRenderer.UpdatePalette(palette);
+        RefreshTrayMenuTexts();
 
         if (_translateItem != null) _translateItem.ShortcutKeyDisplayString = _config.Hotkey;
         if (_ocrItem != null) _ocrItem.ShortcutKeyDisplayString = _config.OcrHotkey;
@@ -414,6 +482,24 @@ public partial class App : System.Windows.Application
         TrayMenuStyler.StyleMenu(_trayMenu, _trayRenderer, palette, _config.UiFontScale);
         if (_modelMenu != null)
             TrayMenuStyler.StyleMenu(_modelMenu.DropDown, _trayRenderer, palette, _config.UiFontScale);
+        if (_ocrModelMenu != null)
+        {
+            var visionActive = IsLocalVisionActive(out _);
+            if (visionActive)
+            {
+                _ocrModelMenu.Enabled = false;
+                _ocrModelMenu.ShortcutKeyDisplayString = I18n.T("Str_TrayOcrByVisionBadge");
+                _ocrModelMenu.DropDownItems.Clear();
+            }
+            else
+            {
+                _ocrModelMenu.Enabled = true;
+                _ocrModelMenu.ShortcutKeyDisplayString = "";
+                if (_ocrModelMenu.DropDownItems.Count == 0)
+                    _ocrModelMenu.DropDownItems.Add(new WinForms.ToolStripMenuItem("…"));
+            }
+            TrayMenuStyler.StyleMenu(_ocrModelMenu.DropDown, _trayRenderer, palette, _config.UiFontScale);
+        }
         if (_apiMenu != null)
             TrayMenuStyler.StyleMenu(_apiMenu.DropDown, _trayRenderer, palette, _config.UiFontScale);
         if (_deviceMenu != null)
@@ -423,11 +509,11 @@ public partial class App : System.Windows.Application
     private void FillModelMenu(WinForms.ToolStripMenuItem parent)
     {
         parent.DropDownItems.Clear();
-        var models = _engine?.ScanModels(_config.CustomModelPaths) ?? new List<ModelInfo>();
+        var models = _engine?.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels) ?? new List<ModelInfo>();
 
         if (models.Count == 0)
         {
-            parent.DropDownItems.Add(new WinForms.ToolStripMenuItem("（还没有本地模型，可在「设置 → 模型与引擎」添加或下载）") { Enabled = false });
+            parent.DropDownItems.Add(new WinForms.ToolStripMenuItem(I18n.T("Str_TrayNoModel")) { Enabled = false });
             TrayMenuStyler.StyleItems(parent.DropDownItems);
             TrayMenuStyler.ApplyDwm(parent.DropDown, ThemeManager.Resolve(_config.Theme));
             return;
@@ -436,13 +522,14 @@ public partial class App : System.Windows.Application
         var isLocal = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
         foreach (var m in models)
         {
-            var suffix = m.IsCustomPath ? " · 外部" : "";
-            var item = new WinForms.ToolStripMenuItem($"{m.DisplayName}  ·  {m.SizeText}{suffix}")
+            var suffix = m.IsCustomPath ? I18n.T("Str_TrayExternalTag") : "";
+            var visionTag = m.HasVision ? " · Vision" : "";
+            var item = new WinForms.ToolStripMenuItem($"{m.DisplayName}  ·  {m.SizeText}{visionTag}{suffix}")
             {
                 Checked = isLocal && string.Equals(m.DisplayName, _config.SelectedModel, StringComparison.OrdinalIgnoreCase),
             };
             var captured = m;
-            item.Click += async (_, _) =>
+            item.Click += (_, _) =>
             {
                 _config.SelectedModel = captured.DisplayName;
                 _config.Engine = "local";
@@ -454,16 +541,78 @@ public partial class App : System.Windows.Application
                 });
                 _popup?.ConfigureMode(_currentMode, TranslationService.SupportsPromptModes(_config));
 
-                // 关键：EnsureEngineAsync 在“引擎已就绪”时直接复用当前 llama-server，
-                // 不比对模型。这里必须先卸载旧模型，否则切了模型还是旧模型在翻译。
+                if (captured.HasVision)
+                    _ = OfflineOcrClient.ShutdownWorkerAsync();
+
+                // 切换模型时只卸载不兼容的旧模型，等到下次实际翻译时再按需加载
                 if (_engine is { IsRunning: true }
-                    && !string.Equals(_engine.LoadedModelPath, captured.FilePath, StringComparison.OrdinalIgnoreCase))
+                    && (!string.Equals(_engine.LoadedModelPath, captured.FilePath, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(_engine.LoadedMmprojPath ?? "", captured.MmprojPath ?? "", StringComparison.OrdinalIgnoreCase)))
                 {
-                    Log($"tray model switch: unload {_engine.LoadedModelPath ?? "(none)"} -> {captured.FilePath}");
+                    Log($"tray model switch: unload {_engine.LoadedModelPath ?? "(none)"} -> {captured.FilePath} (lazy load)");
                     _engine.Unload();
                 }
+            };
+            parent.DropDownItems.Add(item);
+        }
 
-                await PrewarmAsync();
+        TrayMenuStyler.StyleItems(parent.DropDownItems);
+        TrayMenuStyler.ApplyDwm(parent.DropDown, ThemeManager.Resolve(_config.Theme));
+    }
+
+    private void FillOcrModelMenu(WinForms.ToolStripMenuItem parent)
+    {
+        parent.DropDownItems.Clear();
+        if (IsLocalVisionActive(out _))
+        {
+            parent.DropDownItems.Add(new WinForms.ToolStripMenuItem(I18n.T("Str_TrayOcrByVisionBadge")) { Enabled = false });
+            TrayMenuStyler.StyleItems(parent.DropDownItems);
+            TrayMenuStyler.ApplyDwm(parent.DropDown, ThemeManager.Resolve(_config.Theme));
+            return;
+        }
+
+        var scanned = OfflineOcrClient.ScanOcrModels(AppContext.BaseDirectory, _config.CustomOcrModelDirs);
+        var list = (_config.OcrModelSortOrder?.ToLowerInvariant() switch
+        {
+            "size_asc" => scanned.OrderBy(m => m.TotalBytes).ThenBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase),
+            "name_asc" => scanned.OrderBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase),
+            "name_desc" => scanned.OrderByDescending(m => m.DisplayName, StringComparer.OrdinalIgnoreCase),
+            _ => scanned.OrderByDescending(m => m.TotalBytes).ThenBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase),
+        }).ToList();
+
+        if (list.Count == 0)
+        {
+            parent.DropDownItems.Add(new WinForms.ToolStripMenuItem(I18n.T("Str_TrayNoOcrModel")) { Enabled = false });
+            TrayMenuStyler.StyleItems(parent.DropDownItems);
+            TrayMenuStyler.ApplyDwm(parent.DropDown, ThemeManager.Resolve(_config.Theme));
+            return;
+        }
+
+        var active = string.IsNullOrWhiteSpace(_config.SelectedOcrModel) ? list[0].DisplayName : _config.SelectedOcrModel;
+        foreach (var m in list)
+        {
+            var suffix = m.IsExternal ? I18n.T("Str_TrayExternalTag") : "";
+            var item = new WinForms.ToolStripMenuItem($"{m.DisplayName}  ·  {m.SizeText}{suffix}")
+            {
+                Checked = string.Equals(m.DisplayName, active, StringComparison.OrdinalIgnoreCase)
+                          || string.Equals(m.DirPath, active, StringComparison.OrdinalIgnoreCase)
+                          || string.Equals(Path.GetFileName(m.DirPath), active, StringComparison.OrdinalIgnoreCase),
+            };
+            var captured = m;
+            item.Click += (_, _) =>
+            {
+                _config.SelectedOcrModel = captured.DisplayName;
+                if (string.Equals(_config.OcrEngineMode, "system", StringComparison.OrdinalIgnoreCase))
+                    _config.OcrEngineMode = "smart";
+
+                AppConfig.Update(c =>
+                {
+                    c.SelectedOcrModel = captured.DisplayName;
+                    if (string.Equals(c.OcrEngineMode, "system", StringComparison.OrdinalIgnoreCase))
+                        c.OcrEngineMode = "smart";
+                });
+                _ = OfflineOcrClient.ShutdownWorkerAsync();
+                Log($"tray switched ocr model: {captured.DisplayName} (mode={_config.OcrEngineMode})");
             };
             parent.DropDownItems.Add(item);
         }
@@ -479,7 +628,7 @@ public partial class App : System.Windows.Application
 
         if (profiles.Count == 0)
         {
-            parent.DropDownItems.Add(new WinForms.ToolStripMenuItem("（暂无已保存接口，请在「设置 → 在线接口」添加）") { Enabled = false });
+            parent.DropDownItems.Add(new WinForms.ToolStripMenuItem(I18n.T("Str_TrayNoApi")) { Enabled = false });
             TrayMenuStyler.StyleItems(parent.DropDownItems);
             TrayMenuStyler.ApplyDwm(parent.DropDown, ThemeManager.Resolve(_config.Theme));
             return;
@@ -490,9 +639,9 @@ public partial class App : System.Windows.Application
         {
             var typeLabel = p.Type?.ToLowerInvariant() switch
             {
-                "baidu" => "百度",
-                "youdao" => "有道",
-                "google" => "谷歌",
+                "baidu" => I18n.T("Str_ApiTypeBaiduShort"),
+                "youdao" => I18n.T("Str_ApiTypeYoudaoShort"),
+                "google" => I18n.T("Str_ApiTypeGoogleShort"),
                 _ => "OpenAI",
             };
             var item = new WinForms.ToolStripMenuItem($"{p.Name}  ·  {typeLabel}")
@@ -541,7 +690,7 @@ public partial class App : System.Windows.Application
         var gpuOk = _engine?.SupportsGpu == true;
         var usingGpu = _config.UseGpu && gpuOk;
 
-        var gpuItem = new WinForms.ToolStripMenuItem(gpuOk ? "GPU 加速（快，占显存）" : "GPU 加速（未检测到可用 GPU）")
+        var gpuItem = new WinForms.ToolStripMenuItem(gpuOk ? I18n.T("Str_TrayGpuOk") : I18n.T("Str_TrayGpuNone"))
         {
             Enabled = gpuOk,
             Checked = usingGpu,
@@ -555,7 +704,7 @@ public partial class App : System.Windows.Application
             Log("tray switched local device -> GPU");
         };
 
-        var cpuItem = new WinForms.ToolStripMenuItem("CPU 推理（不占显存）")
+        var cpuItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayCpu"))
         {
             Checked = !usingGpu,
         };
@@ -637,8 +786,8 @@ public partial class App : System.Windows.Application
         if (!_hotkey.Register(_config.Hotkey))
         {
             Log("translate hotkey FAILED: " + _hotkey.LastError);
-            _tray?.ShowBalloonTip(4000, "热键注册失败",
-                $"{_config.Hotkey} 被其他程序占用，请到设置里换一个。", WinForms.ToolTipIcon.Warning);
+            _tray?.ShowBalloonTip(4000, I18n.T("Str_HotkeyFailTranslate"),
+                I18n.Format("Str_HotkeyOccupied", _config.Hotkey), WinForms.ToolTipIcon.Warning);
         }
         else Log("translate hotkey: " + _config.Hotkey);
 
@@ -648,8 +797,8 @@ public partial class App : System.Windows.Application
         if (!_ocrHotkey.Register(_config.OcrHotkey))
         {
             Log("ocr hotkey FAILED: " + _ocrHotkey.LastError);
-            _tray?.ShowBalloonTip(4000, "截图热键注册失败",
-                $"{_config.OcrHotkey} 被其他程序占用，请到设置里换一个。", WinForms.ToolTipIcon.Warning);
+            _tray?.ShowBalloonTip(4000, I18n.T("Str_HotkeyFailOcr"),
+                I18n.Format("Str_HotkeyOccupied", _config.OcrHotkey), WinForms.ToolTipIcon.Warning);
         }
         else Log("ocr hotkey: " + _config.OcrHotkey);
 
@@ -660,8 +809,8 @@ public partial class App : System.Windows.Application
         if (!_replaceHotkey.Register(repKey))
         {
             Log("replace hotkey FAILED: " + _replaceHotkey.LastError);
-            _tray?.ShowBalloonTip(4000, "替换翻译热键注册失败",
-                $"{repKey} 被其他程序占用，请到设置 → 常规与热键里更换。", WinForms.ToolTipIcon.Warning);
+            _tray?.ShowBalloonTip(4000, I18n.T("Str_HotkeyFailReplace"),
+                I18n.Format("Str_HotkeyOccupied", repKey), WinForms.ToolTipIcon.Warning);
         }
         else Log("replace hotkey: " + repKey);
 
@@ -748,7 +897,7 @@ public partial class App : System.Windows.Application
                 var ready = await EnsureEngineAsync(ct);
                 if (!ready.Ok)
                 {
-                    try { _tray?.ShowBalloonTip(3500, "替换翻译失败", ready.Message, WinForms.ToolTipIcon.Warning); } catch { }
+                    try { _tray?.ShowBalloonTip(3500, I18n.T("Str_ReplaceFailTitle"), ready.Message, WinForms.ToolTipIcon.Warning); } catch { }
                     return;
                 }
                 baseUrl = _engine!.BaseUrl;
@@ -786,8 +935,8 @@ public partial class App : System.Windows.Application
                 try
                 {
                     ClipboardWatcher.SuppressFor(700);
-                    Clipboard.SetText(translated);
-                    _tray?.ShowBalloonTip(3000, "译文已复制", "原窗口已不可用，译文已放入剪贴板。", WinForms.ToolTipIcon.Info);
+                    TextGrabber.TrySetClipboardText(translated);
+                    _tray?.ShowBalloonTip(3000, I18n.T("Str_ReplaceCopiedTitle"), I18n.T("Str_ReplaceCopiedBody"), WinForms.ToolTipIcon.Info);
                 }
                 catch { }
             }
@@ -795,7 +944,7 @@ public partial class App : System.Windows.Application
         catch (Exception ex)
         {
             Log("replace translate failed: " + ex.Message);
-            try { _tray?.ShowBalloonTip(3500, "替换翻译失败", ex.Message, WinForms.ToolTipIcon.Warning); } catch { }
+            try { _tray?.ShowBalloonTip(3500, I18n.T("Str_ReplaceFailTitle"), ex.Message, WinForms.ToolTipIcon.Warning); } catch { }
         }
     }
 
@@ -852,6 +1001,7 @@ public partial class App : System.Windows.Application
 
     private void CheckIdleUnload()
     {
+        if (_config.PrewarmModel) return;
         if (_engine == null || !_engine.IsRunning) return;
         if (!string.Equals(_config.UnloadPolicy, "afterMinutes", StringComparison.OrdinalIgnoreCase)) return;
 
@@ -867,6 +1017,7 @@ public partial class App : System.Windows.Application
 
     private void OnPopupClosed()
     {
+        if (_config.PrewarmModel) return;
         if (string.Equals(_config.UnloadPolicy, "onPopupClose", StringComparison.OrdinalIgnoreCase))
         {
             if (_engine is { IsRunning: true })
@@ -897,6 +1048,12 @@ public partial class App : System.Windows.Application
         popup.ModeRequested += async mode => await OnModeRequestedAsync(mode);
         popup.HistoryRequested += () => OpenHistory();
         popup.ManualTextSubmitted += async text => await OnManualSubmitAsync(text);
+        popup.SourceEditSubmitted += async text =>
+        {
+            _currentSource = text;
+            var target = TranslationService.ResolveTarget(text, _config, _currentTarget);
+            await RetranslateAsync(target);
+        };
         popup.OcrRequested += async () => await StartOcrAsync();
 
         popup.SettingsRequested += () =>
@@ -1002,7 +1159,7 @@ public partial class App : System.Windows.Application
 
             if (string.IsNullOrWhiteSpace(isolatedText))
             {
-                OpenInputPopup("没有选中文本，输入后按 Ctrl+Enter 翻译");
+                OpenInputPopup(I18n.T("Str_InputPromptNoSel"));
                 return;
             }
             if (_config.SmartJoinLines) isolatedText = TextGrabber.CleanLineBreaks(isolatedText);
@@ -1021,7 +1178,7 @@ public partial class App : System.Windows.Application
         _popup?.Close();
         _popup = CreatePopup();
         _popup.Show();
-        _popup.ShowSource("正在读取选中文本…", EngineLabel());
+        _popup.ShowSource(I18n.T("Str_GrabReading"), EngineLabel());
 
         string? text;
         try
@@ -1033,7 +1190,7 @@ public partial class App : System.Windows.Application
         catch (Exception ex)
         {
             Log("grab threw: " + ex);
-            _popup.ShowError("取词出错：" + ex.Message);
+            _popup.ShowError(I18n.Format("Str_GrabError", ex.Message));
             return;
         }
 
@@ -1042,7 +1199,7 @@ public partial class App : System.Windows.Application
             // 没取到就转成手动输入（在独立子进程里运行，输入法与语音库关闭即彻底释放，不污染主进程）
             _popup.Close();
             _popup = null;
-            OpenInputPopup("没有选中文本，输入后按 Ctrl+Enter 翻译");
+            OpenInputPopup(I18n.T("Str_InputPromptNoSel"));
             return;
         }
         if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
@@ -1068,8 +1225,9 @@ public partial class App : System.Windows.Application
         await TranslateTextAsync(text);
     }
 
-    private void OpenInputPopup(string hint = "输入后按 Ctrl+Enter 翻译")
+    private void OpenInputPopup(string? hint = null)
     {
+        hint ??= I18n.T("Str_InputPromptDefault");
         if (_popup is { IsVisible: true })
         {
             _cts?.Cancel();
@@ -1156,10 +1314,10 @@ public partial class App : System.Windows.Application
     }
 
     private static string FormatModeStatus(string mode, string target, bool isDict) =>
-        isDict ? "词典查询 …"
-        : string.Equals(mode, "polish", StringComparison.OrdinalIgnoreCase) ? "正在润色 …"
-        : string.Equals(mode, "explain", StringComparison.OrdinalIgnoreCase) ? "正在解释 …"
-        : $"翻译为 {target} …";
+        isDict ? I18n.T("Str_StatusDictQuery")
+        : string.Equals(mode, "polish", StringComparison.OrdinalIgnoreCase) ? I18n.T("Str_StatusPolishing")
+        : string.Equals(mode, "explain", StringComparison.OrdinalIgnoreCase) ? I18n.T("Str_StatusExplaining")
+        : I18n.Format("Str_StatusTranslatingTo", I18n.LangDisplayName(target));
 
     /// <summary>翻译一段确定的文本。forcedTarget 为空时按自动方向决定。</summary>
     private async Task TranslateTextAsync(string source, string? forcedTarget = null, bool fromInput = false)
@@ -1194,7 +1352,7 @@ public partial class App : System.Windows.Application
         popup.ConfigureLanguages(_config.QuickLanguages, target);
         popup.ConfigureMode(effectiveMode, supportsModes);
 
-        if (fromInput) popup.StartManualTranslate(EngineLabel(), target);
+        if (fromInput) popup.StartManualTranslate(EngineLabel(), I18n.LangDisplayName(target));
         else popup.ShowSource(source, EngineLabel());
 
         popup.SetStatus(FormatModeStatus(effectiveMode, target, isDict));
@@ -1243,7 +1401,7 @@ public partial class App : System.Windows.Application
             // 回 UI 线程收尾
             if (!ct.IsCancellationRequested)
             {
-                popup.Finish();
+                popup.Finish(isDict);
                 if (_config.HistoryEnabled && !string.IsNullOrWhiteSpace(popup.CurrentResult))
                     HistoryService.Add(source, popup.CurrentResult, target, isDict ? "dict" : effectiveMode, EngineLabel());
             }
@@ -1252,12 +1410,12 @@ public partial class App : System.Windows.Application
         {
             // 被新的翻译取代或浮窗已关闭：忽略。
             // 但如果不是我们主动取消的，那就是在线接口超时——不提示的话浮窗会一直停在“翻译中…”
-            if (!ct.IsCancellationRequested) popup.ShowError("翻译超时，请检查网络或接口设置后重试。");
+            if (!ct.IsCancellationRequested) popup.ShowError(I18n.T("Str_ErrTranslateTimeout"));
         }
         catch (Exception ex)
         {
             Log("translate failed: " + ex.Message);
-            if (!ct.IsCancellationRequested) popup.ShowError("翻译失败：" + ex.Message);
+            if (!ct.IsCancellationRequested) popup.ShowError(I18n.Format("Str_ErrTranslateFail", ex.Message));
         }
     }
 
@@ -1268,9 +1426,9 @@ public partial class App : System.Windows.Application
         {
             _popup?.SetStatus(mode switch
             {
-                "polish" => "润色模式 · 输入后按 Ctrl+Enter",
-                "explain" => "解释模式 · 输入后按 Ctrl+Enter",
-                _ => $"将翻译为 {_currentTarget} · 输入后按 Ctrl+Enter",
+                "polish" => I18n.T("Str_StatusModePolishWait"),
+                "explain" => I18n.T("Str_StatusModeExplainWait"),
+                _ => I18n.Format("Str_StatusModeTransWait", I18n.LangDisplayName(_currentTarget)),
             });
             return;
         }
@@ -1287,7 +1445,7 @@ public partial class App : System.Windows.Application
         {
             _currentTarget = target;
             _popup?.ConfigureLanguages(_config.QuickLanguages, target);
-            _popup?.SetStatus($"将翻译为 {target} · 输入后回车");
+            _popup?.SetStatus(I18n.Format("Str_StatusModeTransWaitEnter", I18n.LangDisplayName(target)));
             return;
         }
 
@@ -1314,7 +1472,7 @@ public partial class App : System.Windows.Application
 
         popup.ConfigureLanguages(_config.QuickLanguages, target);
         popup.ConfigureMode(effectiveMode, supportsModes);
-        popup.StartTranslate(target);
+        popup.StartTranslate(I18n.LangDisplayName(target));
         popup.SetStatus(FormatModeStatus(effectiveMode, target, isDict));
 
         _cts?.Cancel();
@@ -1357,23 +1515,26 @@ public partial class App : System.Windows.Application
             _engine?.MarkUsed();
             if (!ct.IsCancellationRequested)
             {
-                popup.Finish();
+                popup.Finish(isDict);
                 if (_config.HistoryEnabled && !string.IsNullOrWhiteSpace(popup.CurrentResult))
                     HistoryService.Add(source, popup.CurrentResult, target, isDict ? "dict" : effectiveMode, EngineLabel());
             }
         }
         catch (OperationCanceledException)
         {
-            if (!ct.IsCancellationRequested) popup.ShowError("翻译超时，请检查网络或接口设置后重试。");
+            if (!ct.IsCancellationRequested) popup.ShowError(I18n.T("Str_ErrTranslateTimeout"));
         }
         catch (Exception ex)
         {
-            if (!ct.IsCancellationRequested) popup.ShowError("翻译失败：" + ex.Message);
+            if (!ct.IsCancellationRequested) popup.ShowError(I18n.Format("Str_ErrTranslateFail", ex.Message));
         }
     }
 
     private async Task StartOcrAsync()
     {
+        // 先抓取用户当前正在浏览的外部窗口句柄，再关闭旧浮窗或弹框选器
+        var ocrSourceHwnd = CaptureExternalForegroundWindow();
+
         // 极低待机内存模式：截图框选、WinRT OCR 与译文浮窗全部在独立子进程里执行，
         // 关窗后 OCR 语言包、位图与 WPF 缓存立即彻底释放。
         if (_config.PopupIsolateProcess && !string.IsNullOrWhiteSpace(Environment.ProcessPath))
@@ -1387,7 +1548,7 @@ public partial class App : System.Windows.Application
             if (_popupProc is { HasExited: false }) ClosePopupChild();
             if (_inputProc is { HasExited: false }) CloseInputChild();
 
-            LaunchPopupChildProcess("--ocr-child");
+            LaunchPopupChildProcess($"--ocr-child --ocr-source={ocrSourceHwnd.ToInt64()}");
             return;
         }
 
@@ -1413,41 +1574,291 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        var (captured, captureErr) = await CaptureRegionAfterSelectorAsync(region.Value);
         _popup = CreatePopup();
+        if (ocrSourceHwnd != IntPtr.Zero) _popup.SetSourceWindow(ocrSourceHwnd);
+        _popup.SetAnchor(region.Value);
+        _popup.ShowSource(I18n.T("Str_OcrRecognizing"), "OCR");
         _popup.Show();
-        _popup.ShowSource("正在识别截图…", "OCR");
 
-        Log($"ocr region: {region.Value.X},{region.Value.Y} {region.Value.Width}x{region.Value.Height}");
-
-        var (ok, text, error) = await OcrService.RecognizeRegionAsync(
-            region.Value.X, region.Value.Y, region.Value.Width, region.Value.Height);
-
-        if (!ok)
+        if (captured == null)
         {
-            Log("ocr failed: " + error);
-            _popup.ShowError(error);
+            _popup.ShowError(captureErr ?? I18n.T("Str_OcrRegionTooSmall"));
             return;
         }
 
-        Log($"ocr ok, {text.Length} chars");
-        if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
-        await TranslateTextAsync(text);
+        await ExecuteOcrCaptureAsync(_popup, captured, async recognized =>
+        {
+            Log($"ocr ok, {recognized.Length} chars");
+            if (_config.SmartJoinLines) recognized = TextGrabber.CleanLineBreaks(recognized);
+            await TranslateTextAsync(recognized);
+        });
+    }
+
+    private static async Task<(System.Drawing.Bitmap? Bitmap, string? Error)> CaptureRegionAfterSelectorAsync(Int32Rect region)
+    {
+        if (region.Width < 4 || region.Height < 4)
+            return (null, I18n.T("Str_OcrRegionTooSmall"));
+
+        Log($"ocr region: {region.X},{region.Y} {region.Width}x{region.Height}");
+        try
+        {
+            // 等待 DWM 合成完 ScreenSelector 遮罩关窗并避免在 UI 线程同步 GDI 截屏
+            await Task.Delay(30);
+            var bmp = await Task.Run(() => OcrService.CaptureRegionBitmap(region.X, region.Y, region.Width, region.Height));
+            return (bmp, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, I18n.Format("Str_OcrCaptureFail", ex.Message));
+        }
+    }
+
+    private ModelInfo? ResolveActiveLocalModel()
+    {
+        var mgr = _engine ?? new EngineManager(AppContext.BaseDirectory, _config.EngineVariant);
+        return mgr.ResolveSelectedModel(_config);
+    }
+
+    private bool IsLocalVisionActive(out ModelInfo? visionModel)
+    {
+        visionModel = null;
+        if (!string.Equals(_config.Engine, "local", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var m = ResolveActiveLocalModel();
+        if (m == null || !m.HasVision) return false;
+        visionModel = m;
+        return true;
+    }
+
+    private async Task ExecuteOcrCaptureAsync(
+        PopupWindow popup,
+        System.Drawing.Bitmap captured,
+        Func<string, Task> onRecognized,
+        bool childMode = false)
+    {
+        var bmpGate = new object();
+        var disposed = false;
+
+        System.Drawing.Bitmap? TryCloneCaptured()
+        {
+            lock (bmpGate)
+            {
+                if (disposed) return null;
+                try { return (System.Drawing.Bitmap)captured.Clone(); }
+                catch { return null; }
+            }
+        }
+
+        popup.Closed += (_, _) =>
+        {
+            lock (bmpGate)
+            {
+                if (disposed) return;
+                disposed = true;
+                try { captured.Dispose(); } catch { }
+            }
+            _cts?.Cancel();
+        };
+
+        // 在后台线程检测当前是否为视觉模型（避免冷启动扫描 GGUF 元数据卡住 UI 拖动）
+        var visionModel = await Task.Run(() => IsLocalVisionActive(out var vm) ? vm : null);
+        if (disposed) return;
+
+        // 当前选中的本地模型带有视觉编码器（.gguf + mmproj）：
+        // 直接单次流式请求全包「识别 + 翻译」，自动跳过独立 OCR 避免双份显存/内存冲突。
+        if (visionModel != null)
+        {
+            await ExecuteVisionCaptureAsync(popup, TryCloneCaptured, visionModel, childMode, () => disposed);
+            return;
+        }
+
+        popup.ShowSource(I18n.T("Str_OcrRecognizing"), "OCR");
+
+        popup.HighPrecisionOcrRequested += async () =>
+        {
+            if (disposed) return;
+            popup.ShowSource(I18n.T("Str_OcrRecognizingHp"), "PP-OCR");
+            using var hpBmp = TryCloneCaptured();
+            if (hpBmp == null) return;
+            var off = await OcrService.RecognizeBitmapWithPolicyAsync(hpBmp, _config, forceOffline: true);
+            if (disposed) return;
+
+            if (!off.Ok)
+            {
+                popup.ShowError(off.Error);
+                return;
+            }
+            popup.SetReOcrAvailable(false);
+            await onRecognized(off.Text);
+        };
+
+        using var initialBmp = TryCloneCaptured();
+        if (initialBmp == null) return;
+        var (ok, text, error, usedOffline) = await OcrService.RecognizeBitmapWithPolicyAsync(initialBmp, _config, forceOffline: false);
+        if (disposed) return;
+
+        popup.SetReOcrAvailable(!usedOffline && OfflineOcrClient.IsReady(AppContext.BaseDirectory, _config));
+        if (!ok)
+        {
+            Log("ocr failed: " + error);
+            popup.ShowError(error);
+            return;
+        }
+
+        await onRecognized(text);
+    }
+
+    private async Task ExecuteVisionCaptureAsync(
+        PopupWindow popup,
+        Func<System.Drawing.Bitmap?> tryCloneCaptured,
+        ModelInfo visionModel,
+        bool childMode,
+        Func<bool> isDisposed)
+    {
+        _cts?.Cancel();
+        _cts = new CancellationTokenSource();
+        var ct = _cts.Token;
+
+        _currentMode = "translate";
+        _currentSource = "";
+        _currentTarget = _config.TargetLanguage;
+
+        popup.SetReOcrAvailable(false);
+        popup.ConfigureLanguages(_config.QuickLanguages, _currentTarget);
+        popup.ConfigureMode("translate", true);
+        popup.ShowSource(I18n.T("Str_VisionOcrReading"), EngineLabel());
+        popup.UpdateStreamSource(I18n.T("Str_VisionOcrReading"), revealEditButton: false);
+
+        try
+        {
+            string baseUrl;
+            if (childMode)
+            {
+                popup.SetStatus(I18n.T("Str_StatusPreparingLocal"));
+                var reply = await AppIpcClient.SendAsync("ENSURE_ENGINE", connectTimeoutMs: 2000, ct);
+                if (reply == null || !reply.StartsWith("OK\t", StringComparison.Ordinal))
+                {
+                    var msg = reply != null && reply.StartsWith("ERR\t", StringComparison.Ordinal)
+                        ? reply[4..]
+                        : I18n.T("Str_ErrMainIpc");
+                    if (!ct.IsCancellationRequested && !isDisposed()) popup.ShowError(msg);
+                    return;
+                }
+                baseUrl = reply[3..];
+            }
+            else
+            {
+                var ready = await EnsureEngineAsync(ct);
+                if (!ready.Ok)
+                {
+                    if (!ct.IsCancellationRequested && !isDisposed()) popup.ShowError(ready.Message);
+                    return;
+                }
+                baseUrl = _engine!.BaseUrl;
+            }
+
+            if (isDisposed() || ct.IsCancellationRequested) return;
+
+            popup.SetStatus(I18n.T("Str_VisionOcrTranslating"));
+            popup.StartStreaming();
+
+            if (childMode) _ = AppIpcClient.SendAsync("TRANSLATE_ACTIVE");
+            else _engine?.BeginTranslateLease();
+
+            var imageDataUrl = await Task.Run(() =>
+            {
+                using var work = tryCloneCaptured();
+                return work == null ? null : OcrService.EncodeBitmapToPngDataUrl(work);
+            }, ct);
+            if (string.IsNullOrEmpty(imageDataUrl) || isDisposed() || ct.IsCancellationRequested)
+            {
+                if (childMode) _ = AppIpcClient.SendAsync("TRANSLATE_IDLE");
+                else _engine?.EndTranslateLease();
+                return;
+            }
+            var capturedSource = "";
+            try
+            {
+                await Task.Run(async () =>
+                {
+                    await foreach (var piece in TranslationService.StreamVisionTranslateAsync(
+                        imageDataUrl,
+                        _config,
+                        baseUrl,
+                        onSourceProgress: partial =>
+                        {
+                            if (isDisposed() || ct.IsCancellationRequested) return;
+                            Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                if (!isDisposed()) popup.UpdateStreamSource(partial, revealEditButton: false);
+                            }));
+                        },
+                        onSourceComplete: src =>
+                        {
+                            var finalSrc = _config.SmartJoinLines && !string.IsNullOrWhiteSpace(src)
+                                ? TextGrabber.CleanLineBreaks(src)
+                                : src;
+                            capturedSource = finalSrc;
+                            if (isDisposed() || ct.IsCancellationRequested) return;
+                            Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                if (isDisposed()) return;
+                                _currentSource = finalSrc;
+                                _currentTarget = string.IsNullOrWhiteSpace(finalSrc)
+                                    ? _config.TargetLanguage
+                                    : TranslationService.ResolveTarget(finalSrc, _config, null);
+                                popup.UpdateStreamSource(finalSrc, revealEditButton: true);
+                                popup.ConfigureLanguages(_config.QuickLanguages, _currentTarget);
+                                popup.SetStatus(FormatModeStatus("translate", _currentTarget, isDict: false));
+                            }));
+                        },
+                        ct: ct))
+                    {
+                        popup.AppendChunk(piece);
+                    }
+                }, ct);
+            }
+            finally
+            {
+                if (childMode) _ = AppIpcClient.SendAsync("TRANSLATE_IDLE");
+                else _engine?.EndTranslateLease();
+            }
+
+            if (childMode) _ = AppIpcClient.SendAsync("MARK_USED");
+            else _engine?.MarkUsed();
+
+            if (!ct.IsCancellationRequested && !isDisposed())
+            {
+                popup.Finish(isDict: false);
+                if (_config.HistoryEnabled && !string.IsNullOrWhiteSpace(popup.CurrentResult))
+                {
+                    var histSrc = string.IsNullOrWhiteSpace(capturedSource)
+                        ? I18n.T("Str_VisionOcrHistFallback")
+                        : capturedSource;
+                    HistoryService.Add(histSrc, popup.CurrentResult, _currentTarget, "translate", EngineLabel());
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!ct.IsCancellationRequested && !isDisposed())
+                popup.ShowError(I18n.T("Str_ErrTranslateTimeout"));
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested && !isDisposed())
+                popup.ShowError(I18n.Format("Str_ErrTranslateFail", ex.Message));
+        }
     }
 
     private async Task<(bool Ok, string Message)> EnsureEngineAsync(CancellationToken ct)
     {
-        if (_engine == null) return (false, "引擎未初始化");
-        // 用 IsReady 而不是 IsRunning：进程刚启动、模型还在加载时 IsRunning 已经为 true，
-        // 此时直接发请求会失败；走 LoadAsync 会排队等加载完成再返回。
-        if (_engine.IsReady)
-        {
-            _engine.MarkUsed();
-            return (true, "就绪");
-        }
+        if (_engine == null) return (false, I18n.T("Str_ErrEngineNotInit"));
 
-        var models = _engine.ScanModels(_config.CustomModelPaths);
+        var models = _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels);
         if (models.Count == 0)
-            return (false, "还没有可用的本地 .gguf 模型。\n\n请在「设置 → 模型与引擎」中下载模型或手动添加电脑中的 .gguf 文件。");
+            return (false, I18n.T("Str_ErrNoLocalModel"));
 
         var model = models.FirstOrDefault(m =>
                         string.Equals(m.DisplayName, _config.SelectedModel, StringComparison.OrdinalIgnoreCase))
@@ -1460,7 +1871,19 @@ public partial class App : System.Windows.Application
             AppConfig.Update(c => c.SelectedModel = model.DisplayName);
         }
 
-        _popup?.SetStatus($"正在加载 {model.DisplayName} …");
+        if (model.HasVision)
+            _ = OfflineOcrClient.ShutdownWorkerAsync();
+
+        // 仅当当前已就绪的 llama-server 恰好加载着目标模型和 mmproj 时才直接复用
+        if (_engine.IsReady
+            && string.Equals(_engine.LoadedModelPath ?? "", model.FilePath, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(_engine.LoadedMmprojPath ?? "", model.MmprojPath ?? "", StringComparison.OrdinalIgnoreCase))
+        {
+            _engine.MarkUsed();
+            return (true, "就绪");
+        }
+
+        _popup?.SetStatus(I18n.Format("Str_StatusLoadingModel", model.DisplayName));
         var useGpu = _config.UseGpu;
         if (useGpu && !_engine.SupportsGpu)
         {
@@ -1470,15 +1893,31 @@ public partial class App : System.Windows.Application
         }
 
         var layers = useGpu ? Math.Max(1, _config.GpuLayers) : 0;
-        return await _engine.LoadAsync(model.FilePath, layers, _config.ContextSize, ct);
+        return await _engine.LoadAsync(model.FilePath, layers, _config.ContextSize, ct, mmprojPath: model.MmprojPath);
     }
 
     private async Task PrewarmAsync()
     {
         try
         {
-            var result = await EnsureEngineAsync(CancellationToken.None);
-            Log(result.Ok ? "prewarm ok" : "prewarm failed: " + result.Message);
+            var isVision = IsLocalVisionActive(out _);
+            if (isVision)
+                _ = OfflineOcrClient.ShutdownWorkerAsync();
+
+            if (string.Equals(_config.Engine, "local", StringComparison.OrdinalIgnoreCase))
+            {
+                var result = await EnsureEngineAsync(CancellationToken.None);
+                Log(result.Ok ? "prewarm ok" : "prewarm failed: " + result.Message);
+            }
+
+            if (!isVision
+                && !string.Equals(_config.OcrEngineMode, "system", StringComparison.OrdinalIgnoreCase)
+                && (_config.PrewarmModel || _config.OcrIdleUnloadSeconds != 0)
+                && OfflineOcrClient.IsReady(AppContext.BaseDirectory, _config))
+            {
+                var ocrRes = await OfflineOcrClient.PrewarmWorkerAsync(AppContext.BaseDirectory, _config);
+                Log(ocrRes.Ok ? "ocr prewarm ok" : "ocr prewarm failed: " + ocrRes.Message);
+            }
         }
         catch (Exception ex)
         {
@@ -1501,14 +1940,14 @@ public partial class App : System.Windows.Application
             _pendingUpdate = info;
             if (_updateItem != null)
             {
-                _updateItem.Text = $"发现新版本 v{info.Version}…";
+                _updateItem.Text = I18n.Format("Str_UpdateFoundTray", info.Version);
                 _updateItem.Tag = new TrayMenuItemTag(TrayIconKind.Update, IsAccent: true);
             }
 
             try
             {
-                _tray?.ShowBalloonTip(6000, "QuickTrans 有新版本",
-                    $"当前 v{UpdateService.CurrentVersion} → v{info.Version}，点击设置页「关于与更新」可升级。",
+                _tray?.ShowBalloonTip(6000, I18n.T("Str_UpdateBalloonTitle"),
+                    I18n.Format("Str_UpdateBalloonBody", UpdateService.CurrentVersion, info.Version),
                     WinForms.ToolTipIcon.Info);
             }
             catch { /* 气泡提示失败不影响主流程 */ }
@@ -1534,7 +1973,7 @@ public partial class App : System.Windows.Application
         _checkingUpdate = true;
         if (_updateItem != null)
         {
-            _updateItem.Text = "正在检查更新…";
+            _updateItem.Text = I18n.T("Str_TrayChecking");
             _updateItem.Enabled = false;
         }
 
@@ -1546,13 +1985,13 @@ public partial class App : System.Windows.Application
                 _pendingUpdate = info;
                 if (_updateItem != null)
                 {
-                    _updateItem.Text = $"发现新版本 v{info.Version}…";
+                    _updateItem.Text = I18n.Format("Str_UpdateFoundTray", info.Version);
                     _updateItem.Tag = new TrayMenuItemTag(TrayIconKind.Update, IsAccent: true);
                 }
                 try
                 {
-                    _tray?.ShowBalloonTip(6000, "QuickTrans 有新版本",
-                        $"当前 v{UpdateService.CurrentVersion} → v{info.Version}，点托盘左键打开设置即可升级。",
+                    _tray?.ShowBalloonTip(6000, I18n.T("Str_UpdateBalloonTitle"),
+                        I18n.Format("Str_UpdateBalloonBody", UpdateService.CurrentVersion, info.Version),
                         WinForms.ToolTipIcon.Info);
                 }
                 catch { }
@@ -1560,11 +1999,11 @@ public partial class App : System.Windows.Application
             }
             else
             {
-                if (_updateItem != null) _updateItem.Text = "检查更新";
+                if (_updateItem != null) _updateItem.Text = I18n.T("Str_TrayCheckUpdate");
                 try
                 {
-                    _tray?.ShowBalloonTip(4000, "已是最新版本",
-                        $"当前版本 v{UpdateService.CurrentVersion} 已是最新。",
+                    _tray?.ShowBalloonTip(4000, I18n.T("Str_UpToDateTitle"),
+                        I18n.Format("Str_UpToDateBody", UpdateService.CurrentVersion),
                         WinForms.ToolTipIcon.Info);
                 }
                 catch { }
@@ -1572,11 +2011,11 @@ public partial class App : System.Windows.Application
         }
         catch (Exception ex)
         {
-            if (_updateItem != null) _updateItem.Text = "检查更新";
+            if (_updateItem != null) _updateItem.Text = I18n.T("Str_TrayCheckUpdate");
             try
             {
-                _tray?.ShowBalloonTip(4000, "检查更新失败",
-                    "暂时无法连接更新服务器，请稍后重试。",
+                _tray?.ShowBalloonTip(4000, I18n.T("Str_UpdateFailTitle"),
+                    I18n.T("Str_UpdateFailBody"),
                     WinForms.ToolTipIcon.Warning);
             }
             catch { }
@@ -1606,6 +2045,26 @@ public partial class App : System.Windows.Application
         {
             Log("open update page failed: " + ex.Message);
         }
+    }
+
+    /// <summary>解析安装向导传入的 --install-lang=<lang> 参数。</summary>
+    private static string? ParseInstallLangArg()
+    {
+        const string prefix = "--install-lang=";
+        try
+        {
+            foreach (var arg in Environment.GetCommandLineArgs())
+            {
+                if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    var raw = arg[prefix.Length..].Trim();
+                    if (!string.IsNullOrEmpty(raw))
+                        return I18n.ResolveLanguageCode(raw);
+                }
+            }
+        }
+        catch { }
+        return null;
     }
 
     /// <summary>解析安装向导传入的 --install-components=a,b 参数。</summary>
@@ -1675,6 +2134,33 @@ public partial class App : System.Windows.Application
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    private static IntPtr CaptureExternalForegroundWindow()
+    {
+        try
+        {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return IntPtr.Zero;
+            _ = GetWindowThreadProcessId(fg, out var pid);
+            if (pid != 0)
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                if (string.Equals(proc.ProcessName, "QuickTrans", StringComparison.OrdinalIgnoreCase))
+                    return IntPtr.Zero;
+            }
+            return fg;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
     private const int SW_RESTORE = 9;
     private const uint WM_CLOSE = 0x0010;
 
@@ -1683,6 +2169,7 @@ public partial class App : System.Windows.Application
         try
         {
             var cfg = AppConfig.Load();
+            I18n.Apply(cfg.UiLanguage);
             var engine = new EngineManager(AppContext.BaseDirectory, cfg.EngineVariant);
 
             // 向主进程查询已加载模型路径 + 已有窗口矩形（用于智能避让定位，避免遮挡浮窗/历史窗）
@@ -1726,6 +2213,7 @@ public partial class App : System.Windows.Application
         try
         {
             var cfg = AppConfig.Load();
+            I18n.Apply(cfg.UiLanguage);
             var win = new WelcomeWindow(cfg.Theme);
             win.Closed += (_, _) => Shutdown();
             WindowPlacer.SurfaceWindow(win);
@@ -1741,6 +2229,7 @@ public partial class App : System.Windows.Application
         try
         {
             var cfg = AppConfig.Load();
+            I18n.Apply(cfg.UiLanguage);
             var auto = ParseComponentArg();
             var mgr = new ComponentManager(AppContext.BaseDirectory);
             var win = auto.Length > 0
@@ -1761,6 +2250,7 @@ public partial class App : System.Windows.Application
         try
         {
             var cfg = AppConfig.Load();
+            I18n.Apply(cfg.UiLanguage);
             var rectsReply = await AppIpcClient.SendAsync("GET_WINDOW_RECTS\thistory", connectTimeoutMs: 600);
             var avoidRects = rectsReply != null && rectsReply.StartsWith("OK\t", StringComparison.Ordinal)
                 ? WindowPlacer.ParseRects(rectsReply[3..])
@@ -1792,11 +2282,12 @@ public partial class App : System.Windows.Application
         try
         {
             _config = AppConfig.Load();
+            I18n.Apply(_config.UiLanguage);
             _currentSource = "";
             _currentTarget = _config.TargetLanguage;
             _currentMode = "translate";
 
-            var hint = "输入后按 Ctrl+Enter 翻译";
+            var hint = I18n.T("Str_InputPromptDefault");
             const string prefix = "--input-hint=";
             foreach (var arg in Environment.GetCommandLineArgs())
             {
@@ -1827,6 +2318,7 @@ public partial class App : System.Windows.Application
             {
                 // 每次翻译前重读一次配置，保证在设置页刚改完的接口/模型立即生效
                 _config = AppConfig.Load();
+                I18n.Apply(_config.UiLanguage, popup.Resources);
                 popup.ApplyTheme(_config.Theme, _config.PopupOpacity);
                 popup.ApplyLayoutAndFont(_config);
                 popup.ApplyTtsVisibility(_config.TtsEnabled);
@@ -1848,14 +2340,14 @@ public partial class App : System.Windows.Application
 
                 popup.ConfigureLanguages(_config.QuickLanguages, target);
                 popup.ConfigureMode(effectiveMode, supportsModes);
-                popup.StartManualTranslate(EngineLabel(), target);
+                popup.StartManualTranslate(EngineLabel(), I18n.LangDisplayName(target));
 
                 try
                 {
                     var baseUrl = "";
                     if (!string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase))
                     {
-                        popup.SetStatus("正在准备本地模型…");
+                        popup.SetStatus(I18n.T("Str_StatusPreparingLocal"));
                         var reply = await AppIpcClient.SendAsync("ENSURE_ENGINE", connectTimeoutMs: 2000, ct);
                         if (reply != null && reply.StartsWith("OK\t", StringComparison.Ordinal))
                         {
@@ -1865,7 +2357,7 @@ public partial class App : System.Windows.Application
                         {
                             var msg = reply != null && reply.StartsWith("ERR\t", StringComparison.Ordinal)
                                 ? reply[4..]
-                                : "无法连接到主程序，请重试。";
+                                : I18n.T("Str_ErrMainIpc");
                             if (!ct.IsCancellationRequested) popup.ShowError(msg);
                             return;
                         }
@@ -1899,18 +2391,18 @@ public partial class App : System.Windows.Application
 
                     if (!ct.IsCancellationRequested)
                     {
-                        popup.Finish();
+                        popup.Finish(isDict);
                         if (_config.HistoryEnabled && !string.IsNullOrWhiteSpace(popup.CurrentResult))
                             HistoryService.Add(source, popup.CurrentResult, target, isDict ? "dict" : effectiveMode, EngineLabel());
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    if (!ct.IsCancellationRequested) popup.ShowError("翻译超时，请检查网络或接口设置后重试。");
+                    if (!ct.IsCancellationRequested) popup.ShowError(I18n.T("Str_ErrTranslateTimeout"));
                 }
                 catch (Exception ex)
                 {
-                    if (!ct.IsCancellationRequested) popup.ShowError("翻译失败：" + ex.Message);
+                    if (!ct.IsCancellationRequested) popup.ShowError(I18n.Format("Str_ErrTranslateFail", ex.Message));
                 }
             }
 
@@ -1920,13 +2412,21 @@ public partial class App : System.Windows.Application
                 await RunTranslateAsync(text, target);
             };
 
+            popup.SourceEditSubmitted += async text =>
+            {
+                var target = string.IsNullOrWhiteSpace(_currentTarget)
+                    ? null
+                    : TranslationService.ResolveTarget(text, _config, _currentTarget);
+                await RunTranslateAsync(text, target);
+            };
+
             popup.LanguageRequested += async lang =>
             {
                 if (string.IsNullOrWhiteSpace(_currentSource))
                 {
                     _currentTarget = lang;
                     popup.ConfigureLanguages(_config.QuickLanguages, lang);
-                    popup.SetStatus($"将翻译为 {lang} · 输入后按 Ctrl+Enter 翻译");
+                    popup.SetStatus(I18n.Format("Str_StatusModeTransWait", I18n.LangDisplayName(lang)));
                     return;
                 }
                 await RunTranslateAsync(_currentSource, lang);
@@ -1939,9 +2439,9 @@ public partial class App : System.Windows.Application
                 {
                     popup.SetStatus(mode switch
                     {
-                        "polish" => "润色模式 · 输入后按 Ctrl+Enter",
-                        "explain" => "解释模式 · 输入后按 Ctrl+Enter",
-                        _ => $"将翻译为 {_currentTarget} · 输入后按 Ctrl+Enter",
+                        "polish" => I18n.T("Str_StatusModePolishWait"),
+                        "explain" => I18n.T("Str_StatusModeExplainWait"),
+                        _ => I18n.Format("Str_StatusModeTransWait", I18n.LangDisplayName(_currentTarget)),
                     });
                     return;
                 }
@@ -2106,14 +2606,31 @@ public partial class App : System.Windows.Application
         try
         {
             _config = AppConfig.Load();
+            I18n.Apply(_config.UiLanguage);
             _currentSource = "";
             _currentTarget = _config.TargetLanguage;
 
             Int32Rect? ocrRegion = null;
+            System.Drawing.Bitmap? ocrCaptured = null;
+            string? ocrCaptureErr = null;
+            var ocrSourceHwnd = IntPtr.Zero;
             TranslateJobPayload? job = null;
 
             if (ocrMode)
             {
+                foreach (var a in Environment.GetCommandLineArgs())
+                {
+                    if (a.StartsWith("--ocr-source=", StringComparison.OrdinalIgnoreCase)
+                        && long.TryParse(a["--ocr-source=".Length..], out var rawHwnd)
+                        && rawHwnd != 0)
+                    {
+                        ocrSourceHwnd = new IntPtr(rawHwnd);
+                        break;
+                    }
+                }
+                if (ocrSourceHwnd == IntPtr.Zero)
+                    ocrSourceHwnd = CaptureExternalForegroundWindow();
+
                 var selector = new ScreenSelector();
                 selector.ShowDialog();
                 ocrRegion = selector.SelectedRegion;
@@ -2122,6 +2639,7 @@ public partial class App : System.Windows.Application
                     Shutdown();
                     return;
                 }
+                (ocrCaptured, ocrCaptureErr) = await CaptureRegionAfterSelectorAsync(ocrRegion.Value);
             }
             else
             {
@@ -2167,6 +2685,7 @@ public partial class App : System.Windows.Application
             async Task RunTranslateAsync(string source, string? forcedTarget, bool isRetranslate)
             {
                 _config = AppConfig.Load();
+                I18n.Apply(_config.UiLanguage, popup.Resources);
                 popup.ApplyTheme(_config.Theme, _config.PopupOpacity);
                 popup.ApplyLayoutAndFont(_config);
                 popup.ApplyTtsVisibility(_config.TtsEnabled);
@@ -2189,7 +2708,7 @@ public partial class App : System.Windows.Application
 
                 popup.ConfigureLanguages(_config.QuickLanguages, target);
                 popup.ConfigureMode(effectiveMode, supportsModes);
-                if (isRetranslate) popup.StartTranslate(target);
+                if (isRetranslate) popup.StartTranslate(I18n.LangDisplayName(target));
                 else popup.ShowSource(source, EngineLabel());
 
                 try
@@ -2197,7 +2716,7 @@ public partial class App : System.Windows.Application
                     var baseUrl = "";
                     if (!string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase))
                     {
-                        popup.SetStatus("正在准备本地模型…");
+                        popup.SetStatus(I18n.T("Str_StatusPreparingLocal"));
                         var reply = await AppIpcClient.SendAsync("ENSURE_ENGINE", connectTimeoutMs: 2000, ct);
                         if (reply != null && reply.StartsWith("OK\t", StringComparison.Ordinal))
                         {
@@ -2207,7 +2726,7 @@ public partial class App : System.Windows.Application
                         {
                             var msg = reply != null && reply.StartsWith("ERR\t", StringComparison.Ordinal)
                                 ? reply[4..]
-                                : "无法连接到主程序，请重试。";
+                                : I18n.T("Str_ErrMainIpc");
                             if (!ct.IsCancellationRequested) popup.ShowError(msg);
                             return;
                         }
@@ -2241,18 +2760,18 @@ public partial class App : System.Windows.Application
 
                     if (!ct.IsCancellationRequested)
                     {
-                        popup.Finish();
+                        popup.Finish(isDict);
                         if (_config.HistoryEnabled && !string.IsNullOrWhiteSpace(popup.CurrentResult))
                             HistoryService.Add(source, popup.CurrentResult, target, isDict ? "dict" : effectiveMode, EngineLabel());
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    if (!ct.IsCancellationRequested) popup.ShowError("翻译超时，请检查网络或接口设置后重试。");
+                    if (!ct.IsCancellationRequested) popup.ShowError(I18n.T("Str_ErrTranslateTimeout"));
                 }
                 catch (Exception ex)
                 {
-                    if (!ct.IsCancellationRequested) popup.ShowError("翻译失败：" + ex.Message);
+                    if (!ct.IsCancellationRequested) popup.ShowError(I18n.Format("Str_ErrTranslateFail", ex.Message));
                 }
             }
 
@@ -2267,6 +2786,15 @@ public partial class App : System.Windows.Application
                 _currentMode = mode;
                 if (string.IsNullOrWhiteSpace(_currentSource)) return;
                 await RunTranslateAsync(_currentSource, _currentTarget, isRetranslate: true);
+            };
+
+            popup.SourceEditSubmitted += async text =>
+            {
+                _currentSource = text;
+                var target = string.IsNullOrWhiteSpace(_currentTarget)
+                    ? null
+                    : TranslationService.ResolveTarget(text, _config, _currentTarget);
+                await RunTranslateAsync(text, target, isRetranslate: true);
             };
 
             popup.HistoryRequested += () =>
@@ -2337,6 +2865,13 @@ public partial class App : System.Windows.Application
                 Shutdown();
             };
 
+            if (ocrMode && ocrRegion.HasValue)
+            {
+                if (ocrSourceHwnd != IntPtr.Zero) popup.SetSourceWindow(ocrSourceHwnd);
+                popup.SetAnchor(ocrRegion.Value);
+                popup.ShowSource(I18n.T("Str_OcrRecognizing"), "OCR");
+            }
+
             popup.Show();
             var hwnd = new WindowInteropHelper(popup).Handle;
             if (hwnd != IntPtr.Zero)
@@ -2345,16 +2880,16 @@ public partial class App : System.Windows.Application
 
             if (ocrMode && ocrRegion.HasValue)
             {
-                popup.ShowSource("正在识别截图…", "OCR");
-                var r = ocrRegion.Value;
-                var (ok, text, error) = await OcrService.RecognizeRegionAsync(r.X, r.Y, r.Width, r.Height);
-                if (!ok)
+                if (ocrCaptured == null)
                 {
-                    popup.ShowError(error);
+                    popup.ShowError(ocrCaptureErr ?? I18n.T("Str_OcrRegionTooSmall"));
                     return;
                 }
-                if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
-                await RunTranslateAsync(text, null, isRetranslate: false);
+                await ExecuteOcrCaptureAsync(popup, ocrCaptured, async recognized =>
+                {
+                    if (_config.SmartJoinLines) recognized = TextGrabber.CleanLineBreaks(recognized);
+                    await RunTranslateAsync(recognized, null, isRetranslate: false);
+                }, childMode: true);
             }
             else if (job != null)
             {
@@ -2571,15 +3106,21 @@ public partial class App : System.Windows.Application
 
         if (command.StartsWith("LOAD_MODEL\t", StringComparison.Ordinal))
         {
-            var filePath = command["LOAD_MODEL\t".Length..];
+            var rest = command["LOAD_MODEL\t".Length..];
+            var tab = rest.IndexOf('\t');
+            var filePath = tab >= 0 ? rest[..tab] : rest;
+            var mmprojPath = tab >= 0 ? rest[(tab + 1)..] : null;
             return await Dispatcher.InvokeAsync(async () =>
             {
                 ApplyReloadedConfig();
                 if (_engine == null) return "ERR\t引擎未初始化";
 
+                if (!string.IsNullOrWhiteSpace(mmprojPath))
+                    _ = OfflineOcrClient.ShutdownWorkerAsync();
+
                 var useGpu = _config.UseGpu && _engine.SupportsGpu;
                 var layers = useGpu ? Math.Max(1, _config.GpuLayers) : 0;
-                var (ok, msg) = await _engine.LoadAsync(filePath, layers, _config.ContextSize);
+                var (ok, msg) = await _engine.LoadAsync(filePath, layers, _config.ContextSize, mmprojPath: mmprojPath);
                 return ok ? "OK\t" + filePath : "ERR\t" + msg;
             }).Task.Unwrap();
         }
@@ -2608,10 +3149,30 @@ public partial class App : System.Windows.Application
         var oldOcrHotkey = _config.OcrHotkey;
         var oldReplaceHotkey = _config.ReplaceHotkey;
         var oldDoubleCtrlC = _config.DoubleCtrlCEnabled;
+        var oldOcrMode = _config.OcrEngineMode;
+        var oldOcrIdle = _config.OcrIdleUnloadSeconds;
+        var oldOcrCls = _config.OcrUseCls;
+        var oldOcrModel = _config.SelectedOcrModel;
+        var oldPrewarm = _config.PrewarmModel;
 
         _config.CopyFrom(AppConfig.Load());
+        I18n.Apply(_config.UiLanguage);
 
         // 同步浮窗静态与实例参数
+        var visionActive = IsLocalVisionActive(out _);
+        if (visionActive
+            || string.Equals(_config.OcrEngineMode, "system", StringComparison.OrdinalIgnoreCase)
+            || OfflineOcrClient.EffectiveIdleSeconds(_config) == 0
+            || !string.Equals(_config.OcrEngineMode, oldOcrMode, StringComparison.OrdinalIgnoreCase)
+            || _config.OcrIdleUnloadSeconds != oldOcrIdle
+            || _config.PrewarmModel != oldPrewarm
+            || _config.OcrUseCls != oldOcrCls
+            || !string.Equals(_config.SelectedOcrModel, oldOcrModel, StringComparison.OrdinalIgnoreCase))
+        {
+            _ = OfflineOcrClient.ShutdownWorkerAsync();
+        }
+        if (_config.PrewarmModel && !oldPrewarm)
+            _ = PrewarmAsync();
         PopupWindow.AutoCloseEnabled = _config.PopupAutoClose;
         PopupWindow.AutoCloseSeconds = _config.PopupAutoCloseSeconds;
         PopupWindow.AutoClosePauseOnHover = _config.PopupAutoClosePauseOnHover;
@@ -2647,10 +3208,19 @@ public partial class App : System.Windows.Application
             _engine?.SwitchEngine(_config.EngineVariant);
             Log($"engine dir now {_engine?.EngineDir}");
         }
-        else if (_config.UseGpu != oldUseGpu && _engine is { IsRunning: true })
+        else if (_engine is { IsRunning: true })
         {
-            Log($"useGpu -> {_config.UseGpu}, unload current model");
-            _engine.Unload();
+            var isApi = string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
+            var activeModel = isApi ? null : _engine.ResolveSelectedModel(_config);
+            if (_config.UseGpu != oldUseGpu
+                || isApi
+                || activeModel == null
+                || !string.Equals(_engine.LoadedModelPath ?? "", activeModel.FilePath, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(_engine.LoadedMmprojPath ?? "", activeModel.MmprojPath ?? "", StringComparison.OrdinalIgnoreCase))
+            {
+                Log($"config reload: unload running model {_engine.LoadedModelPath ?? "(none)"} (engine={_config.Engine}, selected={_config.SelectedModel})");
+                _engine.Unload();
+            }
         }
 
         AutoStartService.Sync(_config.AutoStart);
@@ -3045,6 +3615,7 @@ public partial class App : System.Windows.Application
         // 只有真正持有互斥体的实例才能释放，否则会抛 ApplicationException
         if (_ownsMutex)
         {
+            try { OfflineOcrClient.ShutdownWorkerAsync().Wait(300); } catch { }
             try { _mutex?.ReleaseMutex(); } catch { /* 已释放或非持有者 */ }
         }
 

@@ -1,12 +1,21 @@
 <Application x:Class="QuickTrans.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sys="clr-namespace:System;assembly=System.Runtime"
              ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
         <!-- Windows 11 现代字体栈：优先 Variable 字体与高分屏清晰英文 + 雅黑中文 -->
         <FontFamily x:Key="UiFont">Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI</FontFamily>
         <FontFamily x:Key="DisplayFont">Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI</FontFamily>
         <FontFamily x:Key="MonoFont">Cascadia Mono, Cascadia Code, Consolas, Microsoft YaHei UI</FontFamily>
+
+        <sys:Double x:Key="FontSizeHint">12.0</sys:Double>
+
+        <SolidColorBrush x:Key="BrushMenuBg" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="BrushMenuBorder" Color="#D4D8E4" />
+        <SolidColorBrush x:Key="BrushMenuText" Color="#14151A" />
+        <SolidColorBrush x:Key="BrushMenuMuted" Color="#646876" />
+        <SolidColorBrush x:Key="BrushMenuHover" Color="#DFE3EE" />
 
         <!-- 统一 24×24 矢量图标库（Lucide / Fluent 风格线性几何） -->
         <StreamGeometry x:Key="IconTranslate">M5 8l6 6 M4 14l6-6 2-3 M2 5h12 M7 2h1 M12 18h10 M17 12l5 10 M17 12l-5 10</StreamGeometry>
@@ -35,6 +44,163 @@
         <StreamGeometry x:Key="IconBolt">M13 2L4 14h7l-1 8 9-12h-7z</StreamGeometry>
         <StreamGeometry x:Key="IconBox">M12 2l8.5 4.9v10.2L12 22l-8.5-4.9V6.9z M3.5 6.9L12 12l8.5-5.1 M12 12v10</StreamGeometry>
         <StreamGeometry x:Key="IconChevronDown">M6 9l6 6 6-6</StreamGeometry>
+        <StreamGeometry x:Key="IconEdit">M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z</StreamGeometry>
+
+        <!-- 全局现代右键菜单、圆角悬停提示与可复制只读文本样式 -->
+        <Style x:Key="ModernMenuItem" TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource BrushMenuText}" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Bd" Background="Transparent" CornerRadius="5"
+                                Padding="{TemplateBinding Padding}" Margin="4,1">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter Grid.Column="0" ContentSource="Header" VerticalAlignment="Center"
+                                                  RecognizesAccessKey="True" />
+                                <TextBlock Grid.Column="1" Text="{TemplateBinding InputGestureText}"
+                                           FontFamily="{StaticResource MonoFont}" FontSize="11"
+                                           Foreground="{DynamicResource BrushMenuMuted}"
+                                           Margin="18,0,0,0" VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BrushMenuHover}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.42" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ModernMenuSeparator" TargetType="Separator">
+            <Setter Property="Margin" Value="8,4" />
+            <Setter Property="Height" Value="1" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator">
+                        <Border Height="1" Background="{DynamicResource BrushMenuBorder}" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ModernContextMenu" TargetType="ContextMenu">
+            <Setter Property="HasDropShadow" Value="False" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="MinWidth" Value="168" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{DynamicResource BrushMenuBg}"
+                                BorderBrush="{DynamicResource BrushMenuBorder}"
+                                BorderThickness="1" CornerRadius="8" Padding="0,4" Margin="6">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.14" Color="#101422" />
+                            </Border.Effect>
+                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <ContextMenu x:Key="ModernTextBoxContextMenu" x:Shared="False" Style="{StaticResource ModernContextMenu}">
+            <MenuItem Header="{DynamicResource Str_CtxCut}" InputGestureText="Ctrl+X" Style="{StaticResource ModernMenuItem}"
+                      Command="ApplicationCommands.Cut"
+                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+            <MenuItem Header="{DynamicResource Str_CtxCopy}" InputGestureText="Ctrl+C" Style="{StaticResource ModernMenuItem}"
+                      Command="ApplicationCommands.Copy"
+                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+            <MenuItem Header="{DynamicResource Str_CtxPaste}" InputGestureText="Ctrl+V" Style="{StaticResource ModernMenuItem}"
+                      Command="ApplicationCommands.Paste"
+                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+            <Separator Style="{StaticResource ModernMenuSeparator}" />
+            <MenuItem Header="{DynamicResource Str_CtxSelectAll}" InputGestureText="Ctrl+A" Style="{StaticResource ModernMenuItem}"
+                      Command="ApplicationCommands.SelectAll"
+                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+        </ContextMenu>
+
+        <ContextMenu x:Key="ReadOnlyTextBoxContextMenu" x:Shared="False" Style="{StaticResource ModernContextMenu}">
+            <MenuItem Header="{DynamicResource Str_CtxCopy}" InputGestureText="Ctrl+C" Style="{StaticResource ModernMenuItem}"
+                      Command="ApplicationCommands.Copy"
+                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+            <MenuItem Header="{DynamicResource Str_CtxSelectAll}" InputGestureText="Ctrl+A" Style="{StaticResource ModernMenuItem}"
+                      Command="ApplicationCommands.SelectAll"
+                      CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+        </ContextMenu>
+
+        <Style TargetType="ToolTip">
+            <Setter Property="HasDropShadow" Value="False" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="MaxWidth" Value="340" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushMenuText}" />
+            <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeHint}" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}" TextWrapping="Wrap" LineHeight="19"
+                                   Foreground="{DynamicResource BrushMenuText}" />
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToolTip">
+                        <Border Background="{DynamicResource BrushMenuBg}"
+                                BorderBrush="{DynamicResource BrushMenuBorder}"
+                                BorderThickness="1" CornerRadius="8" Padding="11,7" Margin="6"
+                                MaxWidth="{TemplateBinding MaxWidth}">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.14" Color="#101422" />
+                            </Border.Effect>
+                            <ContentPresenter />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SelectableTextStyle" TargetType="TextBox">
+            <Setter Property="IsReadOnly" Value="True" />
+            <Setter Property="IsReadOnlyCaretVisible" Value="False" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Cursor" Value="IBeam" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
+            <Setter Property="ContextMenu" Value="{StaticResource ReadOnlyTextBoxContextMenu}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False" Padding="0"
+                                      HorizontalScrollBarVisibility="Hidden"
+                                      VerticalScrollBarVisibility="Hidden" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <!-- 现代细条透明圆角滚动条：深浅主题通用 -->
         <Style TargetType="{x:Type ScrollBar}">

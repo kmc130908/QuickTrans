@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         xmlns:v="clr-namespace:QuickTrans.Views"
-        Title="欢迎使用 QuickTrans" Width="590" Height="500"
+        Title="{DynamicResource Str_WelTitle}" Width="610" Height="545"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource BrushWindowBg}"
         Foreground="{DynamicResource BrushTextPrimary}"
@@ -75,11 +75,11 @@
 
             <!-- 第 1 页：核心触发方式 -->
             <StackPanel x:Name="Page1">
-                <TextBlock Text="四种方式，随选随译" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
+                <TextBlock Text="{DynamicResource Str_WelP1Header}" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
                            Foreground="{DynamicResource BrushTextPrimary}" />
                 <TextBlock Margin="0,8,0,6" FontSize="13" Foreground="{DynamicResource BrushTextSecondary}"
                            TextWrapping="Wrap" LineHeight="21"
-                           Text="在任意软件中都能快速呼出翻译，且默认不抢焦点、不破坏选区：" />
+                           Text="{DynamicResource Str_WelP1Sub}" />
 
                 <Border Style="{StaticResource GuideCard}">
                     <Grid>
@@ -92,10 +92,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="划词 / 手动输入  ·  Ctrl+Q" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP1C1Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="选中文字按 Ctrl+Q 弹出译文（可选在设置中开启「连按两次 Ctrl+C」触发）；未选文字时自动切为输入框，按 Ctrl+Enter 提交。" />
+                                       Text="{DynamicResource Str_WelP1C1Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -111,10 +111,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="多屏截图翻译  ·  Alt+S" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP1C2Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="支持跨多显示器框选任意区域，调用 Windows 离线 OCR 识别并翻译，适合图片、视频字幕和不可复制界面。" />
+                                       Text="{DynamicResource Str_WelP1C2Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -130,10 +130,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="一键替换翻译  ·  Alt+R" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP1C3Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="在聊天框、文档或邮件里选中文字按 Alt+R，翻译后直接粘贴替换原文（也可点浮窗顶部「替换」按钮）。" />
+                                       Text="{DynamicResource Str_WelP1C3Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -141,11 +141,11 @@
 
             <!-- 第 2 页：阅读与写作增强 -->
             <StackPanel x:Name="Page2" Visibility="Collapsed">
-                <TextBlock Text="不只是翻译：词典、润色与历史" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
+                <TextBlock Text="{DynamicResource Str_WelP2Header}" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
                            Foreground="{DynamicResource BrushTextPrimary}" />
                 <TextBlock Margin="0,8,0,6" FontSize="13" Foreground="{DynamicResource BrushTextSecondary}"
                            TextWrapping="Wrap" LineHeight="21"
-                           Text="浮窗内置多项高效工具，适合阅读外文论文、查词与写英文消息：" />
+                           Text="{DynamicResource Str_WelP2Sub}" />
 
                 <Border Style="{StaticResource GuideCard}">
                     <Grid>
@@ -158,10 +158,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="单词词典 &amp; 场景切换（译 / 润 / 解）" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP2C1Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="选中单个英文单词自动输出音标、词性、释义与双语例句；底部可一键切换「译（翻译）/ 润（地道润色）/ 解（术语或代码解释）」。" />
+                                       Text="{DynamicResource Str_WelP2C1Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -177,10 +177,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="PDF 智能去换行 &amp; 离线语音朗读" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP2C2Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="自动合并论文/PDF 中的多余断行，保留段落结构；点浮窗朗读按钮可调用系统语音包离线朗读（再点即停）。" />
+                                       Text="{DynamicResource Str_WelP2C2Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -196,10 +196,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="钉住浮窗 &amp; 本地翻译历史" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP2C3Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="点右上角钉住按钮暂不自动关闭，方便对照阅读；点历史按钮可搜索、复制最近 100 条本地翻译记录（独立进程运行，关窗零占用）。" />
+                                       Text="{DynamicResource Str_WelP2C3Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -207,11 +207,11 @@
 
             <!-- 第 3 页：外观、免打扰与托盘快捷操作 -->
             <StackPanel x:Name="Page3" Visibility="Collapsed">
-                <TextBlock Text="深浅主题、免打扰与托盘快切" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
+                <TextBlock Text="{DynamicResource Str_WelP3Header}" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
                            Foreground="{DynamicResource BrushTextPrimary}" />
                 <TextBlock Margin="0,8,0,6" FontSize="13" Foreground="{DynamicResource BrushTextSecondary}"
                            TextWrapping="Wrap" LineHeight="21"
-                           Text="轻量低占用设计（极低待机模式仅约 15–18 MB），细节完全可控：" />
+                           Text="{DynamicResource Str_WelP3Sub}" />
 
                 <Border Style="{StaticResource GuideCard}">
                     <Grid>
@@ -224,10 +224,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="实时浅色 / 深色 / 跟随系统主题" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP3C1Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="在「设置 → 浮窗与外观」切换主题与背景透明度，所有已打开的浮窗、设置页与历史窗同步即时生效。" />
+                                       Text="{DynamicResource Str_WelP3C1Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -243,10 +243,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="全屏免打扰 &amp; 应用黑名单" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP3C2Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="在「设置 → 免打扰」可分别开启全屏游戏/全屏视频屏蔽，或直接勾选当前运行程序加入黑名单，防止误触。" />
+                                       Text="{DynamicResource Str_WelP3C2Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -262,10 +262,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="右键托盘快捷切换" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP3C3Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="右键右下角托盘图标，可直接切换本地模型、已保存的在线接口、以及 GPU / CPU 推理设备，无需反复进设置。" />
+                                       Text="{DynamicResource Str_WelP3C3Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -273,11 +273,11 @@
 
             <!-- 第 4 页：准备模型或在线接口 -->
             <StackPanel x:Name="Page4" Visibility="Collapsed">
-                <TextBlock Text="准备本地模型或在线接口" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
+                <TextBlock Text="{DynamicResource Str_WelP4Header}" FontFamily="{StaticResource DisplayFont}" FontSize="21" FontWeight="SemiBold"
                            Foreground="{DynamicResource BrushTextPrimary}" />
                 <TextBlock Margin="0,8,0,6" FontSize="13" Foreground="{DynamicResource BrushTextSecondary}"
                            TextWrapping="Wrap" LineHeight="21"
-                           Text="本地翻译全程离线免费，首次使用只需准备一个模型（或改用在线接口）：" />
+                           Text="{DynamicResource Str_WelP4Sub}" />
 
                 <Border Style="{StaticResource GuideCard}">
                     <Grid>
@@ -290,10 +290,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="下载或添加任意位置的 .gguf 模型" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP4C1Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="在「设置 → 模型与引擎」中点「下载模型…」一键获取（推荐 Hy-MT2-1.8B 或 Qwen3），也可点「添加本地模型…」直接选用电脑里任意位置的 .gguf 文件。" />
+                                       Text="{DynamicResource Str_WelP4C1Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -309,10 +309,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock x:Name="AccelTitle" Text="已内置 Vulkan 通用 GPU + CPU 引擎" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock x:Name="AccelTitle" Text="{DynamicResource Str_WelP4AccelVulkanTitle}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock x:Name="AccelDesc" Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="NVIDIA / AMD / Intel 显卡均可自动加速；切换为 CPU 模式时显存占用为 0 MB。支持闲置自动卸载模型释放内存/显存。" />
+                                       Text="{DynamicResource Str_WelP4C2DescFallback}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -328,10 +328,10 @@
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="或使用在线翻译接口" FontSize="12.5" FontWeight="SemiBold"
+                            <TextBlock Text="{DynamicResource Str_WelP4C3Title}" FontSize="12.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
                             <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}" TextWrapping="Wrap"
-                                       Text="在「设置 → 在线接口」支持保存多套 DeepSeek / 智谱 / OpenAI 兼容 / 百度 / 有道 / 谷歌接口，随时一键切换。" />
+                                       Text="{DynamicResource Str_WelP4C3Desc}" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -342,13 +342,13 @@
         <Grid Grid.Row="1" Margin="38,0,38,24">
             <StackPanel x:Name="DotPanel" Orientation="Horizontal" VerticalAlignment="Center" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button x:Name="SkipButton" Content="跳过" Padding="14,7" FontSize="12.5"
+                <Button x:Name="SkipButton" Content="{DynamicResource Str_WelSkip}" Padding="14,7" FontSize="12.5"
                         Style="{StaticResource ActionBtn}" Click="OnSkipClick"
                         Background="Transparent" Foreground="{DynamicResource BrushTextMuted}" />
-                <Button x:Name="PrevButton" Content="上一步" Padding="16,7" FontSize="12.5"
+                <Button x:Name="PrevButton" Content="{DynamicResource Str_WelPrev}" Padding="16,7" FontSize="12.5"
                         Margin="6,0,0,0" Style="{StaticResource ActionBtn}" Click="OnPrevClick"
                         Background="{DynamicResource BrushPillBg}" Foreground="{DynamicResource BrushTextPrimary}" />
-                <Button x:Name="NextButton" Content="下一步" Padding="18,7" FontSize="12.5" FontWeight="SemiBold"
+                <Button x:Name="NextButton" Content="{DynamicResource Str_WelNext}" Padding="18,7" FontSize="12.5" FontWeight="SemiBold"
                         Margin="8,0,0,0" Style="{StaticResource ActionBtn}" Click="OnNextClick"
                         Background="{DynamicResource BrushAccent}" Foreground="White" />
             </StackPanel>

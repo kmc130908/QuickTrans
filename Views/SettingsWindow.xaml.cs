@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -20,21 +22,93 @@ public sealed class ModelRow
     public Visibility BadgeVisibility { get; init; } = Visibility.Collapsed;
     public Visibility RemoveVisibility { get; init; } = Visibility.Collapsed;
     public Visibility UseVisibility { get; init; } = Visibility.Visible;
+    public string UseText { get; init; } = "使用";
+    public bool UseEnabled { get; init; } = true;
     public bool IsCustomPath { get; init; }
     public string FilePath { get; init; } = "";
+    public string MmprojPath { get; init; } = "";
+    public bool IsVision => !string.IsNullOrEmpty(MmprojPath);
 }
 
 public sealed class ApiProfileRow
 {
     public string Name { get; init; } = "";
     public string Subtitle { get; init; } = "";
-    public Visibility ActiveVisibility { get; init; } = Visibility.Collapsed;
+    public string Badge { get; init; } = "";
+    public Visibility BadgeVisibility { get; init; } = Visibility.Collapsed;
+    public string UseText { get; init; } = "";
+    public bool UseEnabled { get; init; } = true;
 }
 
-public sealed class LangOption
+public sealed class OcrModelRow
 {
+    public string DisplayName { get; init; } = "";
+    public string Subtitle { get; init; } = "";
+    public string Badge { get; init; } = "";
+    public Visibility BadgeVisibility { get; init; } = Visibility.Collapsed;
+    public Visibility RemoveVisibility { get; init; } = Visibility.Collapsed;
+    public Visibility UseVisibility { get; init; } = Visibility.Visible;
+    public string UseText { get; init; } = "";
+    public bool UseEnabled { get; init; } = true;
+    public bool IsExternal { get; init; }
+    public string DirPath { get; init; } = "";
+}
+
+public sealed class LangOption : INotifyPropertyChanged
+{
+    private string _displayName = "";
+    private bool _isSelected;
+
     public string Name { get; set; } = "";
-    public bool IsSelected { get; set; }
+
+    public string DisplayName
+    {
+        get => _displayName;
+        set
+        {
+            if (string.Equals(_displayName, value, StringComparison.Ordinal)) return;
+            _displayName = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value) return;
+            _isSelected = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public sealed class LocalizedOption : INotifyPropertyChanged
+{
+    private string _displayName = "";
+    public string Key { get; init; } = "";
+    public bool IsLangName { get; init; }
+
+    public string DisplayName
+    {
+        get => _displayName;
+        set
+        {
+            if (string.Equals(_displayName, value, StringComparison.Ordinal)) return;
+            _displayName = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DisplayName)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public override string ToString() => DisplayName;
 }
 
 public partial class SettingsWindow : Window
@@ -42,17 +116,27 @@ public partial class SettingsWindow : Window
     private readonly AppConfig _config;
     private readonly EngineManager _engine;
     private readonly bool _childMode;
-    private string? _loadedModelPathOverride;
     private readonly ObservableCollection<ModelRow> _rows = new();
+    private readonly ObservableCollection<OcrModelRow> _ocrRows = new();
     private readonly ObservableCollection<ApiProfileRow> _profileRows = new();
     private readonly List<LangOption> _langOptions = new();
     private readonly List<string> _blacklist = new();
     private bool _gpuOk;
+    private (bool Ok, string Backend, string DeviceName)? _lastGpuProbe;
+    private bool _tabModelDirty;
+    private bool _tabApiDirty;
+    private bool _tabDndDirty;
+    private bool _comboModelDirty;
+    private bool _comboApiDirty;
+    private bool _comboPopupDirty;
+    private bool _combosInitialized;
     private ThemeManager.Palette _theme = ThemeManager.Light;
     private int _activeTab;
     private string? _editingProfileName;
     private bool _creatingNewProfile;
     private SmoothScrollController? _smoothScroll;
+
+    private static readonly string[] UiLanguageKeys = { "auto", "zh-CN", "zh-TW", "en", "ja", "ko" };
 
     private static readonly string[] Languages =
     {
@@ -60,14 +144,268 @@ public partial class SettingsWindow : Window
         "西班牙语", "俄语", "葡萄牙语", "意大利语", "阿拉伯语", "泰语", "越南语",
     };
 
-    private static readonly (string Value, string Label)[] GrabModes =
+    private static readonly (string Value, string Key)[] GrabModes =
     {
-        ("auto", "自动（先 UIA，失败降级剪贴板）"),
-        ("uia", "仅 UI Automation"),
-        ("clipboard", "仅剪贴板"),
+        ("auto", "Str_GrabAuto"),
+        ("uia", "Str_GrabUia"),
+        ("clipboard", "Str_GrabClip"),
     };
 
-    private static readonly string[] MinuteOptions = { "0.5", "1", "2", "3", "5", "10", "15", "20", "30" };
+    private static readonly (string Value, string Key)[] OcrModes =
+    {
+        ("system", "Str_OcrModeSystem"),
+        ("smart", "Str_OcrModeSmart"),
+        ("offline", "Str_OcrModeOffline"),
+    };
+
+    private static readonly (string Policy, double Minutes, string Key)[] TranslateUnloadOptions =
+    {
+        ("onPopupClose", 0.0, "Str_TransUnload_Close"),
+        ("afterMinutes", 0.5, "Str_TransUnload_05"),
+        ("afterMinutes", 1.0, "Str_TransUnload_1"),
+        ("afterMinutes", 2.0, "Str_TransUnload_2"),
+        ("afterMinutes", 3.0, "Str_TransUnload_3"),
+        ("afterMinutes", 5.0, "Str_TransUnload_5"),
+        ("afterMinutes", 10.0, "Str_TransUnload_10"),
+        ("never", 0.0, "Str_TransUnload_Never"),
+    };
+
+    private static readonly (int Seconds, string Key)[] OcrIdleOptions =
+    {
+        (0, "Str_OcrIdle_0"),
+        (5, "Str_OcrIdle_5"),
+        (10, "Str_OcrIdle_10"),
+        (20, "Str_OcrIdle_20"),
+        (30, "Str_OcrIdle_30"),
+        (60, "Str_OcrIdle_60"),
+        (120, "Str_OcrIdle_120"),
+        (300, "Str_OcrIdle_300"),
+        (600, "Str_OcrIdle_600"),
+        (-1, "Str_OcrIdle_Keep"),
+    };
+
+    private static readonly (string Key, string StrKey)[] ModelSortOptions =
+    {
+        ("size_desc", "Str_SortSizeDesc"),
+        ("size_asc", "Str_SortSizeAsc"),
+        ("name_asc", "Str_SortNameAsc"),
+        ("name_desc", "Str_SortNameDesc"),
+    };
+
+    private readonly List<LocalizedOption> _uiLangOpts = new();
+    private readonly List<LocalizedOption> _langOpts = new();
+    private readonly List<LocalizedOption> _grabOpts = new();
+    private readonly List<LocalizedOption> _varOpts = new();
+    private readonly List<LocalizedOption> _transUnloadOpts = new();
+    private readonly List<LocalizedOption> _ocrIdleOpts = new();
+    private readonly List<LocalizedOption> _ocrModeOpts = new();
+    private readonly List<LocalizedOption> _sortOpts = new();
+    private readonly List<LocalizedOption> _apiTypeOpts = new();
+    private readonly List<LocalizedOption> _themeOpts = new();
+    private readonly List<LocalizedOption> _iconOpts = new();
+
+    private string CurrentUiLangValue() =>
+        UiLanguageBox != null && UiLanguageBox.SelectedIndex >= 0 && UiLanguageBox.SelectedIndex < UiLanguageKeys.Length
+            ? UiLanguageKeys[UiLanguageBox.SelectedIndex]
+            : _config.UiLanguage;
+
+    private static void InitComboOptions(ComboBox box, List<LocalizedOption> store, IEnumerable<(string Key, bool IsLang)> specs)
+    {
+        store.Clear();
+        foreach (var (key, isLang) in specs)
+            store.Add(new LocalizedOption { Key = key, IsLangName = isLang });
+        box.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        box.ItemsSource = store;
+    }
+
+    private static void RefreshComboLabels(List<LocalizedOption> store)
+    {
+        foreach (var opt in store)
+            opt.DisplayName = opt.IsLangName ? I18n.LangDisplayName(opt.Key) : I18n.T(opt.Key);
+    }
+
+    private void InitializeLocalizedComboBoxes()
+    {
+        if (_combosInitialized) return;
+        _combosInitialized = true;
+
+        InitComboOptions(UiLanguageBox, _uiLangOpts, new[]
+        {
+            ("Str_UiLang_Auto", false),
+            ("Str_UiLang_ZhCn", false),
+            ("Str_UiLang_ZhTw", false),
+            ("Str_UiLang_En", false),
+            ("Str_UiLang_Ja", false),
+            ("Str_UiLang_Ko", false),
+        });
+        InitComboOptions(LanguageBox, _langOpts, Languages.Select(l => (l, true)));
+        InitComboOptions(GrabModeBox, _grabOpts, GrabModes.Select(g => (g.Key, false)));
+        InitComboOptions(EngineVariantBox, _varOpts, new[] { ("Str_P1VarGpu", false), ("Str_P1VarCpu", false) });
+        InitComboOptions(TranslateUnloadBox, _transUnloadOpts, TranslateUnloadOptions.Select(o => (o.Key, false)));
+        InitComboOptions(OcrIdleSecondsBox, _ocrIdleOpts, OcrIdleOptions.Select(o => (o.Key, false)));
+        InitComboOptions(OcrEngineModeBox, _ocrModeOpts, OcrModes.Select(m => (m.Key, false)));
+
+        _sortOpts.Clear();
+        foreach (var o in ModelSortOptions)
+            _sortOpts.Add(new LocalizedOption { Key = o.StrKey });
+        ModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        ModelSortBox.ItemsSource = _sortOpts;
+        OcrModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        OcrModelSortBox.ItemsSource = _sortOpts;
+
+        InitComboOptions(ApiTypeBox, _apiTypeOpts, new[]
+        {
+            ("Str_P2TypeOpenAi", false),
+            ("Str_P2TypeBaidu", false),
+            ("Str_P2TypeYoudao", false),
+            ("Str_P2TypeGoogle", false),
+        });
+        InitComboOptions(ThemeBox, _themeOpts, new[]
+        {
+            ("Str_P3ThemeSys", false),
+            ("Str_P3ThemeLight", false),
+            ("Str_P3ThemeDark", false),
+        });
+        InitComboOptions(IconStyleBox, _iconOpts, new[]
+        {
+            ("Str_P3Icon1", false),
+            ("Str_P3Icon2", false),
+            ("Str_P3Icon3", false),
+            ("Str_P3Icon4", false),
+        });
+    }
+
+    private void PopulateLocalizedComboBoxes(bool onlyActiveTab = false)
+    {
+        InitializeLocalizedComboBoxes();
+
+        RefreshComboLabels(_uiLangOpts);
+        RefreshComboLabels(_langOpts);
+        RefreshComboLabels(_grabOpts);
+
+        if (!onlyActiveTab || _activeTab == 1)
+        {
+            RefreshComboLabels(_varOpts);
+            RefreshComboLabels(_transUnloadOpts);
+            RefreshComboLabels(_ocrIdleOpts);
+            RefreshComboLabels(_ocrModeOpts);
+            RefreshComboLabels(_sortOpts);
+            _comboModelDirty = false;
+        }
+        else
+        {
+            _comboModelDirty = true;
+        }
+
+        if (!onlyActiveTab || _activeTab == 2)
+        {
+            RefreshComboLabels(_apiTypeOpts);
+            _comboApiDirty = false;
+        }
+        else
+        {
+            _comboApiDirty = true;
+        }
+
+        if (!onlyActiveTab || _activeTab == 3)
+        {
+            RefreshComboLabels(_themeOpts);
+            RefreshComboLabels(_iconOpts);
+            _comboPopupDirty = false;
+        }
+        else
+        {
+            _comboPopupDirty = true;
+        }
+    }
+
+    private void OnUiLanguageChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty) return;
+        var uiLang = CurrentUiLangValue();
+        I18n.Apply(uiLang, Resources);
+        PopulateLocalizedComboBoxes(onlyActiveTab: true);
+
+        foreach (var opt in _langOptions)
+            opt.DisplayName = I18n.LangDisplayName(opt.Name);
+
+        if (_activeTab == 1)
+        {
+            RefreshModels();
+            RefreshOcrModels();
+            UpdateEngineStatusText();
+            _tabModelDirty = false;
+        }
+        else
+        {
+            _tabModelDirty = true;
+        }
+
+        if (_activeTab == 2)
+        {
+            ApplyApiTypeLayout();
+            RefreshProfileList(_editingProfileName);
+            _tabApiDirty = false;
+        }
+        else
+        {
+            _tabApiDirty = true;
+        }
+
+        if (_activeTab == 4)
+        {
+            RenderBlacklistTags();
+            _tabDndDirty = false;
+        }
+        else
+        {
+            _tabDndDirty = true;
+        }
+
+        UpdateTtsRateLabel();
+        VersionText.Text = UpdateService.IsLiteBuild
+            ? I18n.Format("Str_P5VerLiteFmt", UpdateService.CurrentVersion)
+            : UpdateService.CurrentVersion;
+        if (_updateDownloaded)
+            CheckUpdateButton.Content = I18n.T("Str_BtnRestartUpdate");
+        else if (_pendingUpdate != null)
+            CheckUpdateButton.Content = I18n.T("Str_BtnDownloadUpdate");
+        else
+            CheckUpdateButton.Content = I18n.T("Str_TrayCheckUpdate");
+    }
+
+    private void OnPrewarmChanged(object sender, RoutedEventArgs e) => UpdatePrewarmPolicyState();
+
+    private void UpdatePrewarmPolicyState() => UpdateOcrAvailabilityState();
+
+    private void UpdateOcrAvailabilityState()
+    {
+        if (PrewarmModelBox == null || TranslateUnloadBox == null || OcrIdleSecondsBox == null) return;
+
+        var prewarm = PrewarmModelBox.IsChecked == true;
+        var activeModel = _engine.ResolveSelectedModel(_config);
+        var visionActive = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase)
+                           && activeModel is { HasVision: true };
+
+        TranslateUnloadBox.IsEnabled = !prewarm;
+        if (TranslateUnloadLabel != null) TranslateUnloadLabel.Opacity = prewarm ? 0.5 : 1.0;
+
+        OcrIdleSecondsBox.IsEnabled = !prewarm && !visionActive;
+        if (OcrIdleLabel != null) OcrIdleLabel.Opacity = (prewarm || visionActive) ? 0.5 : 1.0;
+
+        if (OcrVisionOverrideNotice != null)
+            OcrVisionOverrideNotice.Visibility = visionActive ? Visibility.Visible : Visibility.Collapsed;
+        if (OcrCardBody != null)
+        {
+            OcrCardBody.IsEnabled = !visionActive;
+            OcrCardBody.Opacity = visionActive ? 0.48 : 1.0;
+        }
+        if (OcrHeaderButtons != null)
+        {
+            OcrHeaderButtons.IsEnabled = !visionActive;
+            OcrHeaderButtons.Opacity = visionActive ? 0.48 : 1.0;
+        }
+    }
 
     public SettingsWindow(AppConfig config, EngineManager engine, bool childMode = false, string? loadedModelPath = null)
     {
@@ -84,13 +422,18 @@ public partial class SettingsWindow : Window
         _config = config;
         _engine = engine;
         _childMode = childMode;
-        _loadedModelPathOverride = loadedModelPath;
+        _ = loadedModelPath;
+
+        I18n.Apply(_config.UiLanguage, Resources);
+        PopulateLocalizedComboBoxes(onlyActiveTab: false);
 
         ModelList.ItemsSource = _rows;
+        OcrModelList.ItemsSource = _ocrRows;
         ApiProfileList.ItemsSource = _profileRows;
 
         LoadUi();
         RefreshModels();
+        RefreshOcrModels();
 
         // 初始化完成后再挂监听，否则 LoadUi 赋值会被当成用户改动
         SelectTab(0);
@@ -119,8 +462,28 @@ public partial class SettingsWindow : Window
             {
                 SetDirty(false);
                 SaveHint.Text = "";
+                I18n.PrewarmAllTablesAsync();
+                PrewarmRemainingLanguageDicts();
             }), System.Windows.Threading.DispatcherPriority.ContextIdle);
         };
+    }
+
+    private void PrewarmRemainingLanguageDicts()
+    {
+        var remaining = I18n.SupportedCodes
+            .Where(c => !string.Equals(c, I18n.CurrentCode, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        void ScheduleNext(int idx)
+        {
+            if (idx >= remaining.Length) return;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!IsLoaded) return;
+                I18n.PrewarmDictionaryOnUiThread(remaining[idx]);
+                ScheduleNext(idx + 1);
+            }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+        ScheduleNext(0);
     }
 
     // ---------- 左侧导航分栏 ----------
@@ -140,7 +503,8 @@ public partial class SettingsWindow : Window
     {
         ComboBox?[] boxes =
         {
-            LanguageBox, GrabModeBox, EngineVariantBox, UnloadMinutesBox,
+            UiLanguageBox, LanguageBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox,
+            ModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
             ApiTypeBox, ThemeBox, IconStyleBox, TtsVoiceZhBox, TtsVoiceEnBox,
         };
         foreach (var cb in boxes)
@@ -171,7 +535,54 @@ public partial class SettingsWindow : Window
             navs[i].FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
         }
 
-        if (index == 4) RefreshRunningApps();
+        if (index == 1)
+        {
+            if (_comboModelDirty)
+            {
+                _comboModelDirty = false;
+                RefreshComboLabels(_varOpts);
+                RefreshComboLabels(_transUnloadOpts);
+                RefreshComboLabels(_ocrIdleOpts);
+                RefreshComboLabels(_ocrModeOpts);
+                RefreshComboLabels(_sortOpts);
+            }
+            if (_tabModelDirty)
+            {
+                _tabModelDirty = false;
+                RefreshModels();
+                RefreshOcrModels();
+                UpdateEngineStatusText();
+            }
+        }
+        else if (index == 2)
+        {
+            if (_comboApiDirty)
+            {
+                _comboApiDirty = false;
+                RefreshComboLabels(_apiTypeOpts);
+            }
+            if (_tabApiDirty)
+            {
+                _tabApiDirty = false;
+                ApplyApiTypeLayout();
+                RefreshProfileList(_editingProfileName);
+            }
+        }
+        else if (index == 3 && _comboPopupDirty)
+        {
+            _comboPopupDirty = false;
+            RefreshComboLabels(_themeOpts);
+            RefreshComboLabels(_iconOpts);
+        }
+        else if (index == 4)
+        {
+            if (_tabDndDirty)
+            {
+                _tabDndDirty = false;
+                RenderBlacklistTags();
+            }
+            RefreshRunningApps();
+        }
 
         _smoothScroll?.JumpToTop();
         if (index >= 0 && index < pages.Length)
@@ -239,6 +650,7 @@ public partial class SettingsWindow : Window
         Resources["BrushPillHover"] = ThemeManager.Brush(_theme.PillHoverBg);
         Resources["BrushInputBg"] = ThemeManager.Brush(_theme.InputBg);
         Resources["BrushDivider"] = ThemeManager.Brush(_theme.Divider);
+        ThemeManager.ApplyPopupSurfaceBrushes(Resources, _theme);
 
         UiQualityHelper.ApplyDwmTheme(this, _theme.IsDark, _theme.WindowBg);
 
@@ -270,7 +682,7 @@ public partial class SettingsWindow : Window
         {
             RunningAppsPanel.Children.Add(new TextBlock
             {
-                Text = "未检测到其他运行中的桌面窗口，可在下方手动输入进程名。",
+                Text = I18n.T("Str_P4NoOtherApps"),
                 FontSize = 11.5,
                 Foreground = (System.Windows.Media.Brush)FindResource("BrushTextMuted"),
             });
@@ -307,8 +719,8 @@ public partial class SettingsWindow : Window
         BlacklistTagsPanel.Children.Clear();
 
         BlacklistSummaryText.Text = _blacklist.Count == 0
-            ? "已加入黑名单的程序（当前为空）"
-            : $"已加入黑名单的程序（共 {_blacklist.Count} 个，点击可移除）";
+            ? I18n.T("Str_P4BlacklistEmpty")
+            : I18n.Format("Str_P4BlacklistCountFmt", _blacklist.Count);
 
         var mono = (System.Windows.Media.FontFamily)FindResource("MonoFont");
         foreach (var proc in _blacklist)
@@ -322,7 +734,7 @@ public partial class SettingsWindow : Window
                 Padding = new Thickness(10, 4, 10, 4),
                 Margin = new Thickness(0, 0, 6, 6),
                 FontSize = 11.5,
-                ToolTip = "从黑名单中移除 " + proc,
+                ToolTip = I18n.Format("Str_P4BlacklistRemoveTip", proc),
             };
             btn.Click += (_, _) => RemoveBlacklistEntry(captured, refreshRunning: true);
             BlacklistTagsPanel.Children.Add(btn);
@@ -335,7 +747,7 @@ public partial class SettingsWindow : Window
         if (string.IsNullOrEmpty(norm)) return;
         if (string.Equals(norm, "quicktrans", StringComparison.OrdinalIgnoreCase))
         {
-            SaveHint.Text = "不能把 QuickTrans 自身加入黑名单";
+            SaveHint.Text = I18n.T("Str_MsgBlacklistSelf");
             return;
         }
 
@@ -362,7 +774,7 @@ public partial class SettingsWindow : Window
     private void OnRefreshRunningAppsClick(object sender, RoutedEventArgs e)
     {
         RefreshRunningApps();
-        SaveHint.Text = "已刷新当前运行程序列表";
+        SaveHint.Text = I18n.T("Str_MsgAppsRefreshed");
     }
 
     private void OnAddBlacklistClick(object sender, RoutedEventArgs e)
@@ -387,7 +799,7 @@ public partial class SettingsWindow : Window
 
     private void OnThemeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded) return;
+        if (!IsLoaded || _suppressDirty) return;
         var theme = SelectedThemeValue();
         ApplyTheme(theme);
         BroadcastThemePreview(theme, OpacitySlider?.Value ?? _config.PopupOpacity);
@@ -426,7 +838,8 @@ public partial class SettingsWindow : Window
     {
         ComboBox?[] boxes =
         {
-            LanguageBox, GrabModeBox, EngineVariantBox, UnloadMinutesBox,
+            UiLanguageBox, LanguageBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox,
+            ModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
             ApiTypeBox, ThemeBox, IconStyleBox, TtsVoiceZhBox, TtsVoiceEnBox,
         };
         foreach (var cb in boxes)
@@ -525,28 +938,24 @@ public partial class SettingsWindow : Window
 
         ApiKeyBox.ToolTip = idx switch
         {
-            1 => "格式 appid:密钥，例如 20240101000000000:AbCdEfGhIjKlMnOp",
-            2 => "格式 appKey:appSecret",
-            _ => "填写对应平台申请的 API Key（通常以 sk- 开头）",
+            1 => I18n.T("Str_P2KeyBaiduTip"),
+            2 => I18n.T("Str_P2KeyYoudaoTip"),
+            _ => I18n.T("Str_P2KeyOpenAiTip"),
         };
 
         ApiKeyHelpLink.Text = idx switch
         {
-            1 => "前往百度翻译开放平台获取 APP ID 与密钥 →",
-            2 => "前往有道智云控制台获取 appKey 与 appSecret →",
-            _ => "前往获取 API Key（OpenAI 控制台）→",
+            1 => I18n.T("Str_P2HelpBaidu"),
+            2 => I18n.T("Str_P2HelpYoudao"),
+            _ => I18n.T("Str_P2HelpOpenAi"),
         };
 
         ApiHint.Text = idx switch
         {
-            1 => "百度翻译不需要 Base URL。在控制台查看 APP ID 与密钥，按「appid:密钥」格式填在上方。",
-            2 => "有道智云不需要 Base URL。在控制台查看应用 ID 与密钥，按「appKey:appSecret」格式填在上方。",
-            3 => "谷歌免费端点不需要密钥，直接命名保存即可；国内直连通常不通，需系统代理。",
-            _ => "支持所有 OpenAI 兼容接口，常见 Base URL 与模型名参考：\n" +
-                 "• DeepSeek：https://api.deepseek.com/v1  ｜  deepseek-chat\n" +
-                 "• 智谱 AI：https://open.bigmodel.cn/api/paas/v4  ｜  glm-4-flash\n" +
-                 "• 通义千问：https://dashscope.aliyuncs.com/compatible-mode/v1  ｜  qwen-turbo\n" +
-                 "• OpenAI：https://api.openai.com/v1  ｜  gpt-4o-mini",
+            1 => I18n.T("Str_P2HintBaidu"),
+            2 => I18n.T("Str_P2HintYoudao"),
+            3 => I18n.T("Str_P2HintGoogle"),
+            _ => I18n.T("Str_P2HintOpenAi"),
         };
     }
 
@@ -590,7 +999,7 @@ public partial class SettingsWindow : Window
     /// <summary>切换引擎版本时同步设备选项：CPU 引擎没有 CUDA，只能跑 CPU。</summary>
     private void OnEngineVariantChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded) return;
+        if (!IsLoaded || _suppressDirty) return;
         ApplyEngineVariantState();
     }
 
@@ -616,9 +1025,8 @@ public partial class SettingsWindow : Window
         if (_updateDownloaded)
         {
             var ok = MessageBox.Show(this,
-                "点击确定后软件会关闭，自动替换为新版本并重新启动。\n\n" +
-                "如果替换失败，安装目录里会保留 QuickTrans.exe.old，可以手动改回来。",
-                "重启并更新", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+                I18n.T("Str_UpdateRestartBody"),
+                I18n.T("Str_UpdateRestartTitle"), MessageBoxButton.OKCancel, MessageBoxImage.Question);
 
             if (ok != MessageBoxResult.OK) return;
 
@@ -632,7 +1040,7 @@ public partial class SettingsWindow : Window
                 }
                 else
                 {
-                    UpdateHint.Text = "启动更新程序失败，请手动下载覆盖。";
+                    UpdateHint.Text = I18n.T("Str_UpdateStartFail");
                 }
                 return;
             }
@@ -643,7 +1051,7 @@ public partial class SettingsWindow : Window
             }
             else
             {
-                UpdateHint.Text = "启动更新程序失败，请手动下载覆盖。";
+                UpdateHint.Text = I18n.T("Str_UpdateStartFail");
             }
             return;
         }
@@ -657,7 +1065,7 @@ public partial class SettingsWindow : Window
 
         // 状态一：检查
         CheckUpdateButton.IsEnabled = false;
-        CheckUpdateButton.Content = "检查中…";
+        CheckUpdateButton.Content = I18n.T("Str_BtnChecking");
         UpdateHint.Text = "";
 
         try
@@ -665,20 +1073,20 @@ public partial class SettingsWindow : Window
             var info = await new UpdateService().CheckAsync();
             if (info == null)
             {
-                UpdateHint.Text = $"已是最新版本（{UpdateService.CurrentVersion}）";
-                CheckUpdateButton.Content = "检查更新";
+                UpdateHint.Text = I18n.Format("Str_UpdateLatest", UpdateService.CurrentVersion);
+                CheckUpdateButton.Content = I18n.T("Str_TrayCheckUpdate");
             }
             else
             {
                 _pendingUpdate = info;
-                UpdateHint.Text = $"发现新版本 {info.Version}。{info.Notes}";
-                CheckUpdateButton.Content = "下载更新";
+                UpdateHint.Text = I18n.Format("Str_UpdateFoundNotes", info.Version, info.Notes);
+                CheckUpdateButton.Content = I18n.T("Str_BtnDownloadUpdate");
             }
         }
         catch (Exception ex)
         {
-            UpdateHint.Text = "检查失败：" + ex.Message;
-            CheckUpdateButton.Content = "检查更新";
+            UpdateHint.Text = I18n.Format("Str_UpdateCheckErr", ex.Message);
+            CheckUpdateButton.Content = I18n.T("Str_TrayCheckUpdate");
         }
         finally
         {
@@ -690,26 +1098,26 @@ public partial class SettingsWindow : Window
     private async Task DownloadUpdateAsync(UpdateService.UpdateInfo info)
     {
         CheckUpdateButton.IsEnabled = false;
-        CheckUpdateButton.Content = "下载中…";
+        CheckUpdateButton.Content = I18n.T("Str_BtnDownloading");
 
         var progress = new Progress<(long Received, long Total)>(p =>
         {
             UpdateHint.Text = p.Total > 0
-                ? $"正在下载 {info.Version}：{p.Received / 1024.0 / 1024:F1} / {p.Total / 1024.0 / 1024:F1} MB"
-                : $"正在下载 {info.Version}：{p.Received / 1024.0 / 1024:F1} MB";
+                ? I18n.Format("Str_UpdateDlProgressTotal", info.Version, p.Received / 1024.0 / 1024, p.Total / 1024.0 / 1024)
+                : I18n.Format("Str_UpdateDlProgress", info.Version, p.Received / 1024.0 / 1024);
         });
 
         try
         {
             await new UpdateService().DownloadAsync(info, progress);
             _updateDownloaded = true;
-            UpdateHint.Text = $"新版本 {info.Version} 已下载完成，点「重启并更新」生效。";
-            CheckUpdateButton.Content = "重启并更新";
+            UpdateHint.Text = I18n.Format("Str_UpdateReadyHint", info.Version);
+            CheckUpdateButton.Content = I18n.T("Str_BtnRestartUpdate");
         }
         catch (Exception ex)
         {
-            UpdateHint.Text = "下载失败：" + ex.Message + "（已下载部分会保留，可重试）";
-            CheckUpdateButton.Content = "重新下载";
+            UpdateHint.Text = I18n.Format("Str_UpdateDlFail", ex.Message);
+            CheckUpdateButton.Content = I18n.T("Str_BtnRetryDownload");
         }
         finally
         {
@@ -720,15 +1128,19 @@ public partial class SettingsWindow : Window
     /// <summary>打开模型下载与管理窗口。</summary>
     private void OnOpenComponentsClick(object sender, RoutedEventArgs e)
     {
+        var category = (sender as Button)?.Tag?.ToString();
         var win = new ComponentWindow(
             new ComponentManager(AppContext.BaseDirectory),
             _config.CustomModelPaths,
-            SelectedThemeValue())
+            SelectedThemeValue(),
+            _config.CustomOcrModelDirs,
+            category)
         {
             Owner = this,
         };
         win.ShowDialog();
         RefreshModels();
+        RefreshOcrModels();
     }
 
     /// <summary>重新打开首次使用引导教程。</summary>
@@ -766,11 +1178,11 @@ public partial class SettingsWindow : Window
         var v = (int)Math.Round(TtsRateSlider.Value);
         TtsRateLabel.Text = v switch
         {
-            0 => "常速",
-            < -25 => $"很慢 ({v}%)",
-            < 0 => $"稍慢 ({v}%)",
-            > 50 => $"很快 (+{v}%)",
-            _ => $"稍快 (+{v}%)",
+            0 => I18n.T("Str_P5RateNormal"),
+            < -25 => I18n.Format("Str_P5RateVerySlow", v),
+            < 0 => I18n.Format("Str_P5RateSlow", v),
+            > 50 => I18n.Format("Str_P5RateVeryFast", v),
+            _ => I18n.Format("Str_P5RateFast", v),
         };
     }
 
@@ -780,10 +1192,10 @@ public partial class SettingsWindow : Window
 
     private static string FormatApiTypeLabel(string? type) => type?.ToLowerInvariant() switch
     {
-        "baidu" => "百度翻译",
-        "youdao" => "有道智云",
-        "google" => "谷歌翻译",
-        _ => "OpenAI 兼容",
+        "baidu" => I18n.T("Str_ApiTypeBaidu"),
+        "youdao" => I18n.T("Str_ApiTypeYoudao"),
+        "google" => I18n.T("Str_ApiTypeGoogle"),
+        _ => I18n.T("Str_ApiTypeOpenAi"),
     };
 
     private static string BuildProfileSubtitle(ApiProfile p)
@@ -802,14 +1214,18 @@ public partial class SettingsWindow : Window
         _loadingProfiles = true;
         _profileRows.Clear();
 
+        var isApi = string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
         foreach (var p in _config.ApiProfiles)
         {
-            var isActive = string.Equals(p.Name, _config.ActiveProfile, StringComparison.Ordinal);
+            var isActive = isApi && string.Equals(p.Name, _config.ActiveProfile, StringComparison.Ordinal);
             _profileRows.Add(new ApiProfileRow
             {
                 Name = p.Name,
                 Subtitle = BuildProfileSubtitle(p),
-                ActiveVisibility = isActive ? Visibility.Visible : Visibility.Collapsed,
+                Badge = isActive ? I18n.T("Str_BadgeInUse") : "",
+                BadgeVisibility = isActive ? Visibility.Visible : Visibility.Collapsed,
+                UseText = isActive ? I18n.T("Str_BtnInUse") : I18n.T("Str_BtnUse"),
+                UseEnabled = !isActive,
             });
         }
 
@@ -826,17 +1242,17 @@ public partial class SettingsWindow : Window
             if (match != null)
             {
                 _editingProfileName = match.Name;
-                ApiEditorTitle.Text = $"编辑接口：{match.Name}";
+                ApiEditorTitle.Text = I18n.Format("Str_P2EditorEditFmt", match.Name);
             }
             else if (_config.ApiProfiles.Count == 0)
             {
                 _editingProfileName = null;
-                ApiEditorTitle.Text = "新建接口（填好参数后点右下角「保存」加入列表）";
+                ApiEditorTitle.Text = I18n.T("Str_P2EditorNew");
             }
             else
             {
                 _editingProfileName = null;
-                ApiEditorTitle.Text = "接口配置";
+                ApiEditorTitle.Text = I18n.T("Str_P2EditorTitle");
             }
         }
 
@@ -897,7 +1313,7 @@ public partial class SettingsWindow : Window
         // 选中已保存接口：放弃未保存的新建草稿，加载该接口到编辑区
         _creatingNewProfile = false;
         _editingProfileName = p.Name;
-        ApiEditorTitle.Text = $"编辑接口：{p.Name}";
+        ApiEditorTitle.Text = I18n.Format("Str_P2EditorEditFmt", p.Name);
         LoadProfileIntoForm(p);
     }
 
@@ -924,9 +1340,10 @@ public partial class SettingsWindow : Window
         _config.Save();
         NotifyMainReload();
         RefreshProfileList(p.Name);
+        RefreshModels();
 
         SetDirty(false);
-        SaveHint.Text = $"✓ 已切换到在线接口「{p.Name}」";
+        SaveHint.Text = I18n.Format("Str_MsgSwitchedApi", p.Name);
         SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
             System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
         _snapshot = _config.Clone();
@@ -971,7 +1388,7 @@ public partial class SettingsWindow : Window
         }
 
         SetDirty(false);
-        SaveHint.Text = $"已删除「{row.Name}」";
+        SaveHint.Text = I18n.Format("Str_MsgDeletedProfile", row.Name);
         _snapshot = _config.Clone();
     }
 
@@ -1001,7 +1418,7 @@ public partial class SettingsWindow : Window
     private void OnNewProfileClick(object sender, RoutedEventArgs e)
     {
         var n = 1;
-        while (_config.ApiProfiles.Any(p => p.Name == $"接口 {n}")) n++;
+        while (_config.ApiProfiles.Any(p => p.Name == I18n.Format("Str_P2NewPrefix", n))) n++;
 
         _creatingNewProfile = true;
         _editingProfileName = null;
@@ -1010,9 +1427,9 @@ public partial class SettingsWindow : Window
         ApiProfileList.SelectedItem = null;
         _loadingProfiles = false;
 
-        ClearApiEditorForm($"接口 {n}");
-        ApiEditorTitle.Text = "新建接口（填好参数后点右下角「保存」加入列表）";
-        SaveHint.Text = "正在新建接口，未点「保存」不会添加到列表";
+        ClearApiEditorForm(I18n.Format("Str_P2NewPrefix", n));
+        ApiEditorTitle.Text = I18n.T("Str_P2EditorNew");
+        SaveHint.Text = I18n.T("Str_MsgDraftingProfile");
         SaveHint.Foreground = ThemeManager.Brush(_theme.TextMuted);
         ProfileNameBox.Focus();
         ProfileNameBox.SelectAll();
@@ -1034,11 +1451,11 @@ public partial class SettingsWindow : Window
 
         if (dirty)
         {
-            SaveHint.Text = "有未保存的修改";
+            SaveHint.Text = I18n.T("Str_MsgUnsaved");
             SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
                 System.Windows.Media.Color.FromRgb(0x8A, 0x8A, 0x93));
         }
-        else if (SaveHint.Text == "有未保存的修改")
+        else if (SaveHint.Text == I18n.T("Str_MsgUnsaved"))
         {
             SaveHint.Text = "";
         }
@@ -1051,20 +1468,21 @@ public partial class SettingsWindow : Window
     /// </summary>
     private void HookDirtyTracking()
     {
-        // ComboBox 内部也有个 TextBox，布局测量时会触发 TextChanged，
-        // 滚动页面就被误判成用户改动了，这里要把它的内部控件排除掉
+        // ComboBox 内部也有个 TextBox，布局测量时会触发 TextChanged；
+        // SelectableTextStyle 只读文本框只在我们主动改文字时变化，均需排除，否则滚动或切语言会误判脏标记。
         AddHandler(System.Windows.Controls.TextBox.TextChangedEvent,
             new TextChangedEventHandler((_, e) =>
             {
                 if (ReferenceEquals(e.OriginalSource, BlacklistInputBox)) return;
-                if (e.OriginalSource is TextBox tb && FindAncestor<ComboBox>(tb) != null) return;
+                if (e.OriginalSource is TextBox tb && (tb.IsReadOnly || FindAncestor<ComboBox>(tb) != null)) return;
                 SetDirty(true);
             }), true);
 
         AddHandler(System.Windows.Controls.Primitives.Selector.SelectionChangedEvent,
             new SelectionChangedEventHandler((_, e) =>
             {
-                if (e.OriginalSource is ComboBox) SetDirty(true);
+                if (e.OriginalSource is ComboBox cb && !ReferenceEquals(cb, ModelSortBox) && !ReferenceEquals(cb, OcrModelSortBox))
+                    SetDirty(true);
             }), true);
 
         AddHandler(System.Windows.Controls.Primitives.ToggleButton.CheckedEvent,
@@ -1183,15 +1601,16 @@ public partial class SettingsWindow : Window
         if (_config.ApiProfiles.Count == 0 &&
             (!string.IsNullOrWhiteSpace(_config.ApiBaseUrl) || !string.IsNullOrWhiteSpace(_config.ApiKey)))
         {
+            var defName = I18n.T("Str_P2DefaultProfileName");
             _config.ApiProfiles.Add(new ApiProfile
             {
-                Name = "默认",
+                Name = defName,
                 Type = _config.ApiType,
                 BaseUrl = _config.ApiBaseUrl,
                 ApiKey = _config.ApiKey,
                 Model = _config.ApiModel,
             });
-            _config.ActiveProfile = "默认";
+            _config.ActiveProfile = defName;
             _config.Save();
         }
 
@@ -1230,8 +1649,15 @@ public partial class SettingsWindow : Window
 
         if (zhVoiceNames.Count == 0)
         {
-            TtsHint.Text = "系统里没有中文语音包，请到「设置 → 时间和语言 → 语音」里添加。";
+            TtsHint.Text = I18n.T("Str_P5TtsNoZh");
+            TtsHint.Visibility = Visibility.Visible;
             TtsVoiceZhBox.IsEnabled = false;
+        }
+        else
+        {
+            TtsHint.Text = "";
+            TtsHint.Visibility = Visibility.Collapsed;
+            TtsVoiceZhBox.IsEnabled = true;
         }
 
         TtsRateSlider.Value = Math.Clamp(_config.TtsRatePercent, -50, 100);
@@ -1239,20 +1665,20 @@ public partial class SettingsWindow : Window
 
         // 关于与更新
         VersionText.Text = UpdateService.IsLiteBuild
-            ? $"{UpdateService.CurrentVersion}（轻量版）"
+            ? I18n.Format("Str_P5VerLiteFmt", UpdateService.CurrentVersion)
             : UpdateService.CurrentVersion;
         ShowSettingsOnStartupBox.IsChecked = _config.ShowSettingsOnStartup;
 
         if (UpdateService.HasPendingUpdate())
         {
             _updateDownloaded = true;
-            CheckUpdateButton.Content = "重启并更新";
-            UpdateHint.Text = "新版本已下载完成，点「重启并更新」生效。";
+            CheckUpdateButton.Content = I18n.T("Str_BtnRestartUpdate");
+            UpdateHint.Text = I18n.T("Str_UpdatePendingHint");
         }
         else
         {
             _updateDownloaded = false;
-            CheckUpdateButton.Content = "检查更新";
+            CheckUpdateButton.Content = I18n.T("Str_TrayCheckUpdate");
             UpdateHint.Text = "";
         }
 
@@ -1269,10 +1695,12 @@ public partial class SettingsWindow : Window
             : 0;
         ApplyTheme(_config.Theme);
 
-        LanguageBox.ItemsSource = Languages;
-        LanguageBox.SelectedItem = Languages.Contains(_config.TargetLanguage) ? _config.TargetLanguage : Languages[0];
+        var uiIdx = Array.FindIndex(UiLanguageKeys, k => string.Equals(k, _config.UiLanguage, StringComparison.OrdinalIgnoreCase));
+        UiLanguageBox.SelectedIndex = uiIdx >= 0 ? uiIdx : 0;
 
-        GrabModeBox.ItemsSource = GrabModes.Select(g => g.Label).ToList();
+        var langIdx = Array.IndexOf(Languages, _config.TargetLanguage);
+        LanguageBox.SelectedIndex = langIdx >= 0 ? langIdx : 0;
+
         var idx = Array.FindIndex(GrabModes, g => g.Value == _config.GrabMode);
         GrabModeBox.SelectedIndex = idx >= 0 ? idx : 0;
 
@@ -1286,23 +1714,25 @@ public partial class SettingsWindow : Window
         EngineVariantBox.SelectedIndex = string.Equals(_config.EngineVariant, "cpu", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         ApplyEngineVariantState();
 
-        // 卸载策略
-        switch (_config.UnloadPolicy)
-        {
-            case "onPopupClose":
-                UnloadOnCloseRadio.IsChecked = true;
-                break;
-            case "afterMinutes":
-                UnloadIdleRadio.IsChecked = true;
-                break;
-            default:
-                KeepLoadedRadio.IsChecked = true;
-                break;
-        }
+        // 翻译模型卸载策略
+        TranslateUnloadBox.SelectedIndex = ResolveTranslateUnloadIndex(_config.UnloadPolicy, _config.UnloadMinutes);
 
-        UnloadMinutesBox.ItemsSource = MinuteOptions;
-        UnloadMinutesBox.Text = _config.UnloadMinutes.ToString("0.0#", CultureInfo.InvariantCulture);
-        UnloadMinutesBox.IsEnabled = UnloadIdleRadio.IsChecked == true;
+        // 离线 OCR 设置
+        var ocrModeIdx = Array.FindIndex(OcrModes, m => string.Equals(m.Value, _config.OcrEngineMode, StringComparison.OrdinalIgnoreCase));
+        OcrEngineModeBox.SelectedIndex = ocrModeIdx >= 0 ? ocrModeIdx : 0;
+
+        var idleIdx = Array.FindIndex(OcrIdleOptions, o => o.Seconds == _config.OcrIdleUnloadSeconds);
+        OcrIdleSecondsBox.SelectedIndex = idleIdx >= 0 ? idleIdx : 4; // 默认 30 秒
+
+        OcrUseClsBox.IsChecked = _config.OcrUseCls;
+        UpdatePrewarmPolicyState();
+
+        // 模型列表与 OCR 模型列表排序方式
+        var sortIdx = Array.FindIndex(ModelSortOptions, o => string.Equals(o.Key, _config.ModelSortOrder, StringComparison.OrdinalIgnoreCase));
+        ModelSortBox.SelectedIndex = sortIdx >= 0 ? sortIdx : 0;
+
+        var ocrSortIdx = Array.FindIndex(ModelSortOptions, o => string.Equals(o.Key, _config.OcrModelSortOrder, StringComparison.OrdinalIgnoreCase));
+        OcrModelSortBox.SelectedIndex = ocrSortIdx >= 0 ? ocrSortIdx : 0;
 
         OpacitySlider.Value = Math.Clamp(_config.PopupOpacity, 0.3, 1.0);
         OpacityLabel.Text = $"{OpacitySlider.Value * 100:F0}%";
@@ -1311,7 +1741,7 @@ public partial class SettingsWindow : Window
         FontScaleSlider.Value = fontScale;
         FontScaleLabel.Text = $"{fontScale * 100:F0}%";
         ThemeManager.ApplyFontScale(Resources, fontScale);
-        ApplyFiveItemDropdownHeights(fontScale);
+        ApplySixItemDropdownHeights(fontScale);
 
         var popW = _config.PopupWidth < 460 ? 580 : Math.Clamp(_config.PopupWidth, 460, 840);
         PopupWidthSlider.Value = popW;
@@ -1360,9 +1790,11 @@ public partial class SettingsWindow : Window
             _langOptions.Add(new LangOption
             {
                 Name = lang,
+                DisplayName = I18n.LangDisplayName(lang),
                 IsSelected = _config.QuickLanguages.Contains(lang),
             });
         }
+        LangCheckList.ItemsSource = null;
         LangCheckList.ItemsSource = _langOptions;
     }
 
@@ -1370,21 +1802,38 @@ public partial class SettingsWindow : Window
     {
         if (!_engine.EngineReady)
         {
-            EngineStatus.Text = $"⚠ 引擎缺失：{_engine.EngineDir} 下找不到 llama-server.exe";
+            EngineStatus.Text = I18n.Format("Str_EngineMissing", _engine.EngineDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.Firebrick;
             return;
         }
 
         // 每次都重新检测：引擎版本（gpu/cpu）切换后 GPU 能力会变（底层按引擎目录和文件版本缓存）。
-        EngineStatus.Text = "正在检测显卡…";
-        var (gpuOk, backend, deviceName) = await Task.Run(() => EngineManager.DetectGpuInfo(_engine.EngineDir));
-        _gpuOk = gpuOk;
+        EngineStatus.Text = I18n.T("Str_EngineProbingGpu");
+        var probe = await Task.Run(() => EngineManager.DetectGpuInfo(_engine.EngineDir));
+        _lastGpuProbe = probe;
+        _gpuOk = probe.Ok;
+        ApplyGpuProbeToUi(probe.Ok, probe.Backend, probe.DeviceName);
+    }
 
+    private void UpdateEngineStatusText()
+    {
+        if (!_engine.EngineReady)
+        {
+            EngineStatus.Text = I18n.Format("Str_EngineMissing", _engine.EngineDir);
+            EngineStatus.Foreground = System.Windows.Media.Brushes.Firebrick;
+            return;
+        }
+        if (_lastGpuProbe is { } probe)
+            ApplyGpuProbeToUi(probe.Ok, probe.Backend, probe.DeviceName);
+    }
+
+    private void ApplyGpuProbeToUi(bool gpuOk, string backend, string deviceName)
+    {
+        _gpuOk = gpuOk;
         // 只有一套引擎时不提供切换；引擎没有可用 GPU 时不提供设备选择
         var (hasGpuEngine, hasCpuEngine) = EngineManager.DetectVariants(_engine.BaseDir);
         var canSwitch = hasGpuEngine && hasCpuEngine;
         EngineVariantPanel.Visibility = canSwitch ? Visibility.Visible : Visibility.Collapsed;
-        EngineVariantHint.Visibility = canSwitch ? Visibility.Visible : Visibility.Collapsed;
 
         // GPU 能力决定设备选择是否可见：不管之前是什么状态，都按当前结果重设，
         // 避免「切到 CPU 引擎隐藏了设备选择、切回 GPU 引擎却不恢复」的问题。
@@ -1395,14 +1844,17 @@ public partial class SettingsWindow : Window
             // 这是程序自己切回 CPU，不是用户改动：不要因此把设置页标成“有未保存的修改”。
             var prev = _suppressDirty;
             _suppressDirty = true;
-            try { CpuRadio.IsChecked = true; }
+            try
+            {
+                CpuRadio.IsChecked = true;
+            }
             finally { _suppressDirty = prev; }
         }
 
         // 纯 CPU 精简版：引擎目录里本来就没有 GPU 后端，不是"检测不到显卡"
         if (!_gpuOk && !EngineManager.HasGpuBackend(_engine.EngineDir))
         {
-            EngineStatus.Text = $"✓ 引擎就绪（CPU 精简版）· 模型目录：{_engine.ModelsDir}";
+            EngineStatus.Text = I18n.Format("Str_EngineReadyCpuOnly", _engine.ModelsDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.SeaGreen;
             return;
         }
@@ -1410,54 +1862,120 @@ public partial class SettingsWindow : Window
         if (_gpuOk)
         {
             var gpuLabel = string.IsNullOrWhiteSpace(deviceName)
-                ? $"{backend} GPU 加速"
-                : $"{backend} GPU：{deviceName}";
-            EngineStatus.Text = $"✓ 引擎就绪（{gpuLabel}）· 模型目录：{_engine.ModelsDir}";
+                ? $"{backend} GPU"
+                : $"{backend} GPU: {deviceName}";
+            EngineStatus.Text = I18n.Format("Str_EngineReadyGpu", gpuLabel, _engine.ModelsDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.SeaGreen;
         }
         else
         {
-            EngineStatus.Text = $"⚠ 引擎就绪（{backend}），但未检测到可用 GPU，将使用 CPU 推理 · 模型目录：{_engine.ModelsDir}";
+            EngineStatus.Text = I18n.Format("Str_EngineFallbackCpu", backend, _engine.ModelsDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.DarkOrange;
         }
+    }
+
+    private static int ResolveTranslateUnloadIndex(string? policy, double minutes)
+    {
+        if (string.Equals(policy, "onPopupClose", StringComparison.OrdinalIgnoreCase)) return 0;
+        if (string.Equals(policy, "afterMinutes", StringComparison.OrdinalIgnoreCase))
+        {
+            var clamped = Math.Clamp(minutes <= 0 ? 5.0 : minutes, 0.5, 10.0);
+            var bestIdx = 5;
+            var bestDiff = double.MaxValue;
+            for (var i = 1; i <= 6; i++)
+            {
+                var diff = Math.Abs(TranslateUnloadOptions[i].Minutes - clamped);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+        return TranslateUnloadOptions.Length - 1;
+    }
+
+    private static IEnumerable<T> SortModelItems<T>(
+        IEnumerable<T> items, string? sortOrder, Func<T, long> getSize, Func<T, string> getName) =>
+        (sortOrder?.ToLowerInvariant()) switch
+        {
+            "size_asc" => items.OrderBy(getSize).ThenBy(getName, StringComparer.OrdinalIgnoreCase),
+            "name_asc" => items.OrderBy(getName, StringComparer.OrdinalIgnoreCase),
+            "name_desc" => items.OrderByDescending(getName, StringComparer.OrdinalIgnoreCase),
+            _ => items.OrderByDescending(getSize).ThenBy(getName, StringComparer.OrdinalIgnoreCase),
+        };
+
+    private void OnModelSortChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty || ModelSortBox.SelectedIndex < 0 || ModelSortBox.SelectedIndex >= ModelSortOptions.Length) return;
+        var key = ModelSortOptions[ModelSortBox.SelectedIndex].Key;
+        if (string.Equals(_config.ModelSortOrder, key, StringComparison.OrdinalIgnoreCase)) return;
+
+        _config.ModelSortOrder = key;
+        if (_snapshot != null) _snapshot.ModelSortOrder = key;
+        AppConfig.Update(c => c.ModelSortOrder = key);
+        NotifyMainReload();
+        RefreshModels();
+    }
+
+    private void OnOcrModelSortChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty || OcrModelSortBox.SelectedIndex < 0 || OcrModelSortBox.SelectedIndex >= ModelSortOptions.Length) return;
+        var key = ModelSortOptions[OcrModelSortBox.SelectedIndex].Key;
+        if (string.Equals(_config.OcrModelSortOrder, key, StringComparison.OrdinalIgnoreCase)) return;
+
+        _config.OcrModelSortOrder = key;
+        if (_snapshot != null) _snapshot.OcrModelSortOrder = key;
+        AppConfig.Update(c => c.OcrModelSortOrder = key);
+        NotifyMainReload();
+        RefreshOcrModels();
     }
 
     private void RefreshModels(string? highlight = null)
     {
         var current = highlight ?? _config.SelectedModel;
-        var models = _engine.ScanModels(_config.CustomModelPaths);
-        var loadedPath = _childMode ? _loadedModelPathOverride : _engine.LoadedModelPath;
+        var models = SortModelItems(
+            _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels),
+            _config.ModelSortOrder,
+            m => m.SizeBytes,
+            m => m.DisplayName).ToList();
+        var isLocal = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
 
         _rows.Clear();
         foreach (var m in models)
         {
             var isCurrent = string.Equals(m.DisplayName, current, StringComparison.OrdinalIgnoreCase);
-            var isLoaded = loadedPath != null
-                           && string.Equals(Path.GetFullPath(loadedPath), Path.GetFullPath(m.FilePath), StringComparison.OrdinalIgnoreCase);
+            var isActive = isLocal && isCurrent;
 
-            var badge = isLoaded ? "已加载"
-                : isCurrent ? "默认"
+            var badge = isActive ? I18n.T("Str_BadgeInUse") : "";
+
+            var visionTag = m.HasVision
+                ? " · " + I18n.Format("Str_ModelVisionTagFmt", m.MmprojFileName)
                 : "";
 
             var note = (m.DisplayName.Contains("2Bit", StringComparison.OrdinalIgnoreCase)
                         || m.DisplayName.Contains("1.25", StringComparison.OrdinalIgnoreCase))
-                ? " · 需腾讯专用内核，本引擎无法加载"
+                ? I18n.T("Str_ModelNoteTencent")
                 : "";
 
             var loc = m.IsCustomPath
-                ? $" · 外部：{Path.GetDirectoryName(m.FilePath)}"
+                ? I18n.Format("Str_ModelExternalTag", Path.GetDirectoryName(m.FilePath) ?? "")
                 : "";
 
             _rows.Add(new ModelRow
             {
                 DisplayName = m.DisplayName,
-                Subtitle = $"{m.SizeText} · {m.Quant}{loc}{note}",
+                Subtitle = $"{m.SizeText} · {m.Quant}{visionTag}{loc}{note}",
                 Badge = badge,
-                BadgeVisibility = string.IsNullOrEmpty(badge) ? Visibility.Collapsed : Visibility.Visible,
+                BadgeVisibility = isActive ? Visibility.Visible : Visibility.Collapsed,
                 RemoveVisibility = m.IsCustomPath ? Visibility.Visible : Visibility.Collapsed,
                 UseVisibility = Visibility.Visible,
+                UseText = isActive ? I18n.T("Str_BtnInUse") : I18n.T("Str_BtnUse"),
+                UseEnabled = !isActive,
                 IsCustomPath = m.IsCustomPath,
                 FilePath = m.FilePath,
+                MmprojPath = m.MmprojPath ?? "",
             });
         }
 
@@ -1465,17 +1983,125 @@ public partial class SettingsWindow : Window
         {
             _rows.Add(new ModelRow
             {
-                DisplayName = "还没有模型",
-                Subtitle = "点上方「下载模型…」一键下载，或「添加本地模型…」选择电脑任意位置的 .gguf 文件",
+                DisplayName = I18n.T("Str_ModelEmptyTitle"),
+                Subtitle = I18n.T("Str_ModelEmptySub"),
                 UseVisibility = Visibility.Collapsed,
             });
         }
+
+        UpdateOcrAvailabilityState();
     }
 
     private void OnRefreshClick(object sender, RoutedEventArgs e)
     {
         RefreshModels();
-        SaveHint.Text = $"扫描完成，共 {_engine.ScanModels(_config.CustomModelPaths).Count} 个模型";
+        SaveHint.Text = I18n.Format("Str_MsgModelsScannedFmt", _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels).Count);
+    }
+
+    private void OnAddModelMenuClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn) return;
+        var menu = new ContextMenu
+        {
+            Style = (Style)FindResource("ModernContextMenu"),
+            PlacementTarget = btn,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+        };
+
+        var textItem = new MenuItem { Header = I18n.T("Str_MenuAddTextModel") };
+        textItem.Click += OnAddCustomModelClick;
+        var visionItem = new MenuItem { Header = I18n.T("Str_MenuAddVisionModel") };
+        visionItem.Click += OnAddCustomVisionModelClick;
+
+        menu.Items.Add(textItem);
+        menu.Items.Add(visionItem);
+        menu.IsOpen = true;
+    }
+
+    /// <summary>手动选择视觉大模型主文件 (.gguf) 与对应的 mmproj*.gguf 配对添加到本地模型列表。</summary>
+    private void OnAddCustomVisionModelClick(object sender, RoutedEventArgs e)
+    {
+        var mainDlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = I18n.T("Str_DlgSelectVlmMainTitle"),
+            Filter = I18n.T("Str_DlgSelectGgufFilter"),
+            Multiselect = false,
+            CheckFileExists = true,
+        };
+        if (mainDlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(mainDlg.FileName)) return;
+
+        var mainPath = Path.GetFullPath(mainDlg.FileName);
+        if (EngineManager.IsMmprojFile(mainPath))
+        {
+            SaveHint.Text = I18n.T("Str_MsgMainNotMmproj");
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+            return;
+        }
+        var mainCheck = EngineManager.ValidateGgufHeader(mainPath);
+        if (!mainCheck.Ok)
+        {
+            SaveHint.Text = I18n.Format("Str_MsgAddFailFmt", mainCheck.Reason);
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+            return;
+        }
+
+        var dir = Path.GetDirectoryName(mainPath) ?? "";
+        var candidates = EngineManager.FindMmprojCandidates(dir);
+        var autoMatch = EngineManager.FindBestMatchingMmproj(mainPath, candidates, allowSinglePairFallback: candidates.Count == 1);
+
+        var mmDlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = I18n.T("Str_DlgSelectVlmMmprojTitle"),
+            Filter = I18n.T("Str_DlgSelectMmprojFilter"),
+            InitialDirectory = dir,
+            FileName = autoMatch != null ? Path.GetFileName(autoMatch) : "",
+            Multiselect = false,
+            CheckFileExists = true,
+        };
+        if (mmDlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(mmDlg.FileName)) return;
+        var mmprojPath = Path.GetFullPath(mmDlg.FileName);
+
+        var mmCheck = EngineManager.ValidateGgufHeader(mmprojPath);
+        if (!mmCheck.Ok)
+        {
+            SaveHint.Text = I18n.Format("Str_MsgAddFailFmt", mmCheck.Reason);
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+            return;
+        }
+        if (!EngineManager.IsCompatibleMmproj(mainPath, mmprojPath, out var compatErr))
+        {
+            SaveHint.Text = I18n.Format("Str_MsgMmprojIncompatibleFmt", compatErr ?? "");
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+            return;
+        }
+
+        var display = Path.GetFileNameWithoutExtension(mainPath);
+        var existingIdx = _config.CustomVisionModels.FindIndex(v =>
+            string.Equals(Path.GetFullPath(v.ModelPath), mainPath, StringComparison.OrdinalIgnoreCase));
+
+        var entry = new VisionModelEntry
+        {
+            ModelPath = mainPath,
+            MmprojPath = mmprojPath,
+            DisplayName = display,
+        };
+        if (existingIdx >= 0) _config.CustomVisionModels[existingIdx] = entry;
+        else _config.CustomVisionModels.Add(entry);
+
+        // 若同一主模型曾在纯文本列表里，移除重复项以免列表中重复显示
+        _config.CustomModelPaths.RemoveAll(p => string.Equals(Path.GetFullPath(p), mainPath, StringComparison.OrdinalIgnoreCase));
+
+        AppConfig.Update(c =>
+        {
+            c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
+            c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
+        });
+        NotifyMainReload();
+        RefreshModels();
+        _snapshot = _config.Clone();
+
+        SaveHint.Text = I18n.Format("Str_MsgVlmAddedPairFmt", display, Path.GetFileName(mmprojPath));
+        SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
     }
 
     /// <summary>手动选择电脑内任意位置的 .gguf 模型文件，加入自定义模型列表（不复制、不移动原文件）。</summary>
@@ -1483,8 +2109,8 @@ public partial class SettingsWindow : Window
     {
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
-            Title = "选择本地 GGUF 模型文件",
-            Filter = "GGUF 模型文件 (*.gguf)|*.gguf|所有文件 (*.*)|*.*",
+            Title = I18n.T("Str_DlgSelectGgufTitle"),
+            Filter = I18n.T("Str_DlgSelectGgufFilter"),
             Multiselect = true,
             CheckFileExists = true,
         };
@@ -1497,10 +2123,15 @@ public partial class SettingsWindow : Window
         foreach (var raw in dlg.FileNames)
         {
             var full = Path.GetFullPath(raw);
+            if (EngineManager.IsMmprojFile(full))
+            {
+                lastErr = $"{Path.GetFileName(full)}: {I18n.T("Str_MsgMmprojNotTranslateModel")}";
+                continue;
+            }
             var check = EngineManager.ValidateGgufHeader(full);
             if (!check.Ok)
             {
-                lastErr = $"{Path.GetFileName(full)}：{check.Reason}";
+                lastErr = $"{Path.GetFileName(full)}: {check.Reason}";
                 continue;
             }
 
@@ -1525,20 +2156,20 @@ public partial class SettingsWindow : Window
             RefreshModels();
             _snapshot = _config.Clone();
             SaveHint.Text = lastErr == null
-                ? $"✓ 已添加 {added} 个本地模型，可直接点「使用」加载"
-                : $"已添加 {added} 个模型（部分无效：{lastErr}）";
+                ? I18n.Format("Str_MsgModelAddedFmt", added)
+                : I18n.Format("Str_MsgModelAddedPartialFmt", added, lastErr);
             SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
                 System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
         }
         else if (lastErr != null)
         {
-            SaveHint.Text = "添加失败：" + lastErr;
+            SaveHint.Text = I18n.Format("Str_MsgAddFailFmt", lastErr);
             SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
                 System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
         }
         else
         {
-            SaveHint.Text = "所选模型已在列表中";
+            SaveHint.Text = I18n.T("Str_MsgModelAlreadyListed");
         }
     }
 
@@ -1546,38 +2177,60 @@ public partial class SettingsWindow : Window
     private async void OnAutoScanModelsClick(object sender, RoutedEventArgs e)
     {
         AutoScanModelsButton.IsEnabled = false;
-        SaveHint.Text = "正在扫描常见模型目录…";
+        SaveHint.Text = I18n.T("Str_MsgScanningModels");
         try
         {
             var modelsDir = _engine.ModelsDir;
-            var existing = _config.CustomModelPaths.ToList();
+            var existing = _config.CustomModelPaths
+                .Concat(_config.CustomVisionModels.Select(v => v.ModelPath))
+                .ToList();
             var found = await Task.Run(() => EngineManager.DiscoverCommonModels(modelsDir, existing));
 
             if (found.Count == 0)
             {
-                SaveHint.Text = "常见目录中未发现新的 .gguf 模型（可点「添加模型…」手动选择）";
+                SaveHint.Text = I18n.T("Str_MsgScanModelsNone");
                 SaveHint.Foreground = ThemeManager.Brush(_theme.TextMuted);
                 return;
             }
 
             foreach (var p in found)
             {
-                if (!_config.CustomModelPaths.Any(x => string.Equals(Path.GetFullPath(x), Path.GetFullPath(p), StringComparison.OrdinalIgnoreCase)))
-                    _config.CustomModelPaths.Add(p);
+                var full = Path.GetFullPath(p);
+                var mmCandidates = EngineManager.FindMmprojCandidates(Path.GetDirectoryName(full) ?? "");
+                if (mmCandidates.Count == 1)
+                {
+                    if (!_config.CustomVisionModels.Any(x => string.Equals(Path.GetFullPath(x.ModelPath), full, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _config.CustomVisionModels.Add(new VisionModelEntry
+                        {
+                            ModelPath = full,
+                            MmprojPath = mmCandidates[0],
+                            DisplayName = Path.GetFileNameWithoutExtension(full),
+                        });
+                    }
+                }
+                else if (!_config.CustomModelPaths.Any(x => string.Equals(Path.GetFullPath(x), full, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _config.CustomModelPaths.Add(full);
+                }
             }
 
-            AppConfig.Update(c => c.CustomModelPaths = new List<string>(_config.CustomModelPaths));
+            AppConfig.Update(c =>
+            {
+                c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
+                c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
+            });
             NotifyMainReload();
             RefreshModels();
             _snapshot = _config.Clone();
 
-            SaveHint.Text = $"✓ 自动扫描新增 {found.Count} 个本地模型";
+            SaveHint.Text = I18n.Format("Str_MsgScanModelsOkFmt", found.Count);
             SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
                 System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
         }
         catch (Exception ex)
         {
-            SaveHint.Text = "扫描出错：" + ex.Message;
+            SaveHint.Text = I18n.Format("Str_MsgScanErrFmt", ex.Message);
         }
         finally
         {
@@ -1592,13 +2245,19 @@ public partial class SettingsWindow : Window
 
         var removed = _config.CustomModelPaths.RemoveAll(p =>
             string.Equals(Path.GetFullPath(p), Path.GetFullPath(row.FilePath), StringComparison.OrdinalIgnoreCase));
+        removed += _config.CustomVisionModels.RemoveAll(v =>
+            string.Equals(Path.GetFullPath(v.ModelPath), Path.GetFullPath(row.FilePath), StringComparison.OrdinalIgnoreCase));
         if (removed > 0)
         {
-            AppConfig.Update(c => c.CustomModelPaths = new List<string>(_config.CustomModelPaths));
+            AppConfig.Update(c =>
+            {
+                c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
+                c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
+            });
             NotifyMainReload();
             RefreshModels();
             _snapshot = _config.Clone();
-            SaveHint.Text = $"已从列表移除「{row.DisplayName}」（原文件未删除）";
+            SaveHint.Text = I18n.Format("Str_MsgRemovedModelFmt", row.DisplayName);
         }
     }
 
@@ -1611,68 +2270,68 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            SaveHint.Text = "打开文件夹失败：" + ex.Message;
+            SaveHint.Text = I18n.Format("Str_MsgOpenDirFailFmt", ex.Message);
         }
     }
 
-    private async void OnUseModelClick(object sender, RoutedEventArgs e)
+    private void OnUseModelClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button btn || btn.Tag is not ModelRow row) return;
         if (string.IsNullOrEmpty(row.FilePath)) return;
 
-        _config.SelectedModel = row.DisplayName;
-        _config.Engine = "local";
-        LocalRadio.IsChecked = true;
-
-        SaveHint.Text = $"正在加载 {row.DisplayName}（首次加载需要几秒）…";
-        btn.IsEnabled = false;
-
+        var prevSuppress = _suppressDirty;
+        _suppressDirty = true;
         try
         {
-            if (_childMode)
-            {
-                // 通知主进程加载模型，由主进程持有 llama-server（关掉设置页后模型继续可用）。
-                // 只回写模型相关字段，避免把别处刚保存的设置整份覆盖。
-                AppConfig.Update(c =>
-                {
-                    c.SelectedModel = row.DisplayName;
-                    c.Engine = "local";
-                });
-                var reply = await AppIpcClient.SendAsync("LOAD_MODEL\t" + row.FilePath, connectTimeoutMs: 2000);
-                if (reply != null && reply.StartsWith("OK\t", StringComparison.Ordinal))
-                {
-                    _loadedModelPathOverride = row.FilePath;
-                    SaveHint.Text = $"✓ {row.DisplayName} 已加载，可以直接划词了";
-                }
-                else
-                {
-                    var err = reply != null && reply.StartsWith("ERR\t", StringComparison.Ordinal)
-                        ? reply[4..]
-                        : "无法连接到主程序，请重试";
-                    SaveHint.Text = "加载失败：" + err;
-                }
-            }
-            else
-            {
-                var layers = _config.UseGpu ? Math.Max(1, _config.GpuLayers) : 0;
-                var (ok, msg) = await _engine.LoadAsync(row.FilePath, layers, _config.ContextSize);
-                SaveHint.Text = ok
-                    ? $"✓ {row.DisplayName} 已加载，可以直接划词了"
-                    : "加载失败：" + msg;
-            }
-        }
-        catch (Exception ex)
-        {
-            SaveHint.Text = "加载出错：" + ex.Message;
+            _config.SelectedModel = row.DisplayName;
+            _config.Engine = "local";
+            LocalRadio.IsChecked = true;
         }
         finally
         {
-            btn.IsEnabled = true;
-            RefreshModels();
+            _suppressDirty = prevSuppress;
         }
+
+        AppConfig.Update(c =>
+        {
+            c.SelectedModel = row.DisplayName;
+            c.Engine = "local";
+        });
+        if (_snapshot != null)
+        {
+            _snapshot.SelectedModel = row.DisplayName;
+            _snapshot.Engine = "local";
+        }
+
+        if (_childMode)
+        {
+            NotifyMainReload();
+        }
+        else
+        {
+            if (row.IsVision) _ = OfflineOcrClient.ShutdownWorkerAsync();
+            if (_engine.IsRunning
+                && (!string.Equals(_engine.LoadedModelPath ?? "", row.FilePath, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(_engine.LoadedMmprojPath ?? "", row.MmprojPath ?? "", StringComparison.OrdinalIgnoreCase)))
+            {
+                _engine.Unload();
+            }
+        }
+
+        RefreshModels(row.DisplayName);
+        RefreshProfileList(_editingProfileName);
+        SaveHint.Text = I18n.Format("Str_MsgModelSwitchedFmt", row.DisplayName);
+        SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
+            System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
     }
 
-    private void OnEngineChanged(object sender, RoutedEventArgs e) { }
+    private void OnEngineChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty) return;
+        _config.Engine = ApiRadio.IsChecked == true ? "api" : "local";
+        RefreshModels();
+        RefreshProfileList(_editingProfileName);
+    }
 
     private void OnOpacityChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
@@ -1684,7 +2343,7 @@ public partial class SettingsWindow : Window
 
     private void OnIconStyleChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded || IconStyleBox.SelectedIndex < 0) return;
+        if (!IsLoaded || _suppressDirty || IconStyleBox.SelectedIndex < 0) return;
         ApplyBrandIcon(IconStyleBox.SelectedIndex + 1);
     }
 
@@ -1695,14 +2354,221 @@ public partial class SettingsWindow : Window
         if (bmp != null) BrandLogoImage.Source = bmp;
     }
 
-    private void ApplyFiveItemDropdownHeights(double fontScale)
+    private void ApplySixItemDropdownHeights(double fontScale)
     {
-        // 每个 ComboBoxItem: UiFont 行高(~16.7 * fontScale) + 内外边距(~16) -> 174px;
-        // MonoFont 行高(~14.7 * fontScale) + 内外边距(~16) -> 164px; 外层 Border 上下内边距+边框=10px。
-        var langHeight = Math.Round(5.0 * (16.7 * fontScale + 16.0) + 10.0);
-        var monoHeight = Math.Round(5.0 * (14.7 * fontScale + 16.0) + 10.0);
-        if (LanguageBox != null) LanguageBox.MaxDropDownHeight = langHeight;
-        if (UnloadMinutesBox != null) UnloadMinutesBox.MaxDropDownHeight = monoHeight;
+        // 每个 ComboBoxItem: UiFont 行高(~16.7 * fontScale) + 内外边距(~16) -> 6 项约 206px;
+        // 外层 Border 上下内边距+边框=10px。
+        var dropHeight = Math.Round(6.0 * (16.7 * fontScale + 16.0) + 10.0);
+        if (UiLanguageBox != null) UiLanguageBox.MaxDropDownHeight = dropHeight;
+        if (LanguageBox != null) LanguageBox.MaxDropDownHeight = dropHeight;
+        if (TranslateUnloadBox != null) TranslateUnloadBox.MaxDropDownHeight = dropHeight;
+        if (OcrIdleSecondsBox != null) OcrIdleSecondsBox.MaxDropDownHeight = dropHeight;
+        if (TtsVoiceZhBox != null) TtsVoiceZhBox.MaxDropDownHeight = dropHeight;
+        if (TtsVoiceEnBox != null) TtsVoiceEnBox.MaxDropDownHeight = dropHeight;
+    }
+
+    private void RefreshOcrModels(string? highlight = null)
+    {
+        if (OcrModelList == null || OcrEngineStatus == null) return;
+
+        var baseDir = _engine.BaseDir;
+        var workerReady = OfflineOcrClient.IsWorkerInstalled(baseDir);
+        var list = SortModelItems(
+            OfflineOcrClient.ScanOcrModels(baseDir, _config.CustomOcrModelDirs),
+            _config.OcrModelSortOrder,
+            m => m.TotalBytes,
+            m => m.DisplayName).ToList();
+        var selected = string.IsNullOrWhiteSpace(highlight) ? _config.SelectedOcrModel : highlight;
+        var active = string.IsNullOrWhiteSpace(selected) && list.Count > 0 ? list[0].DisplayName : selected;
+
+        _ocrRows.Clear();
+        foreach (var m in list)
+        {
+            var isCurrent = string.Equals(m.DisplayName, active, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(m.DirPath, active, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(Path.GetFileName(m.DirPath), active, StringComparison.OrdinalIgnoreCase);
+            var clsTag = m.HasCls ? I18n.T("Str_OcrClsYes") : I18n.T("Str_OcrClsNo");
+            var extTag = m.IsExternal ? I18n.Format("Str_ModelExternalTag", m.DirPath) : "";
+
+            _ocrRows.Add(new OcrModelRow
+            {
+                DisplayName = m.DisplayName,
+                Subtitle = $"{m.SizeText} · {clsTag}{extTag}",
+                Badge = isCurrent ? I18n.T("Str_BadgeInUse") : "",
+                BadgeVisibility = isCurrent ? Visibility.Visible : Visibility.Collapsed,
+                RemoveVisibility = m.IsExternal ? Visibility.Visible : Visibility.Collapsed,
+                UseVisibility = Visibility.Visible,
+                UseText = isCurrent ? I18n.T("Str_BtnInUse") : I18n.T("Str_BtnUse"),
+                UseEnabled = !isCurrent,
+                IsExternal = m.IsExternal,
+                DirPath = m.DirPath,
+            });
+        }
+
+        if (_ocrRows.Count == 0)
+        {
+            _ocrRows.Add(new OcrModelRow
+            {
+                DisplayName = I18n.T("Str_OcrEmptyTitle"),
+                Subtitle = I18n.T("Str_OcrEmptySub"),
+                UseVisibility = Visibility.Collapsed,
+            });
+        }
+
+        if (!workerReady && list.Count == 0)
+        {
+            OcrEngineStatus.Text = I18n.T("Str_OcrStatusNone");
+            OcrEngineStatus.Foreground = ThemeManager.Brush(_theme.TextMuted);
+        }
+        else if (!workerReady)
+        {
+            OcrEngineStatus.Text = I18n.Format("Str_OcrStatusNoWorker", list.Count);
+            OcrEngineStatus.Foreground = System.Windows.Media.Brushes.DarkOrange;
+        }
+        else if (list.Count == 0)
+        {
+            OcrEngineStatus.Text = I18n.T("Str_OcrStatusNoModels");
+            OcrEngineStatus.Foreground = System.Windows.Media.Brushes.DarkOrange;
+        }
+        else
+        {
+            OcrEngineStatus.Text = I18n.Format("Str_OcrStatusReady", list.Count);
+            OcrEngineStatus.Foreground = System.Windows.Media.Brushes.SeaGreen;
+        }
+    }
+
+    private void OnUseOcrModelClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not OcrModelRow row || string.IsNullOrEmpty(row.DirPath)) return;
+
+        _config.SelectedOcrModel = row.DisplayName;
+        if (OcrEngineModeBox.SelectedIndex == 0)
+            OcrEngineModeBox.SelectedIndex = 1; // 默认切到智能模式方便立刻体验
+
+        AppConfig.Update(c =>
+        {
+            c.SelectedOcrModel = row.DisplayName;
+            if (string.Equals(c.OcrEngineMode, "system", StringComparison.OrdinalIgnoreCase))
+                c.OcrEngineMode = "smart";
+        });
+        NotifyMainReload();
+        RefreshOcrModels(row.DisplayName);
+        _snapshot = _config.Clone();
+        SaveHint.Text = I18n.Format("Str_MsgOcrUsedFmt", row.DisplayName);
+        SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
+    }
+
+    private void OnAddCustomOcrDirClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = I18n.T("Str_DlgSelectOcrDir"),
+            Multiselect = false,
+        };
+        if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FolderName)) return;
+
+        var full = Path.GetFullPath(dlg.FolderName).TrimEnd(Path.DirectorySeparatorChar);
+        var info = OfflineOcrClient.InspectOcrModelDir(full, isExternal: true);
+        if (info == null)
+        {
+            SaveHint.Text = I18n.T("Str_MsgInvalidOcrDir");
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+            return;
+        }
+
+        var internalRoot = Path.GetFullPath(OfflineOcrClient.OcrModelsRoot(_engine.BaseDir)).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(internalRoot, StringComparison.OrdinalIgnoreCase)
+            && !_config.CustomOcrModelDirs.Any(d => string.Equals(Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar), full, StringComparison.OrdinalIgnoreCase)))
+        {
+            _config.CustomOcrModelDirs.Add(full);
+            AppConfig.Update(c => c.CustomOcrModelDirs = new List<string>(_config.CustomOcrModelDirs));
+            NotifyMainReload();
+            _snapshot = _config.Clone();
+        }
+
+        RefreshOcrModels();
+        SaveHint.Text = I18n.Format("Str_MsgOcrAddedFmt", info.DisplayName);
+        SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
+    }
+
+    private async void OnAutoScanOcrDirsClick(object sender, RoutedEventArgs e)
+    {
+        AutoScanOcrButton.IsEnabled = false;
+        SaveHint.Text = I18n.T("Str_MsgScanningOcr");
+        try
+        {
+            var internalRoot = OfflineOcrClient.OcrModelsRoot(_engine.BaseDir);
+            var existing = _config.CustomOcrModelDirs.ToList();
+            var found = await Task.Run(() => OfflineOcrClient.AutoScanExternalOcrDirs(internalRoot, existing));
+
+            if (found.Count == 0)
+            {
+                SaveHint.Text = I18n.T("Str_MsgScanOcrNone");
+                SaveHint.Foreground = ThemeManager.Brush(_theme.TextMuted);
+                return;
+            }
+
+            foreach (var dir in found)
+            {
+                if (!_config.CustomOcrModelDirs.Any(x => string.Equals(Path.GetFullPath(x), Path.GetFullPath(dir), StringComparison.OrdinalIgnoreCase)))
+                    _config.CustomOcrModelDirs.Add(dir);
+            }
+
+            AppConfig.Update(c => c.CustomOcrModelDirs = new List<string>(_config.CustomOcrModelDirs));
+            NotifyMainReload();
+            RefreshOcrModels();
+            _snapshot = _config.Clone();
+
+            SaveHint.Text = I18n.Format("Str_MsgScanOcrOkFmt", found.Count);
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
+        }
+        catch (Exception ex)
+        {
+            SaveHint.Text = I18n.Format("Str_MsgScanErrFmt", ex.Message);
+        }
+        finally
+        {
+            AutoScanOcrButton.IsEnabled = true;
+        }
+    }
+
+    private void OnRemoveCustomOcrDirClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not OcrModelRow row || !row.IsExternal) return;
+
+        var removed = _config.CustomOcrModelDirs.RemoveAll(d =>
+            string.Equals(Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar),
+                          Path.GetFullPath(row.DirPath).TrimEnd(Path.DirectorySeparatorChar),
+                          StringComparison.OrdinalIgnoreCase));
+        if (removed > 0)
+        {
+            AppConfig.Update(c => c.CustomOcrModelDirs = new List<string>(_config.CustomOcrModelDirs));
+            NotifyMainReload();
+            RefreshOcrModels();
+            _snapshot = _config.Clone();
+            SaveHint.Text = I18n.Format("Str_MsgRemovedOcrFmt", row.DisplayName);
+        }
+    }
+
+    private void OnRefreshOcrClick(object sender, RoutedEventArgs e)
+    {
+        RefreshOcrModels();
+        var count = OfflineOcrClient.ScanOcrModels(_engine.BaseDir, _config.CustomOcrModelDirs).Count;
+        SaveHint.Text = I18n.Format("Str_MsgOcrScannedFmt", count);
+    }
+
+    private void OnOpenOcrModelsFolder(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = OfflineOcrClient.OcrModelsRoot(_engine.BaseDir);
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SaveHint.Text = I18n.Format("Str_MsgOpenDirFailFmt", ex.Message);
+        }
     }
 
     private void OnFontScaleChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -1713,7 +2579,7 @@ public partial class SettingsWindow : Window
         if (IsLoaded && !_suppressDirty)
         {
             ThemeManager.ApplyFontScale(Resources, s);
-            ApplyFiveItemDropdownHeights(s);
+            ApplySixItemDropdownHeights(s);
         }
     }
 
@@ -1733,12 +2599,6 @@ public partial class SettingsWindow : Window
     {
         if (PopupResultHeightLabel != null)
             PopupResultHeightLabel.Text = $"{e.NewValue:F0} px";
-    }
-
-    private void OnUnloadPolicyChanged(object sender, RoutedEventArgs e)
-    {
-        if (UnloadMinutesBox != null)
-            UnloadMinutesBox.IsEnabled = UnloadIdleRadio.IsChecked == true;
     }
 
     private void OnHotkeyKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -1764,7 +2624,7 @@ public partial class SettingsWindow : Window
 
         if (parts.Count == 0)
         {
-            SaveHint.Text = "至少要带一个修饰键，例如 Ctrl、Alt";
+            SaveHint.Text = I18n.T("Str_MsgNeedModifier");
             return;
         }
 
@@ -1793,14 +2653,14 @@ public partial class SettingsWindow : Window
             if (string.IsNullOrWhiteSpace(nameInput))
             {
                 var n = 1;
-                while (_config.ApiProfiles.Any(p => p.Name == $"接口 {n}")) n++;
-                nameInput = $"接口 {n}";
+                while (_config.ApiProfiles.Any(p => p.Name == I18n.Format("Str_P2NewPrefix", n))) n++;
+                nameInput = I18n.Format("Str_P2NewPrefix", n);
             }
             var duplicated = _config.ApiProfiles
                 .Any(p => string.Equals(p.Name, nameInput, StringComparison.Ordinal));
             if (duplicated)
             {
-                SaveHint.Text = $"名称「{nameInput}」已经被另一套接口占用，请换一个名称";
+                SaveHint.Text = I18n.Format("Str_MsgDupName", nameInput);
                 SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
                     System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
                 return;
@@ -1813,7 +2673,7 @@ public partial class SettingsWindow : Window
                           && string.Equals(p.Name, nameInput, StringComparison.Ordinal));
             if (duplicated)
             {
-                SaveHint.Text = $"名称「{nameInput}」已经被另一套接口占用";
+                SaveHint.Text = I18n.Format("Str_MsgDupName", nameInput);
                 SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
                     System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
                 return;
@@ -1823,21 +2683,21 @@ public partial class SettingsWindow : Window
         var hotkey = HotkeyBox.Text?.Trim() ?? "";
         if (!HotkeyManager.TryParse(hotkey, out _, out _, out var err))
         {
-            SaveHint.Text = "划词热键无效：" + err;
+            SaveHint.Text = I18n.Format("Str_MsgBadHotkey", err);
             return;
         }
 
         var ocrHotkey = OcrHotkeyBox.Text?.Trim() ?? "";
         if (!HotkeyManager.TryParse(ocrHotkey, out _, out _, out var ocrErr))
         {
-            SaveHint.Text = "截图热键无效：" + ocrErr;
+            SaveHint.Text = I18n.Format("Str_MsgBadOcrKey", ocrErr);
             return;
         }
 
         var replaceHotkey = ReplaceHotkeyBox.Text?.Trim() ?? "";
         if (!HotkeyManager.TryParse(replaceHotkey, out _, out _, out var repErr))
         {
-            SaveHint.Text = "替换翻译热键无效：" + repErr;
+            SaveHint.Text = I18n.Format("Str_MsgBadReplaceKey", repErr);
             return;
         }
 
@@ -1845,7 +2705,7 @@ public partial class SettingsWindow : Window
             || string.Equals(hotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(ocrHotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase))
         {
-            SaveHint.Text = "三个快捷键不能重复";
+            SaveHint.Text = I18n.T("Str_MsgDupHotkeys");
             return;
         }
 
@@ -1858,6 +2718,7 @@ public partial class SettingsWindow : Window
         _config.HistoryEnabled = HistoryEnabledBox.IsChecked == true;
         _config.Theme = SelectedThemeValue();
         _config.Engine = ApiRadio.IsChecked == true ? "api" : "local";
+        _config.UiLanguage = CurrentUiLangValue();
 
         if (shouldCreateProfile)
         {
@@ -1908,7 +2769,8 @@ public partial class SettingsWindow : Window
             RefreshProfileList();
         }
 
-        _config.TargetLanguage = LanguageBox.SelectedItem as string ?? "简体中文";
+        var li = LanguageBox.SelectedIndex;
+        _config.TargetLanguage = li >= 0 && li < Languages.Length ? Languages[li] : Languages[0];
         _config.AutoDirection = AutoDirectionBox.IsChecked == true;
         _config.PopupOpacity = Math.Clamp(OpacitySlider.Value, 0.3, 1.0);
         _config.UiFontScale = Math.Round(Math.Clamp(FontScaleSlider.Value, 0.85, 1.35), 2);
@@ -1959,29 +2821,17 @@ public partial class SettingsWindow : Window
         var gi = GrabModeBox.SelectedIndex;
         _config.GrabMode = gi >= 0 && gi < GrabModes.Length ? GrabModes[gi].Value : "auto";
 
-        // 卸载策略
-        if (KeepLoadedRadio.IsChecked == true)
+        // 翻译模型卸载策略
+        var tui = TranslateUnloadBox.SelectedIndex;
+        if (tui >= 0 && tui < TranslateUnloadOptions.Length)
         {
-            _config.UnloadPolicy = "never";
-        }
-        else if (UnloadOnCloseRadio.IsChecked == true)
-        {
-            _config.UnloadPolicy = "onPopupClose";
+            _config.UnloadPolicy = TranslateUnloadOptions[tui].Policy;
+            if (TranslateUnloadOptions[tui].Minutes > 0)
+                _config.UnloadMinutes = TranslateUnloadOptions[tui].Minutes;
         }
         else
         {
-            _config.UnloadPolicy = "afterMinutes";
-            var raw = UnloadMinutesBox.Text?.Trim() ?? "";
-            if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var mins)
-                || double.TryParse(raw, out mins))
-            {
-                // 0.5 分钟为单位，向上取整到最近的一档
-                _config.UnloadMinutes = Math.Max(0.5, Math.Round(mins * 2, MidpointRounding.AwayFromZero) / 2);
-            }
-            else
-            {
-                _config.UnloadMinutes = 5;
-            }
+            _config.UnloadPolicy = "never";
         }
 
         // 免打扰与黑名单
@@ -1990,11 +2840,22 @@ public partial class SettingsWindow : Window
         _config.DndBlacklistEnabled = DndBlacklistEnabledBox.IsChecked == true;
         _config.DndBlacklistProcesses = _blacklist.ToList();
 
+        // 离线 OCR 设置
+        var omi = OcrEngineModeBox.SelectedIndex;
+        _config.OcrEngineMode = omi >= 0 && omi < OcrModes.Length ? OcrModes[omi].Value : "system";
+        var oii = OcrIdleSecondsBox.SelectedIndex;
+        _config.OcrIdleUnloadSeconds = oii >= 0 && oii < OcrIdleOptions.Length ? OcrIdleOptions[oii].Seconds : 30;
+        _config.OcrUseCls = OcrUseClsBox.IsChecked == true;
+        if (OcrModelSortBox.SelectedIndex >= 0 && OcrModelSortBox.SelectedIndex < ModelSortOptions.Length)
+            _config.OcrModelSortOrder = ModelSortOptions[OcrModelSortBox.SelectedIndex].Key;
+        _ = OfflineOcrClient.ShutdownWorkerAsync();
+
         // 常用语言
         var selected = _langOptions.Where(o => o.IsSelected).Select(o => o.Name).ToList();
         if (selected.Count == 0) selected.Add(_config.TargetLanguage);
         _config.QuickLanguages = selected;
 
+        I18n.Apply(_config.UiLanguage, Resources);
         _config.Save();
 
         if (_childMode)
@@ -2017,7 +2878,7 @@ public partial class SettingsWindow : Window
         }
 
         SetDirty(false);
-        SaveHint.Text = "✓ 已保存，设置立即生效";
+        SaveHint.Text = I18n.T("Str_MsgSaved");
         SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
             System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
 
@@ -2061,8 +2922,12 @@ public partial class SettingsWindow : Window
         _suppressDirty = true;
         try
         {
+            I18n.Apply(_config.UiLanguage, Resources);
+            PopulateLocalizedComboBoxes(onlyActiveTab: false);
             LoadUi();
             RefreshModels();
+            RefreshOcrModels();
+            CheckEngineAsync();
         }
         finally
         {
@@ -2070,7 +2935,7 @@ public partial class SettingsWindow : Window
         }
 
         SetDirty(false);
-        SaveHint.Text = "已撤销未保存的修改";
+        SaveHint.Text = I18n.T("Str_MsgUndone");
         SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
             System.Windows.Media.Color.FromRgb(0x8A, 0x8A, 0x93));
     }

@@ -3,9 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         xmlns:v="clr-namespace:QuickTrans.Views"
-        Title="QuickTrans 设置"
-        Width="860" Height="670"
-        MinWidth="740" MinHeight="540"
+        Title="{DynamicResource Str_SetWinTitle}"
+        Width="880" Height="670"
+        MinWidth="760" MinHeight="540"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource BrushWindowBg}"
         Foreground="{DynamicResource BrushTextPrimary}"
@@ -44,6 +44,39 @@
             <Setter Property="CornerRadius" Value="10" />
             <Setter Property="Padding" Value="20,16" />
             <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+
+        <Style x:Key="SelectablePageHeader" TargetType="TextBox" BasedOn="{StaticResource SelectableTextStyle}">
+            <Setter Property="FontFamily" Value="{StaticResource DisplayFont}" />
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeHeader}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
+            <Setter Property="Margin" Value="2,0,0,14" />
+        </Style>
+
+        <Style x:Key="SelectableSectionTitle" TargetType="TextBox" BasedOn="{StaticResource SelectableTextStyle}">
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeSection}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
+            <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+
+        <Style x:Key="SelectableSubGroupTitle" TargetType="TextBox" BasedOn="{StaticResource SelectableTextStyle}">
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeHint}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextMuted}" />
+            <Setter Property="Margin" Value="0,0,0,8" />
+        </Style>
+
+        <Style x:Key="SelectableFieldLabel" TargetType="TextBox" BasedOn="{StaticResource SelectableTextStyle}">
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeSm}" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextSecondary}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style x:Key="SelectableHintText" TargetType="TextBox" BasedOn="{StaticResource SelectableTextStyle}">
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeHint}" />
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextMuted}" />
         </Style>
 
         <Style x:Key="SectionTitle" TargetType="TextBlock">
@@ -103,31 +136,39 @@
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
 
-        <!-- 现代圆角 CheckBox -->
+        <!-- 现代圆角 CheckBox（仅勾选框附近触发切换，右侧文本支持鼠标划选复制） -->
         <Style TargetType="CheckBox">
             <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
             <Setter Property="FontSize" Value="{DynamicResource FontSizeBase}" />
-            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="CheckBox">
-                        <Grid Background="Transparent">
+                        <Grid Background="{x:Null}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <Border x:Name="Box" Grid.Column="0" Width="16" Height="16" CornerRadius="4"
-                                    Background="{DynamicResource BrushInputBg}"
-                                    BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1.25"
-                                    VerticalAlignment="Center" Margin="0,1,8,1">
-                                <Path x:Name="CheckMark" Data="M3.5,8.2 L6.6,11.3 L12.5,4.8"
-                                      Stroke="White" StrokeThickness="1.8"
-                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                                      Visibility="Collapsed" />
+                            <Border x:Name="HitArea" Grid.Column="0" Background="Transparent"
+                                    Padding="4,3,8,3" Margin="-4,-2,0,-2"
+                                    VerticalAlignment="Top" Cursor="Hand">
+                                <Border x:Name="Box" Width="16" Height="16" CornerRadius="4"
+                                        Background="{DynamicResource BrushInputBg}"
+                                        BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1.25">
+                                    <Path x:Name="CheckMark" Data="M3.5,8.2 L6.6,11.3 L12.5,4.8"
+                                          Stroke="White" StrokeThickness="1.8"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Visibility="Collapsed" />
+                                </Border>
                             </Border>
-                            <ContentPresenter Grid.Column="1" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                              RecognizesAccessKey="True" />
+                            <TextBox x:Name="ContentText" Grid.Column="1"
+                                     Text="{Binding Content, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                     Style="{StaticResource SelectableTextStyle}"
+                                     Foreground="{TemplateBinding Foreground}"
+                                     FontSize="{TemplateBinding FontSize}"
+                                     FontFamily="{TemplateBinding FontFamily}"
+                                     VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                     HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0" Cursor="IBeam" />
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
@@ -135,7 +176,7 @@
                                 <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
                                 <Setter TargetName="CheckMark" Property="Visibility" Value="Visible" />
                             </Trigger>
-                            <Trigger Property="IsMouseOver" Value="True">
+                            <Trigger SourceName="HitArea" Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
@@ -147,28 +188,36 @@
             </Setter>
         </Style>
 
-        <!-- 现代圆角 RadioButton -->
+        <!-- 现代圆角 RadioButton（仅圆圈附近触发切换，右侧文本支持鼠标划选复制） -->
         <Style TargetType="RadioButton">
             <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
             <Setter Property="FontSize" Value="{DynamicResource FontSizeBase}" />
-            <Setter Property="Cursor" Value="Hand" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="RadioButton">
-                        <Grid Background="Transparent">
+                        <Grid Background="{x:Null}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <Border x:Name="Circle" Grid.Column="0" Width="16" Height="16" CornerRadius="8"
-                                    Background="{DynamicResource BrushInputBg}"
-                                    BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1.25"
-                                    VerticalAlignment="Center" Margin="0,1,8,1">
-                                <Ellipse x:Name="Dot" Width="6" Height="6" Fill="White" Visibility="Collapsed" />
+                            <Border x:Name="HitArea" Grid.Column="0" Background="Transparent"
+                                    Padding="4,3,8,3" Margin="-4,-2,0,-2"
+                                    VerticalAlignment="Top" Cursor="Hand">
+                                <Border x:Name="Circle" Width="16" Height="16" CornerRadius="8"
+                                        Background="{DynamicResource BrushInputBg}"
+                                        BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1.25">
+                                    <Ellipse x:Name="Dot" Width="6" Height="6" Fill="White" Visibility="Collapsed" />
+                                </Border>
                             </Border>
-                            <ContentPresenter Grid.Column="1" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                              RecognizesAccessKey="True" />
+                            <TextBox x:Name="ContentText" Grid.Column="1"
+                                     Text="{Binding Content, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                     Style="{StaticResource SelectableTextStyle}"
+                                     Foreground="{TemplateBinding Foreground}"
+                                     FontSize="{TemplateBinding FontSize}"
+                                     FontFamily="{TemplateBinding FontFamily}"
+                                     VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                     HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0" Cursor="IBeam" />
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
@@ -176,7 +225,7 @@
                                 <Setter TargetName="Circle" Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
                                 <Setter TargetName="Dot" Property="Visibility" Value="Visible" />
                             </Trigger>
-                            <Trigger Property="IsMouseOver" Value="True">
+                            <Trigger SourceName="HitArea" Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Circle" Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
@@ -394,6 +443,44 @@
             </Setter>
         </Style>
 
+        <!-- 紧凑型列表排序下拉框（用于模型与 OCR 列表右上角） -->
+        <Style x:Key="CompactSortComboBoxItem" TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeXs}" />
+        </Style>
+
+        <Style x:Key="CompactSortComboBox" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+            <Setter Property="Width" Value="116" />
+            <Setter Property="MinHeight" Value="26" />
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Padding" Value="8,0" />
+            <Setter Property="FontSize" Value="{DynamicResource FontSizeXs}" />
+            <Setter Property="ItemContainerStyle" Value="{StaticResource CompactSortComboBoxItem}" />
+        </Style>
+
+        <Style x:Key="ModelListItemStyle" TargetType="ListBoxItem">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                CornerRadius="6" Margin="2,1">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BrushPillHover}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- 现代圆角滑块 -->
         <Style TargetType="Slider">
             <Setter Property="Cursor" Value="Hand" />
@@ -504,7 +591,7 @@
 
         <Grid Grid.Row="0">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="184" />
+                <ColumnDefinition Width="198" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
@@ -518,7 +605,7 @@
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="QuickTrans" FontFamily="{StaticResource DisplayFont}" FontSize="15.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource BrushTextPrimary}" />
-                            <TextBlock Text="偏好设置" FontSize="{DynamicResource FontSizeXs}" Foreground="{DynamicResource BrushTextMuted}" Margin="0,1,0,0" />
+                            <TextBlock Text="{DynamicResource Str_SetSubtitle}" FontSize="{DynamicResource FontSizeXs}" Foreground="{DynamicResource BrushTextMuted}" Margin="0,1,0,0" />
                         </StackPanel>
                     </StackPanel>
 
@@ -526,37 +613,37 @@
                         <Button x:Name="NavGeneral" Style="{StaticResource NavButton}" Tag="0" Click="OnNavClick">
                             <StackPanel Orientation="Horizontal">
                                 <v:VectorIcon Data="{StaticResource IconSliders}" Size="15.5" Margin="0,0,9,0" VerticalAlignment="Center" />
-                                <TextBlock Text="常规与热键" VerticalAlignment="Center" />
+                                <TextBlock Text="{DynamicResource Str_NavGeneral}" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="NavModel" Style="{StaticResource NavButton}" Tag="1" Click="OnNavClick">
                             <StackPanel Orientation="Horizontal">
                                 <v:VectorIcon Data="{StaticResource IconCpu}" Size="15.5" Margin="0,0,9,0" VerticalAlignment="Center" />
-                                <TextBlock Text="模型与引擎" VerticalAlignment="Center" />
+                                <TextBlock Text="{DynamicResource Str_NavModel}" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="NavApi" Style="{StaticResource NavButton}" Tag="2" Click="OnNavClick">
                             <StackPanel Orientation="Horizontal">
                                 <v:VectorIcon Data="{StaticResource IconGlobe}" Size="15.5" Margin="0,0,9,0" VerticalAlignment="Center" />
-                                <TextBlock Text="在线接口" VerticalAlignment="Center" />
+                                <TextBlock Text="{DynamicResource Str_NavApi}" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="NavPopup" Style="{StaticResource NavButton}" Tag="3" Click="OnNavClick">
                             <StackPanel Orientation="Horizontal">
                                 <v:VectorIcon Data="{StaticResource IconPalette}" Size="15.5" Margin="0,0,9,0" VerticalAlignment="Center" />
-                                <TextBlock Text="浮窗与外观" VerticalAlignment="Center" />
+                                <TextBlock Text="{DynamicResource Str_NavPopup}" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="NavDnd" Style="{StaticResource NavButton}" Tag="4" Click="OnNavClick">
                             <StackPanel Orientation="Horizontal">
                                 <v:VectorIcon Data="{StaticResource IconBellOff}" Size="15.5" Margin="0,0,9,0" VerticalAlignment="Center" />
-                                <TextBlock Text="免打扰" VerticalAlignment="Center" />
+                                <TextBlock Text="{DynamicResource Str_NavDnd}" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="NavAbout" Style="{StaticResource NavButton}" Tag="5" Click="OnNavClick">
                             <StackPanel Orientation="Horizontal">
                                 <v:VectorIcon Data="{StaticResource IconVolume}" Size="15.5" Margin="0,0,9,0" VerticalAlignment="Center" />
-                                <TextBlock Text="朗读与关于" VerticalAlignment="Center" />
+                                <TextBlock Text="{DynamicResource Str_NavAbout}" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                     </StackPanel>
@@ -569,33 +656,30 @@
 
                     <!-- ==================== 0. 常规与热键 ==================== -->
                     <StackPanel x:Name="PageGeneral">
-                        <TextBlock Text="常规与热键" Style="{StaticResource PageHeader}" />
+                        <TextBox Text="{DynamicResource Str_P0Header}" Style="{StaticResource SelectablePageHeader}" />
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="翻译通道" Style="{StaticResource SectionTitle}" />
-                                <StackPanel Orientation="Horizontal">
-                                    <RadioButton x:Name="LocalRadio" Content="本地模型（离线免费）" GroupName="engine"
+                                <TextBox Text="{DynamicResource Str_P0SecChannel}" Style="{StaticResource SelectableSectionTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_Channel}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                <StackPanel Orientation="Horizontal" ToolTip="{DynamicResource Str_Tip_Channel}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000">
+                                    <RadioButton x:Name="LocalRadio" Content="{DynamicResource Str_P0LocalRadio}" GroupName="engine"
                                                  IsChecked="True" VerticalAlignment="Center"
                                                  Checked="OnEngineChanged" />
-                                    <RadioButton x:Name="ApiRadio" Content="在线接口" GroupName="engine"
+                                    <RadioButton x:Name="ApiRadio" Content="{DynamicResource Str_P0ApiRadio}" GroupName="engine"
                                                  Margin="24,0,0,0" VerticalAlignment="Center"
                                                  Checked="OnEngineChanged" />
                                 </StackPanel>
-                                <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock Style="{StaticResource Hint}"
-                                               Text="本地模型不联网、无限量，GPU 响应约 100–300ms；在线接口适合已有 API Key 或不想下载本地模型的场景。" />
-                                </Border>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="快捷键与触发" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P0SecHotkeys}" Style="{StaticResource SelectableSectionTitle}" />
 
                                 <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="192" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
@@ -605,42 +689,143 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="划词翻译" Style="{StaticResource FieldLabel}" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P0LblHotkey}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
+                                             ToolTip="{DynamicResource Str_Tip_Hotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <TextBox Grid.Row="0" Grid.Column="1" x:Name="HotkeyBox" Width="180" HorizontalAlignment="Left"
                                              FontFamily="{StaticResource MonoFont}" Margin="0,0,0,10"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
+                                             ToolTip="{DynamicResource Str_Tip_Hotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              PreviewKeyDown="OnHotkeyKeyDown" />
-                                    <TextBlock Grid.Row="0" Grid.Column="2" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="0,0,0,10"
-                                               Text="点输入框后按组合键；未选文字时打开手动输入" />
+                                    <TextBox Grid.Row="0" Grid.Column="2" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center" Margin="0,0,0,10"
+                                             Text="{DynamicResource Str_P0HintHotkey}" />
 
-                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="截图翻译" Style="{StaticResource FieldLabel}" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P0LblOcrHotkey}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
+                                             ToolTip="{DynamicResource Str_Tip_OcrHotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <TextBox Grid.Row="1" Grid.Column="1" x:Name="OcrHotkeyBox" Width="180" HorizontalAlignment="Left"
                                              FontFamily="{StaticResource MonoFont}" Margin="0,0,0,10"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
+                                             ToolTip="{DynamicResource Str_Tip_OcrHotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              PreviewKeyDown="OnHotkeyKeyDown" />
-                                    <TextBlock Grid.Row="1" Grid.Column="2" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="0,0,0,10"
-                                               Text="框选任意显示器区域做离线 OCR 翻译" />
+                                    <TextBox Grid.Row="1" Grid.Column="2" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center" Margin="0,0,0,10"
+                                             Text="{DynamicResource Str_P0HintOcr}" />
 
-                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="替换翻译" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P0LblReplaceHotkey}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_ReplaceHotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <TextBox Grid.Row="2" Grid.Column="1" x:Name="ReplaceHotkeyBox" Width="180" HorizontalAlignment="Left"
                                              FontFamily="{StaticResource MonoFont}"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
+                                             ToolTip="{DynamicResource Str_Tip_ReplaceHotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              PreviewKeyDown="OnHotkeyKeyDown" />
-                                    <TextBlock Grid.Row="2" Grid.Column="2" Style="{StaticResource Hint}" VerticalAlignment="Center"
-                                               Text="翻译当前选中的文字并直接粘贴替换原文" />
+                                    <TextBox Grid.Row="2" Grid.Column="2" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center"
+                                             Text="{DynamicResource Str_P0HintReplace}" />
                                 </Grid>
 
                                 <CheckBox x:Name="DoubleCtrlCBox" Margin="0,14,0,0"
-                                          Content="快速连按两次 Ctrl+C 触发划词翻译" />
-                                <TextBlock Style="{StaticResource InlineHint}" Margin="24,3,0,0"
-                                           Text="选中文本后连续快速按两次 Ctrl+C 即可翻译，不影响单次正常复制。" />
+                                          Content="{DynamicResource Str_P0DoubleCtrlC}"
+                                          ToolTip="{DynamicResource Str_Tip_DoubleCtrlC}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="语言与取词" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P0SecLangGrab}" Style="{StaticResource SelectableSectionTitle}" />
 
                                 <Grid Margin="0,0,0,14">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P0LblUiLang}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
+                                             ToolTip="{DynamicResource Str_Tip_UiLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="0" Grid.Column="1"
+                                              x:Name="UiLanguageBox" Width="286" HorizontalAlignment="Left" Margin="0,0,0,10"
+                                              MaxDropDownHeight="206"
+                                              ToolTip="{DynamicResource Str_Tip_UiLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
+                                              SelectionChanged="OnUiLanguageChanged" />
+
+                                    <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P0LblTargetLang}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
+                                             ToolTip="{DynamicResource Str_Tip_TargetLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="1" Grid.Column="1"
+                                              x:Name="LanguageBox" Width="286" HorizontalAlignment="Left" Margin="0,0,0,10"
+                                              MaxDropDownHeight="206"
+                                              ToolTip="{DynamicResource Str_Tip_TargetLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+
+                                    <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P0LblGrabMode}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_GrabMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="2" Grid.Column="1"
+                                              x:Name="GrabModeBox" Width="286" HorizontalAlignment="Left"
+                                              ToolTip="{DynamicResource Str_Tip_GrabMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                </Grid>
+
+                                <CheckBox x:Name="AutoDirectionBox" Margin="0,0,0,10"
+                                          Content="{DynamicResource Str_P0AutoDir}" />
+
+                                <CheckBox x:Name="SmartJoinLinesBox" Margin="0,0,0,10"
+                                          Content="{DynamicResource Str_P0SmartJoin}"
+                                          ToolTip="{DynamicResource Str_Tip_SmartJoin}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+
+                                <CheckBox x:Name="WordDictBox"
+                                          Content="{DynamicResource Str_P0WordDict}"
+                                          ToolTip="{DynamicResource Str_Tip_WordDict}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBox Text="{DynamicResource Str_P0SecStartup}" Style="{StaticResource SelectableSectionTitle}" />
+                                <CheckBox x:Name="AutoStartBox" Content="{DynamicResource Str_P0AutoStart}" Margin="0,0,0,8" />
+                                <CheckBox x:Name="ShowSettingsOnStartupBox"
+                                          Content="{DynamicResource Str_P0ShowOnStart}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ==================== 1. 本地模型与推理引擎 ==================== -->
+                    <StackPanel x:Name="PageModel" Visibility="Collapsed">
+                        <TextBox Text="{DynamicResource Str_P1Header}" Style="{StaticResource SelectablePageHeader}" />
+
+                        <!-- 模块 1：推理设备与卸载策略（统一管理翻译模型与 OCR 引擎） -->
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBox Text="{DynamicResource Str_P1SecPolicy}" Style="{StaticResource SelectableSectionTitle}" />
+
+                                <TextBox Text="{DynamicResource Str_P1SubDevice}" Style="{StaticResource SelectableSubGroupTitle}" />
+                                <StackPanel x:Name="DevicePanel" Orientation="Horizontal" Margin="0,0,0,10">
+                                    <TextBox Text="{DynamicResource Str_P1LblDevice}" Style="{StaticResource SelectableFieldLabel}" Width="134"
+                                             ToolTip="{DynamicResource Str_Tip_TranslateDevice}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <RadioButton x:Name="GpuRadio" Content="{DynamicResource Str_P1GpuShort}" GroupName="device"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{DynamicResource Str_Tip_TranslateDevice}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <RadioButton x:Name="CpuRadio" Content="{DynamicResource Str_P1CpuShort}" GroupName="device"
+                                                 Margin="20,0,0,0" VerticalAlignment="Center"
+                                                 ToolTip="{DynamicResource Str_Tip_TranslateDevice}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                </StackPanel>
+
+                                <StackPanel x:Name="EngineVariantPanel" Orientation="Horizontal" Margin="0,0,0,6">
+                                    <TextBox Text="{DynamicResource Str_P1LblVariant}" Style="{StaticResource SelectableFieldLabel}" Width="134"
+                                             ToolTip="{DynamicResource Str_Tip_Variant}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="EngineVariantBox" Width="286"
+                                              VerticalAlignment="Center"
+                                              ToolTip="{DynamicResource Str_Tip_Variant}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
+                                              SelectionChanged="OnEngineVariantChanged" />
+                                </StackPanel>
+
+                                <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,14" />
+
+                                <TextBox Text="{DynamicResource Str_P1SubUnload}" Style="{StaticResource SelectableSubGroupTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
@@ -648,65 +833,55 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="默认目标语言" Style="{StaticResource FieldLabel}" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="0" Grid.Column="0" x:Name="TranslateUnloadLabel" Text="{DynamicResource Str_P1LblTransUnload}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
+                                             ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="0" Grid.Column="1"
-                                              x:Name="LanguageBox" Width="260" HorizontalAlignment="Left" Margin="0,0,0,10"
-                                              MaxDropDownHeight="174" />
+                                              x:Name="TranslateUnloadBox" Width="286" HorizontalAlignment="Left"
+                                              MaxDropDownHeight="206" Margin="0,0,0,10"
+                                              ToolTipService.ShowOnDisabled="True"
+                                              ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
-                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="取词方式" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Row="1" Grid.Column="0" x:Name="OcrIdleLabel" Text="{DynamicResource Str_P1LblOcrUnload}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="1" Grid.Column="1"
-                                              x:Name="GrabModeBox" Width="260" HorizontalAlignment="Left" />
+                                              x:Name="OcrIdleSecondsBox" Width="286" HorizontalAlignment="Left"
+                                              MaxDropDownHeight="206"
+                                              ToolTipService.ShowOnDisabled="True"
+                                              ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                 </Grid>
 
-                                <CheckBox x:Name="AutoDirectionBox" Margin="0,0,0,10"
-                                          Content="自动判断方向：选中中文译成英语，选中其他语言译成默认目标语言" />
+                                <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,14" />
 
-                                <CheckBox x:Name="SmartJoinLinesBox"
-                                          Content="自动合并 PDF / 文档中的多余断行（智能去换行）" />
-                                <TextBlock Style="{StaticResource InlineHint}"
-                                           Text="读论文、PDF 或截图 OCR 时自动拼接被折断的句子（保留分段与列表），翻译更连贯。" />
-
-                                <CheckBox x:Name="WordDictBox"
-                                          Content="单词词典模式：选中单个英文单词时输出音标、词性、释义与例句" />
-                                <TextBlock Style="{StaticResource InlineHint}" Margin="24,3,0,0"
-                                           Text="在本地模型和 OpenAI 兼容接口下生效；百度 / 有道 / 谷歌接口保持普通翻译。" />
+                                <TextBox Text="{DynamicResource Str_P1SubPrewarm}" Style="{StaticResource SelectableSubGroupTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_Prewarm}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                <CheckBox x:Name="PrewarmModelBox"
+                                          Content="{DynamicResource Str_P1Prewarm}"
+                                          ToolTip="{DynamicResource Str_Tip_Prewarm}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
+                                          Checked="OnPrewarmChanged" Unchecked="OnPrewarmChanged" />
                             </StackPanel>
                         </Border>
 
+                        <!-- 模块 2：本地翻译模型 -->
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="启动行为" Style="{StaticResource SectionTitle}" />
-                                <CheckBox x:Name="AutoStartBox" Content="开机自动启动（随系统登录静默运行）" Margin="0,0,0,8" />
-                                <CheckBox x:Name="ShowSettingsOnStartupBox"
-                                          Content="手动启动软件时自动打开设置页" />
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-
-                    <!-- ==================== 1. 本地模型 ==================== -->
-                    <StackPanel x:Name="PageModel" Visibility="Collapsed">
-                        <TextBlock Text="本地模型与推理引擎" Style="{StaticResource PageHeader}" />
-
-                        <Border Style="{StaticResource Card}">
-                            <StackPanel>
-                                <Grid Margin="0,0,0,8">
-                                    <TextBlock Text="可用本地模型" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
+                                <Grid Margin="0,0,0,10">
+                                    <TextBox x:Name="LocalModelsTitle" Text="{DynamicResource Str_P1SecModels}" Style="{StaticResource SelectableSectionTitle}"
+                                             Margin="0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                             ToolTip="{DynamicResource Str_Tip_LocalModelsSec}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                        <Button Content="添加模型…" Style="{StaticResource FlatButton}"
-                                                Click="OnAddCustomModelClick" ToolTip="从电脑任意目录选择 .gguf 模型文件" />
-                                        <Button x:Name="AutoScanModelsButton" Content="自动扫描" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
-                                                Click="OnAutoScanModelsClick" ToolTip="自动扫描 LM Studio / 下载文件夹 / 魔搭 / HF 缓存中的 .gguf 模型" />
-                                        <Button Content="下载模型…" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
-                                                Click="OnOpenComponentsClick" ToolTip="一键多线程下载推荐离线翻译模型" />
-                                        <Button Content="模型文件夹" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                        <Button x:Name="AddModelButton" Content="{DynamicResource Str_P1AddModel}" Style="{StaticResource FlatButton}"
+                                                Click="OnAddModelMenuClick" ToolTip="{DynamicResource Str_P1AddModelTip}" />
+                                        <Button x:Name="AutoScanModelsButton" Content="{DynamicResource Str_P1AutoScan}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnAutoScanModelsClick" ToolTip="{DynamicResource Str_P1AutoScanModelsTip}" />
+                                        <Button Content="{DynamicResource Str_P1DownloadModels}" Tag="model" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnOpenComponentsClick" ToolTip="{DynamicResource Str_P1DownloadModelsTip}" />
+                                        <Button Content="{DynamicResource Str_P1ModelsFolder}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnOpenModelsFolder" />
-                                        <Button x:Name="RefreshButton" Content="刷新" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                        <Button x:Name="RefreshButton" Content="{DynamicResource Str_Refresh}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnRefreshClick" />
                                     </StackPanel>
                                 </Grid>
-
-                                <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,10"
-                                           Text="安装目录 models 文件夹里的 .gguf 会自动加载；右侧留白可直接上下滚动设置页。" />
 
                                 <!-- 按 74:26 比例收窄模型列表，窗口缩放时同步缩放并保留右侧整页滚动通道 -->
                                 <Grid>
@@ -714,9 +889,17 @@
                                         <ColumnDefinition Width="74*" />
                                         <ColumnDefinition Width="26*" />
                                     </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource BrushSubPanelBg}"
-                                            MinHeight="110" MaxHeight="220">
+                                    <StackPanel Grid.Column="0">
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,6">
+                                            <TextBox Text="{DynamicResource Str_P1SortLabel}" Style="{StaticResource SelectableHintText}"
+                                                     FontSize="{DynamicResource FontSizeXs}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                            <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="ModelSortBox" Style="{StaticResource CompactSortComboBox}"
+                                                      SelectionChanged="OnModelSortChanged" />
+                                        </StackPanel>
+                                        <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource BrushSubPanelBg}"
+                                                MinHeight="110" MaxHeight="220">
                                         <ListBox x:Name="ModelList" BorderThickness="0" Background="Transparent"
+                                                 ItemContainerStyle="{StaticResource ModelListItemStyle}"
                                                  ScrollViewer.CanContentScroll="False"
                                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                  HorizontalContentAlignment="Stretch">
@@ -744,16 +927,16 @@
                                                             <TextBlock Text="{Binding Badge}" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
                                                         </Border>
 
-                                                        <Button Grid.Column="2" Content="移除"
+                                                        <Button Grid.Column="2" Content="{DynamicResource Str_Remove}"
                                                                 Style="{StaticResource FlatButton}"
                                                                 VerticalAlignment="Center"
                                                                 Margin="0,0,6,0"
                                                                 Visibility="{Binding RemoveVisibility}"
-                                                                ToolTip="仅从列表移除（不删除硬盘上的模型文件）"
                                                                 Tag="{Binding}"
                                                                 Click="OnRemoveCustomModelClick" />
 
-                                                        <Button Grid.Column="3" Content="使用"
+                                                        <Button Grid.Column="3" Content="{Binding UseText}"
+                                                                IsEnabled="{Binding UseEnabled}"
                                                                 Style="{StaticResource FlatButton}"
                                                                 VerticalAlignment="Center"
                                                                 Visibility="{Binding UseVisibility}"
@@ -764,83 +947,142 @@
                                             </ListBox.ItemTemplate>
                                         </ListBox>
                                     </Border>
+                                    </StackPanel>
                                 </Grid>
 
-                                <TextBlock x:Name="EngineStatus" Style="{StaticResource Hint}" Margin="0,10,0,0"
-                                           Text="正在检查引擎…" />
+                                <TextBox x:Name="EngineStatus" Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
+                                         Text="{DynamicResource Str_EngineChecking}" />
                             </StackPanel>
                         </Border>
 
+                        <!-- 模块 3：截图 OCR 识别模型（外置 PP-OCR ONNX 纯 CPU 子进程；启用视觉翻译模型时自动停用） -->
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="推理设备与卸载策略" Style="{StaticResource SectionTitle}" />
+                                <Grid Margin="0,0,0,8">
+                                    <TextBox x:Name="OcrModelsTitle" Text="{DynamicResource Str_P1SecOcr}" Style="{StaticResource SelectableSectionTitle}"
+                                             Margin="0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                             ToolTip="{DynamicResource Str_Tip_OcrModelsSec}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <StackPanel x:Name="OcrHeaderButtons" Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button x:Name="AddOcrDirButton" Content="{DynamicResource Str_P1AddOcrDir}" Style="{StaticResource FlatButton}"
+                                                Click="OnAddCustomOcrDirClick" ToolTip="{DynamicResource Str_P1AddOcrDirTip}" />
+                                        <Button x:Name="AutoScanOcrButton" Content="{DynamicResource Str_P1AutoScan}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnAutoScanOcrDirsClick" ToolTip="{DynamicResource Str_P1AutoScanOcrTip}" />
+                                        <Button Content="{DynamicResource Str_P1DownloadComp}" Tag="ocr" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnOpenComponentsClick" ToolTip="{DynamicResource Str_P1DownloadCompTip}" />
+                                        <Button Content="{DynamicResource Str_P1OcrFolder}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnOpenOcrModelsFolder" />
+                                        <Button Content="{DynamicResource Str_Refresh}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnRefreshOcrClick" />
+                                    </StackPanel>
+                                </Grid>
 
-                                <TextBlock Text="计算设备" Style="{StaticResource SubGroupTitle}" />
-                                <StackPanel x:Name="DevicePanel" Orientation="Horizontal" Margin="0,0,0,10">
-                                    <TextBlock Text="推理设备" Style="{StaticResource FieldLabel}" Width="112" />
-                                    <RadioButton x:Name="GpuRadio" Content="GPU（快，占显存）" GroupName="device"
-                                                 VerticalAlignment="Center" />
-                                    <RadioButton x:Name="CpuRadio" Content="CPU（慢，不占显存）" GroupName="device"
-                                                 Margin="20,0,0,0" VerticalAlignment="Center" />
-                                </StackPanel>
-
-                                <StackPanel x:Name="EngineVariantPanel" Orientation="Horizontal" Margin="0,0,0,6">
-                                    <TextBlock Text="引擎版本" Style="{StaticResource FieldLabel}" Width="112" />
-                                    <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="EngineVariantBox" Width="260"
-                                              VerticalAlignment="Center" SelectionChanged="OnEngineVariantChanged">
-                                        <ComboBoxItem Content="GPU 版（CUDA / Vulkan，可选 CPU/GPU）" />
-                                        <ComboBoxItem Content="CPU 版（精简 45MB，只能 CPU）" />
-                                    </ComboBox>
-                                </StackPanel>
-
-                                <TextBlock x:Name="EngineVariantHint" Style="{StaticResource Hint}" Margin="112,2,0,0"
-                                           Text="切换引擎版本会卸载当前模型，下次翻译用新引擎重新加载；CPU 版无 GPU 后端。" />
-
-                                <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,14" />
-
-                                <TextBlock Text="启动加载" Style="{StaticResource SubGroupTitle}" />
-                                <CheckBox x:Name="PrewarmModelBox" Content="启动软件时预加载本地模型（关闭可降低待机内存占用）" />
-
-                                <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,14" />
-
-                                <TextBlock Text="闲置卸载策略" Style="{StaticResource SubGroupTitle}" />
-                                <RadioButton x:Name="KeepLoadedRadio" GroupName="unload"
-                                             Content="一直保留在显存 / 内存里（响应最快）" Margin="0,0,0,8" />
-                                <RadioButton x:Name="UnloadOnCloseRadio" GroupName="unload"
-                                             Content="浮窗关闭后立即卸载（下次翻译重新加载约 2 秒）" Margin="0,0,0,8" />
-
-                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <RadioButton x:Name="UnloadIdleRadio" GroupName="unload"
-                                                 Content="闲置" VerticalAlignment="Center"
-                                                 Checked="OnUnloadPolicyChanged" Unchecked="OnUnloadPolicyChanged" />
-                                    <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="UnloadMinutesBox" Width="84" MinHeight="32"
-                                              FontFamily="{StaticResource MonoFont}" MaxDropDownHeight="164"
-                                              Margin="8,0,8,0" IsEditable="True" VerticalAlignment="Center" />
-                                    <TextBlock Text="分钟后自动卸载（最小 0.5 分钟，推荐）" Style="{StaticResource FieldLabel}"
-                                               Foreground="{DynamicResource BrushTextPrimary}" />
-                                </StackPanel>
-
-                                <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock Style="{StaticResource Hint}"
-                                               Text="卸载后推理进程 llama-server 会完全退出，显存与模型内存全部归还系统，下次按热键时自动重新加载。" />
+                                <Border x:Name="OcrVisionOverrideNotice" Visibility="Collapsed"
+                                        Background="{DynamicResource BrushAccentSoft}" BorderBrush="{DynamicResource BrushAccent}"
+                                        BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="0,0,0,10">
+                                    <TextBox Text="{DynamicResource Str_OcrVisionOverrideNotice}"
+                                             Style="{StaticResource SelectableHintText}"
+                                             Foreground="{DynamicResource BrushAccent}" FontWeight="SemiBold" />
                                 </Border>
+
+                                <StackPanel x:Name="OcrCardBody">
+                                    <Grid Margin="0,2,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="134" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Grid.Column="0" Text="{DynamicResource Str_P1LblOcrMode}" Style="{StaticResource SelectableFieldLabel}"
+                                                 ToolTip="{DynamicResource Str_Tip_OcrMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                        <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Column="1"
+                                                  x:Name="OcrEngineModeBox" Width="286" HorizontalAlignment="Left"
+                                                  ToolTip="{DynamicResource Str_Tip_OcrMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    </Grid>
+
+                                    <CheckBox x:Name="OcrUseClsBox" Margin="0,0,0,8"
+                                              Content="{DynamicResource Str_P1OcrUseCls}" />
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="74*" />
+                                            <ColumnDefinition Width="26*" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,6">
+                                                <TextBox Text="{DynamicResource Str_P1SortLabel}" Style="{StaticResource SelectableHintText}"
+                                                         FontSize="{DynamicResource FontSizeXs}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                                <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="OcrModelSortBox" Style="{StaticResource CompactSortComboBox}"
+                                                          SelectionChanged="OnOcrModelSortChanged" />
+                                            </StackPanel>
+                                            <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource BrushSubPanelBg}"
+                                                    MinHeight="110" MaxHeight="185">
+                                            <ListBox x:Name="OcrModelList" BorderThickness="0" Background="Transparent"
+                                                     ItemContainerStyle="{StaticResource ModelListItemStyle}"
+                                                     ScrollViewer.CanContentScroll="False"
+                                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                     HorizontalContentAlignment="Stretch">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="6,6">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+
+                                                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding DisplayName}" FontSize="{DynamicResource FontSizeBase}" FontWeight="Medium"
+                                                                           Foreground="{DynamicResource BrushTextPrimary}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Text="{Binding Subtitle}" FontSize="{DynamicResource FontSizeXs}"
+                                                                           Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0"
+                                                                           TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
+
+                                                            <Border Grid.Column="1" Background="{DynamicResource BrushAccentSoft}" CornerRadius="4"
+                                                                    Padding="7,2" Margin="8,0" VerticalAlignment="Center"
+                                                                    Visibility="{Binding BadgeVisibility}">
+                                                                <TextBlock Text="{Binding Badge}" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
+                                                            </Border>
+
+                                                            <Button Grid.Column="2" Content="{DynamicResource Str_Remove}"
+                                                                    Style="{StaticResource FlatButton}"
+                                                                    VerticalAlignment="Center" Margin="0,0,6,0"
+                                                                    Visibility="{Binding RemoveVisibility}"
+                                                                    Tag="{Binding}" Click="OnRemoveCustomOcrDirClick" />
+
+                                                            <Button Grid.Column="3" Content="{Binding UseText}"
+                                                                    IsEnabled="{Binding UseEnabled}"
+                                                                    Style="{StaticResource FlatButton}"
+                                                                    VerticalAlignment="Center"
+                                                                    Visibility="{Binding UseVisibility}"
+                                                                    Tag="{Binding}" Click="OnUseOcrModelClick" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                            </Border>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <TextBox x:Name="OcrEngineStatus" Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
+                                             Text="" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- ==================== 2. 在线接口 ==================== -->
                     <StackPanel x:Name="PageApi" Visibility="Collapsed">
-                        <TextBlock Text="在线翻译接口（可选）" Style="{StaticResource PageHeader}" />
+                        <TextBox Text="{DynamicResource Str_P2Header}" Style="{StaticResource SelectablePageHeader}" />
 
                         <!-- 已保存的接口列表 -->
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
                                 <Grid Margin="0,0,0,10">
-                                    <TextBlock Text="已保存的接口" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
+                                    <TextBox Text="{DynamicResource Str_P2SecSaved}" Style="{StaticResource SelectableSectionTitle}" Margin="0" VerticalAlignment="Center" />
                                     <Button HorizontalAlignment="Right" Style="{StaticResource FlatButton}" Click="OnNewProfileClick">
                                         <StackPanel Orientation="Horizontal">
                                             <v:VectorIcon Data="{StaticResource IconPlus}" Size="12" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="新建接口" VerticalAlignment="Center" />
+                                            <TextBlock Text="{DynamicResource Str_P2NewProfile}" VerticalAlignment="Center" />
                                         </StackPanel>
                                     </Button>
                                 </Grid>
@@ -848,11 +1090,12 @@
                                 <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8"
                                         Background="{DynamicResource BrushSubPanelBg}" MinHeight="64" MaxHeight="170">
                                     <Grid>
-                                        <TextBlock x:Name="ApiProfileEmptyHint" Text="还没有已保存的接口，在下方填好参数后点右下角「保存」即可加入列表。"
-                                                   Style="{StaticResource Hint}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                   Margin="12" Visibility="Collapsed" />
+                                        <TextBox x:Name="ApiProfileEmptyHint" Text="{DynamicResource Str_P2EmptyHint}"
+                                                 Style="{StaticResource SelectableHintText}"
+                                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                 Margin="12" Visibility="Collapsed" />
                                         <ListBox x:Name="ApiProfileList" BorderThickness="0" Background="Transparent"
+                                                 ItemContainerStyle="{StaticResource ModelListItemStyle}"
                                                  ScrollViewer.CanContentScroll="False"
                                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                  HorizontalContentAlignment="Stretch"
@@ -877,16 +1120,17 @@
 
                                                         <Border Grid.Column="1" Background="{DynamicResource BrushAccentSoft}" CornerRadius="4"
                                                                 Padding="7,2" Margin="8,0" VerticalAlignment="Center"
-                                                                Visibility="{Binding ActiveVisibility}">
-                                                            <TextBlock Text="当前" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
+                                                                Visibility="{Binding BadgeVisibility}">
+                                                            <TextBlock Text="{Binding Badge}" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
                                                         </Border>
 
-                                                        <Button Grid.Column="2" Content="使用"
+                                                        <Button Grid.Column="2" Content="{Binding UseText}"
+                                                                IsEnabled="{Binding UseEnabled}"
                                                                 Style="{StaticResource FlatButton}"
                                                                 VerticalAlignment="Center" Margin="0,0,6,0"
                                                                 Tag="{Binding}" Click="OnUseProfileRowClick" />
 
-                                                        <Button Grid.Column="3" Content="删除"
+                                                        <Button Grid.Column="3" Content="{DynamicResource Str_Delete}"
                                                                 Style="{StaticResource FlatButton}"
                                                                 VerticalAlignment="Center"
                                                                 Tag="{Binding}" Click="OnDeleteProfileRowClick" />
@@ -899,14 +1143,14 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- 接口参数编辑区（所有输入与下拉框统一水平铺满且 34px 等高对齐） -->
+                        <!-- 接口参数编辑区 -->
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock x:Name="ApiEditorTitle" Text="接口配置" Style="{StaticResource SectionTitle}" />
+                                <TextBox x:Name="ApiEditorTitle" Text="{DynamicResource Str_P2EditorTitle}" Style="{StaticResource SelectableSectionTitle}" />
 
                                 <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
@@ -917,42 +1161,43 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="接口名称" Style="{StaticResource FieldLabel}" Margin="0,0,10,10" />
+                                    <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P2LblName}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,10,10" />
                                     <TextBox Grid.Row="0" Grid.Column="1" x:Name="ProfileNameBox" Margin="0,0,0,10"
-                                             ToolTip="给这套接口起个名字（例如 DeepSeek、百度翻译），保存后自动加入上方列表" />
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
+                                             ToolTip="{DynamicResource Str_P2NameTip}"
+                                             ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
-                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="接口类型" Style="{StaticResource FieldLabel}" Margin="0,0,10,10" />
+                                    <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P2LblType}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,10,10" />
                                     <ComboBox Grid.Row="1" Grid.Column="1" PreviewMouseWheel="OnComboWheel" x:Name="ApiTypeBox"
                                               HorizontalAlignment="Stretch" Margin="0,0,0,10"
-                                              SelectionChanged="OnApiTypeChanged">
-                                        <ComboBoxItem Content="OpenAI 兼容（DeepSeek / 智谱 / 自建）" />
-                                        <ComboBoxItem Content="百度翻译开放平台" />
-                                        <ComboBoxItem Content="有道智云" />
-                                        <ComboBoxItem Content="谷歌翻译（免费端点，需能访问）" />
-                                    </ComboBox>
+                                              SelectionChanged="OnApiTypeChanged" />
 
-                                    <TextBlock Grid.Row="2" Grid.Column="0" x:Name="ApiUrlLabel" Text="Base URL" Style="{StaticResource FieldLabel}" Margin="0,0,10,10" />
+                                    <TextBox Grid.Row="2" Grid.Column="0" x:Name="ApiUrlLabel" Text="{DynamicResource Str_P2LblUrl}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,10,10" />
                                     <TextBox Grid.Row="2" Grid.Column="1" x:Name="ApiUrlBox" Margin="0,0,0,10"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                              FontFamily="{StaticResource MonoFont}"
-                                             ToolTip="例如 https://api.deepseek.com/v1" />
+                                             ToolTip="{DynamicResource Str_P2UrlTip}"
+                                             ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
-                                    <TextBlock Grid.Row="3" Grid.Column="0" x:Name="ApiKeyLabel" Text="API Key" Style="{StaticResource FieldLabel}" Margin="0,0,10,10" />
+                                    <TextBox Grid.Row="3" Grid.Column="0" x:Name="ApiKeyLabel" Text="{DynamicResource Str_P2LblKey}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,10,10" />
                                     <TextBox Grid.Row="3" Grid.Column="1" x:Name="ApiKeyBox" Margin="0,0,0,10"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                              FontFamily="{StaticResource MonoFont}" />
 
-                                    <TextBlock Grid.Row="4" Grid.Column="0" x:Name="ApiModelLabel" Text="模型名" Style="{StaticResource FieldLabel}" Margin="0,0,10,0" />
+                                    <TextBox Grid.Row="4" Grid.Column="0" x:Name="ApiModelLabel" Text="{DynamicResource Str_P2LblModel}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,10,0" />
                                     <TextBox Grid.Row="4" Grid.Column="1" x:Name="ApiModelBox"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                              FontFamily="{StaticResource MonoFont}" />
                                 </Grid>
 
                                 <TextBlock x:Name="ApiKeyHelpLink" FontSize="{DynamicResource FontSizeSm}" Foreground="{DynamicResource BrushAccent}"
-                                           Cursor="Hand" Margin="112,12,0,0"
-                                           Text="如何获取 API Key 与 Base URL？"
+                                           Cursor="Hand" Margin="134,12,0,0"
+                                           Text=""
                                            TextDecorations="Underline"
                                            MouseLeftButtonUp="OnApiKeyHelpClick" />
 
                                 <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock x:Name="ApiHint" Style="{StaticResource Hint}" LineHeight="20" Text="" />
+                                    <TextBox x:Name="ApiHint" Style="{StaticResource SelectableHintText}" FontFamily="{StaticResource UiFont}" Text="" />
                                 </Border>
                             </StackPanel>
                         </Border>
@@ -960,33 +1205,29 @@
 
                     <!-- ==================== 3. 浮窗与外观 ==================== -->
                     <StackPanel x:Name="PagePopup" Visibility="Collapsed">
-                        <TextBlock Text="浮窗与外观" Style="{StaticResource PageHeader}" />
+                        <TextBox Text="{DynamicResource Str_P3Header}" Style="{StaticResource SelectablePageHeader}" />
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="外观、字体与托盘" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P3SecLook}" Style="{StaticResource SelectableSectionTitle}" />
 
                                 <Grid Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="界面主题" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblTheme}" Style="{StaticResource SelectableFieldLabel}" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="ThemeBox"
-                                              Width="260" HorizontalAlignment="Left" SelectionChanged="OnThemeChanged">
-                                        <ComboBoxItem Content="跟随 Windows 系统主题（推荐）" />
-                                        <ComboBoxItem Content="浅色模式" />
-                                        <ComboBoxItem Content="深色模式" />
-                                    </ComboBox>
+                                              Width="286" HorizontalAlignment="Left" SelectionChanged="OnThemeChanged" />
                                 </Grid>
 
                                 <Grid Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="72" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="界面字体大小" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblFont}" Style="{StaticResource SelectableFieldLabel}" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="FontScaleSlider"
                                             Minimum="0.85" Maximum="1.35" Value="1.0"
                                             TickFrequency="0.05" IsSnapToTickEnabled="True"
@@ -997,55 +1238,51 @@
                                                FontSize="{DynamicResource FontSizeSm}" VerticalAlignment="Center" TextAlignment="Right" />
                                 </Grid>
 
-                                <Grid>
+                                <Grid Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="72" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="背景不透明度" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblOpacity}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_Opacity}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="OpacitySlider"
                                             Minimum="0.3" Maximum="1.0" Value="1.0"
                                             TickFrequency="0.05" IsSnapToTickEnabled="True"
                                             VerticalAlignment="Center" Margin="0,0,10,0"
+                                            ToolTip="{DynamicResource Str_Tip_Opacity}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                             ValueChanged="OnOpacityChanged" />
                                     <TextBlock Grid.Column="2" x:Name="OpacityLabel" Text="100%"
                                                FontFamily="{StaticResource MonoFont}"
                                                FontSize="{DynamicResource FontSizeSm}" VerticalAlignment="Center" TextAlignment="Right" />
                                 </Grid>
 
-                                <TextBlock Style="{StaticResource Hint}" Margin="112,4,0,12"
-                                           Text="只调整浮窗背板透明度（100% 锁定纯色不透底），文字始终保持完全不透明清晰可读。" />
-
                                 <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="托盘图标" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblIcon}" Style="{StaticResource SelectableFieldLabel}" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="IconStyleBox"
-                                              Width="260" HorizontalAlignment="Left"
-                                              SelectionChanged="OnIconStyleChanged">
-                                        <ComboBoxItem Content="1. 极光折页（默认）" />
-                                        <ComboBoxItem Content="2. 闪电双箭" />
-                                        <ComboBoxItem Content="3. 灵动气泡" />
-                                        <ComboBoxItem Content="4. 极简 Q 译" />
-                                    </ComboBox>
+                                              Width="286" HorizontalAlignment="Left"
+                                              SelectionChanged="OnIconStyleChanged" />
                                 </Grid>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="浮窗尺寸与文本框" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P3SecSize}" Style="{StaticResource SelectableSectionTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
                                 <Grid Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="72" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="浮窗宽度" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblWidth}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="PopupWidthSlider"
                                             Minimum="460" Maximum="840" Value="580"
                                             TickFrequency="20" IsSnapToTickEnabled="True"
@@ -1058,11 +1295,12 @@
 
                                 <Grid Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="72" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="原文框最大高度" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblSrcHeight}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="PopupSourceHeightSlider"
                                             Minimum="60" Maximum="240" Value="96"
                                             TickFrequency="12" IsSnapToTickEnabled="True"
@@ -1075,11 +1313,12 @@
 
                                 <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="72" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="译文框最大高度" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblResHeight}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="PopupResultHeightSlider"
                                             Minimum="220" Maximum="680" Value="400"
                                             TickFrequency="20" IsSnapToTickEnabled="True"
@@ -1089,71 +1328,68 @@
                                                FontFamily="{StaticResource MonoFont}"
                                                FontSize="{DynamicResource FontSizeSm}" VerticalAlignment="Center" TextAlignment="Right" />
                                 </Grid>
-
-                                <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock Style="{StaticResource Hint}"
-                                               Text="原文或译文超出最大高度时，框内会自动启用平滑滚动，不再截断长文本；同时同步作用于手动输入框高度。" />
-                                </Border>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="自动关闭与内存模式" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P3SecBehavior}" Style="{StaticResource SelectableSectionTitle}" />
 
                                 <Border Style="{StaticResource SubPanel}">
                                     <StackPanel>
                                         <CheckBox x:Name="AutoClosePopupBox"
-                                                  Content="切走来源窗口后自动关闭浮窗"
+                                                  Content="{DynamicResource Str_P3AutoClose}"
                                                   Checked="OnAutoCloseChanged" Unchecked="OnAutoCloseChanged" />
 
                                         <StackPanel Orientation="Horizontal" Margin="24,8,0,0" VerticalAlignment="Center">
-                                            <TextBlock Text="等待" Style="{StaticResource FieldLabel}" Foreground="{DynamicResource BrushTextPrimary}" />
+                                            <TextBox Text="{DynamicResource Str_P3Wait}" Style="{StaticResource SelectableFieldLabel}" Foreground="{DynamicResource BrushTextPrimary}" />
                                             <TextBox x:Name="AutoCloseSecondsBox" Width="64" MinHeight="30" Padding="4,0" Margin="8,0,8,0"
+                                                     ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                                      FontFamily="{StaticResource MonoFont}"
                                                      HorizontalContentAlignment="Center"
                                                      VerticalContentAlignment="Center" />
-                                            <TextBlock Text="秒后关闭（0 表示切走立刻关）" Style="{StaticResource FieldLabel}" />
+                                            <TextBox Text="{DynamicResource Str_P3WaitSuffix}" Style="{StaticResource SelectableFieldLabel}" />
                                         </StackPanel>
 
                                         <CheckBox x:Name="AutoCloseHoverBox" Margin="24,10,0,0"
-                                                  Content="鼠标停在浮窗上时暂停倒计时" />
+                                                  Content="{DynamicResource Str_P3HoverPause}" />
                                     </StackPanel>
                                 </Border>
 
                                 <Border Style="{StaticResource SubPanel}" Margin="0,10,0,0">
                                     <StackPanel>
                                         <CheckBox x:Name="TimedCloseBox"
-                                                  Content="定时自动关闭（不切窗口也自动关）" />
+                                                  Content="{DynamicResource Str_P3TimedClose}"
+                                                  ToolTip="{DynamicResource Str_Tip_TimedClose}"
+                                                  ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                         <StackPanel Orientation="Horizontal" Margin="24,8,0,0">
-                                            <TextBlock Text="显示" Style="{StaticResource FieldLabel}" Foreground="{DynamicResource BrushTextPrimary}" />
+                                            <TextBox Text="{DynamicResource Str_P3Show}" Style="{StaticResource SelectableFieldLabel}" Foreground="{DynamicResource BrushTextPrimary}" />
                                             <TextBox x:Name="TimedCloseSecondsBox" Width="64" MinHeight="30" Padding="4,0" Margin="8,0,8,0"
+                                                     ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                                      FontFamily="{StaticResource MonoFont}"
                                                      HorizontalContentAlignment="Center"
                                                      VerticalContentAlignment="Center" />
-                                            <TextBlock Text="秒后自动关闭" Style="{StaticResource FieldLabel}" />
+                                            <TextBox Text="{DynamicResource Str_P3ShowSuffix}" Style="{StaticResource SelectableFieldLabel}" />
                                         </StackPanel>
-                                        <TextBlock Style="{StaticResource InlineHint}" Margin="24,6,0,0"
-                                                   Text="翻译完成后开始计时；点击浮窗右上角钉住图标可暂停自动关闭。" />
                                     </StackPanel>
                                 </Border>
 
                                 <Border Style="{StaticResource SubPanel}" Margin="0,10,0,0">
-                                    <StackPanel>
-                                        <CheckBox x:Name="PopupIsolateBox"
-                                                  Content="极低待机内存模式（翻译浮窗与截图独立子进程运行）" />
-                                        <TextBlock Style="{StaticResource InlineHint}" Margin="24,5,0,0"
-                                                   Text="开启：关窗后主程序待机内存回落到约 18MB，按热键约 0.4 秒弹出；关闭：同进程浮窗约 0.03 秒瞬弹，翻译后主程序常驻约 38MB。" />
-                                    </StackPanel>
+                                    <CheckBox x:Name="PopupIsolateBox"
+                                              Content="{DynamicResource Str_P3Isolate}"
+                                              ToolTip="{DynamicResource Str_Tip_Isolate}"
+                                              ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                 </Border>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="浮窗上的快捷语言" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P3SecQuickLang}" Style="{StaticResource SelectableSectionTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_QuickLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
-                                <ItemsControl x:Name="LangCheckList">
+                                <ItemsControl x:Name="LangCheckList"
+                                              ToolTip="{DynamicResource Str_Tip_QuickLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000">
                                     <ItemsControl.ItemsPanel>
                                         <ItemsPanelTemplate>
                                             <WrapPanel />
@@ -1161,53 +1397,51 @@
                                     </ItemsControl.ItemsPanel>
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
-                                            <CheckBox Content="{Binding Name}" IsChecked="{Binding IsSelected}"
+                                            <CheckBox Content="{Binding DisplayName}" IsChecked="{Binding IsSelected}"
                                                       Margin="0,0,18,8" />
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
-
-                                <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock Style="{StaticResource Hint}"
-                                               Text="勾选的语言会显示在浮窗操作栏左侧，点击即可切换目标语言并重新翻译（建议保留 3–5 个）。" />
-                                </Border>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- ==================== 4. 免打扰 ==================== -->
                     <StackPanel x:Name="PageDnd" Visibility="Collapsed">
-                        <TextBlock Text="免打扰与热键屏蔽" Style="{StaticResource PageHeader}" />
+                        <TextBox Text="{DynamicResource Str_P4Header}" Style="{StaticResource SelectablePageHeader}" />
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="全屏场景自动屏蔽" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P4SecFullscreen}" Style="{StaticResource SelectableSectionTitle}" />
 
-                                <CheckBox x:Name="DndGameBox"
-                                          Content="全屏游戏时屏蔽所有翻译热键（划词 / 截图 / 替换 / 双击 Ctrl+C）" />
-                                <TextBlock Style="{StaticResource InlineHint}"
-                                           Text="自动识别独占全屏与无边框全屏游戏，避免误触快捷键；不影响常规代码编辑器和办公软件。" />
+                                <CheckBox x:Name="DndGameBox" Margin="0,0,0,10"
+                                          Content="{DynamicResource Str_P4DndGame}"
+                                          ToolTip="{DynamicResource Str_Tip_DndGame}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
                                 <CheckBox x:Name="DndVideoBox"
-                                          Content="全屏视频时屏蔽所有翻译热键" />
-                                <TextBlock Style="{StaticResource InlineHint}" Margin="24,3,0,0"
-                                           Text="在浏览器或 PotPlayer / VLC / B站 / 爱奇艺全屏播放时生效，退出全屏立即恢复。" />
+                                          Content="{DynamicResource Str_P4DndVideo}"
+                                          ToolTip="{DynamicResource Str_Tip_DndVideo}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
                                 <Grid Margin="0,0,0,10">
-                                    <TextBlock Text="应用黑名单" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />
-                                    <Button Content="刷新当前运行程序" HorizontalAlignment="Right"
+                                    <TextBox Text="{DynamicResource Str_P4SecBlacklist}" Style="{StaticResource SelectableSectionTitle}" Margin="0" VerticalAlignment="Center"
+                                             ToolTip="{DynamicResource Str_Tip_DndBlacklist}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <Button Content="{DynamicResource Str_P4RefreshApps}" HorizontalAlignment="Right"
                                             Style="{StaticResource FlatButton}" Click="OnRefreshRunningAppsClick" />
                                 </Grid>
 
                                 <CheckBox x:Name="DndBlacklistEnabledBox" Margin="0,0,0,12"
-                                          Content="启用应用黑名单（以下程序处于前台时屏蔽所有翻译热键）" />
+                                          Content="{DynamicResource Str_P4BlacklistEnable}"
+                                          ToolTip="{DynamicResource Str_Tip_DndBlacklist}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
-                                <TextBlock Text="当前正在运行的程序（勾选即加入黑名单）" Style="{StaticResource FieldLabel}"
-                                           Margin="0,0,0,6" />
+                                <TextBox Text="{DynamicResource Str_P4LblRunningApps}" Style="{StaticResource SelectableFieldLabel}"
+                                         Margin="0,0,0,6" />
 
                                 <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8"
                                         Background="{DynamicResource BrushSubPanelBg}" MaxHeight="165" Margin="0,0,0,12">
@@ -1216,45 +1450,44 @@
                                     </ScrollViewer>
                                 </Border>
 
-                                <TextBlock Text="手动添加进程名（未启动的游戏或程序也可提前加入）" Style="{StaticResource FieldLabel}"
-                                           Margin="0,0,0,6" />
+                                <TextBox Text="{DynamicResource Str_P4LblManualProc}" Style="{StaticResource SelectableFieldLabel}"
+                                         Margin="0,0,0,6" />
                                 <Grid Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox x:Name="BlacklistInputBox" Grid.Column="0"
-                                             ToolTip="输入进程名（带不带 .exe 均可），例如 YuanShen.exe 或 Weixin"
+                                             ContextMenu="{StaticResource ModernTextBoxContextMenu}"
+                                             ToolTip="{DynamicResource Str_P4BlacklistTip}"
+                                             ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              KeyDown="OnBlacklistInputKeyDown" />
-                                    <Button Grid.Column="1" Content="添加" Style="{StaticResource FlatButton}"
+                                    <Button Grid.Column="1" Content="{DynamicResource Str_Add}" Style="{StaticResource FlatButton}"
                                             Padding="16,0" MinHeight="34" Margin="8,0,0,0" Click="OnAddBlacklistClick" />
                                 </Grid>
 
-                                <TextBlock x:Name="BlacklistSummaryText" Text="已加入黑名单的程序" Style="{StaticResource FieldLabel}"
-                                           Margin="0,0,0,6" />
+                                <TextBox x:Name="BlacklistSummaryText" Text="{DynamicResource Str_P4BlacklistEmpty}" Style="{StaticResource SelectableFieldLabel}"
+                                         Margin="0,0,0,6" />
                                 <WrapPanel x:Name="BlacklistTagsPanel" />
-                                <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock Style="{StaticResource Hint}"
-                                               Text="按需检测：仅在按下热键瞬间读取当前前台进程名，不常驻后台轮询、不增加待机内存。" />
-                                </Border>
                             </StackPanel>
                         </Border>
                     </StackPanel>
 
                     <!-- ==================== 5. 朗读与关于 ==================== -->
                     <StackPanel x:Name="PageAbout" Visibility="Collapsed">
-                        <TextBlock Text="语音朗读与关于" Style="{StaticResource PageHeader}" />
+                        <TextBox Text="{DynamicResource Str_P5Header}" Style="{StaticResource SelectablePageHeader}" />
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="离线语音朗读" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P5SecTts}" Style="{StaticResource SelectableSectionTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_Tts}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
 
                                 <CheckBox x:Name="TtsEnabledBox" Margin="0,0,0,12"
-                                          Content="在浮窗上显示朗读按钮" />
+                                          Content="{DynamicResource Str_P5TtsEnable}" />
 
                                 <Grid Margin="0,0,0,4">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="112" />
+                                        <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
@@ -1263,68 +1496,65 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="中文音色" Style="{StaticResource FieldLabel}" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P5LblVoiceZh}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="0" Grid.Column="1" x:Name="TtsVoiceZhBox"
-                                              Width="260" HorizontalAlignment="Left" Margin="0,0,0,10" />
+                                              Width="286" MaxDropDownHeight="206" HorizontalAlignment="Left" Margin="0,0,0,10" />
 
-                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="英文音色" Style="{StaticResource FieldLabel}" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P5LblVoiceEn}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="1" Grid.Column="1" x:Name="TtsVoiceEnBox"
-                                              Width="260" HorizontalAlignment="Left" Margin="0,0,0,10" />
+                                              Width="286" MaxDropDownHeight="206" HorizontalAlignment="Left" Margin="0,0,0,10" />
 
-                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="语速" Style="{StaticResource FieldLabel}" />
+                                    <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P5LblRate}" Style="{StaticResource SelectableFieldLabel}" />
                                     <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
                                         <Slider x:Name="TtsRateSlider" PreviewMouseWheel="OnComboWheel"
-                                                Minimum="-50" Maximum="100" Value="0" Width="260"
+                                                Minimum="-50" Maximum="100" Value="0" Width="286"
                                                 VerticalAlignment="Center"
                                                 ValueChanged="OnTtsRateChanged" />
                                         <TextBlock x:Name="TtsRateLabel" FontSize="{DynamicResource FontSizeSm}" Foreground="{DynamicResource BrushTextSecondary}"
-                                                   VerticalAlignment="Center" Margin="12,0,0,0" Text="常速" />
+                                                   VerticalAlignment="Center" Margin="12,0,0,0" Text="" />
                                     </StackPanel>
                                 </Grid>
 
-                                <Border Style="{StaticResource NoteBox}">
-                                    <TextBlock x:Name="TtsHint" Style="{StaticResource Hint}"
-                                               Text="使用 Windows 自带语音包，完全离线；想增加更多音色可在系统「设置 → 时间和语言 → 语音」中添加。" />
-                                </Border>
+                                <TextBox x:Name="TtsHint" Style="{StaticResource SelectableHintText}" Margin="134,8,0,0" Visibility="Collapsed" Text="" />
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="关于与更新" Style="{StaticResource SectionTitle}" />
+                                <TextBox Text="{DynamicResource Str_P5SecAbout}" Style="{StaticResource SelectableSectionTitle}" />
 
                                 <Grid Margin="0,2,0,10">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="当前版本" Style="{StaticResource FieldLabel}" Width="112" />
-                                        <TextBlock x:Name="VersionText" FontFamily="{StaticResource MonoFont}"
-                                                   FontSize="{DynamicResource FontSizeBase}" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource BrushTextPrimary}"
-                                                   VerticalAlignment="Center" Text="—" />
+                                        <TextBox Text="{DynamicResource Str_P5LblVersion}" Style="{StaticResource SelectableFieldLabel}" Width="134" />
+                                        <TextBox x:Name="VersionText" Style="{StaticResource SelectableTextStyle}" FontFamily="{StaticResource MonoFont}"
+                                                 FontSize="{DynamicResource FontSizeBase}" FontWeight="SemiBold"
+                                                 Foreground="{DynamicResource BrushTextPrimary}"
+                                                 VerticalAlignment="Center" Text="—" />
                                     </StackPanel>
-                                    <Button x:Name="CheckUpdateButton" Content="检查更新"
+                                    <Button x:Name="CheckUpdateButton" Content="{DynamicResource Str_TrayCheckUpdate}"
                                             HorizontalAlignment="Right" Style="{StaticResource FlatButton}"
                                             Padding="14,6" Click="OnCheckUpdateClick" />
                                 </Grid>
 
-                                <TextBlock x:Name="UpdateHint" Style="{StaticResource Hint}"
-                                           Margin="0,0,0,10" Text="" />
+                                <TextBox x:Name="UpdateHint" Style="{StaticResource SelectableHintText}"
+                                         Margin="0,0,0,10" Text="" />
 
                                 <CheckBox x:Name="HistoryEnabledBox" Margin="0,0,0,14"
-                                          Content="记录最近 100 条翻译历史（仅保存在本地 history.json，不占待机内存）" />
+                                          Content="{DynamicResource Str_P5HistoryEnable}" />
 
                                 <StackPanel Orientation="Horizontal">
                                     <Button HorizontalAlignment="Left" Style="{StaticResource FlatButton}" Padding="14,6.5"
                                             Click="OnOpenHistoryClick">
                                         <StackPanel Orientation="Horizontal">
                                             <v:VectorIcon Data="{StaticResource IconHistory}" Size="14.5" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="查看翻译历史" VerticalAlignment="Center" />
+                                            <TextBlock Text="{DynamicResource Str_P5OpenHistory}" VerticalAlignment="Center" />
                                         </StackPanel>
                                     </Button>
                                     <Button HorizontalAlignment="Left" Style="{StaticResource FlatButton}" Padding="14,6.5" Margin="10,0,0,0"
                                             Click="OnOpenWelcomeClick">
                                         <StackPanel Orientation="Horizontal">
                                             <v:VectorIcon Data="{StaticResource IconBook}" Size="14.5" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                            <TextBlock Text="查看使用引导" VerticalAlignment="Center" />
+                                            <TextBlock Text="{DynamicResource Str_P5OpenWelcome}" VerticalAlignment="Center" />
                                         </StackPanel>
                                     </Button>
                                 </StackPanel>
@@ -1338,11 +1568,11 @@
 
         <Border Grid.Row="1" Background="{DynamicResource BrushCardBg}" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="0,1,0,0" Padding="20,12">
             <Grid>
-                <TextBlock x:Name="SaveHint" FontSize="{DynamicResource FontSizeHint}" Foreground="{DynamicResource BrushTextMuted}" VerticalAlignment="Center" />
+                <TextBox x:Name="SaveHint" Style="{StaticResource SelectableTextStyle}" FontSize="{DynamicResource FontSizeHint}" Foreground="{DynamicResource BrushTextMuted}" VerticalAlignment="Center" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Content="取消" Style="{StaticResource FlatButton}" Padding="16,7.5"
+                    <Button Content="{DynamicResource Str_Cancel}" Style="{StaticResource FlatButton}" Padding="16,7.5"
                             Click="OnCancelClick" />
-                    <Button x:Name="SaveButton" Content="保存" Style="{StaticResource PrimaryButton}" Margin="10,0,0,0"
+                    <Button x:Name="SaveButton" Content="{DynamicResource Str_Save}" Style="{StaticResource PrimaryButton}" Margin="10,0,0,0"
                             Click="OnSaveClick" />
                 </StackPanel>
             </Grid>

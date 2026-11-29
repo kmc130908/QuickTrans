@@ -19,6 +19,7 @@ public partial class HistoryWindow : Window
         UiQualityHelper.AttachWindowQuality(this);
         UiQualityHelper.AttachSmoothScroll(HistoryScroll);
         var cfg = AppConfig.Load();
+        I18n.Apply(cfg.UiLanguage, Resources);
         _fontScale = cfg.UiFontScale;
         ThemeManager.ApplyFontScale(Resources, _fontScale);
         UiQualityHelper.ApplyWindowIcon(this, cfg.TrayIconStyle);
@@ -51,6 +52,7 @@ public partial class HistoryWindow : Window
             if (code < 0)
             {
                 var cfg = AppConfig.Load();
+                I18n.Apply(cfg.UiLanguage, Resources);
                 theme = cfg.Theme;
                 _fontScale = cfg.UiFontScale;
                 ThemeManager.ApplyFontScale(Resources, _fontScale);
@@ -70,10 +72,13 @@ public partial class HistoryWindow : Window
     public void ApplyTheme(string? themeSetting)
     {
         _theme = ThemeManager.Resolve(themeSetting);
+        Resources["BrushBorder"] = ThemeManager.Brush(_theme.Border);
+        Resources["BrushTextMuted"] = ThemeManager.Brush(_theme.TextMuted);
+        Resources["BrushAccent"] = ThemeManager.Brush(_theme.Accent);
+        ThemeManager.ApplyPopupSurfaceBrushes(Resources, _theme);
         Background = ThemeManager.Brush(_theme.WindowBg);
         UiQualityHelper.ApplyDwmTheme(this, _theme.IsDark, _theme.WindowBg);
         SearchBorder.Background = ThemeManager.Brush(_theme.InputBg);
-        SearchBorder.BorderBrush = ThemeManager.Brush(_theme.Border);
         SearchIcon.SetValue(System.Windows.Documents.TextElement.ForegroundProperty, ThemeManager.Brush(_theme.TextMuted));
         SearchBox.Foreground = ThemeManager.Brush(_theme.TextPrimary);
         SearchBox.CaretBrush = ThemeManager.Brush(_theme.TextPrimary);
@@ -105,14 +110,14 @@ public partial class HistoryWindow : Window
                 || x.Result.Contains(kw, StringComparison.OrdinalIgnoreCase)).ToList();
 
         StatusText.Text = string.IsNullOrEmpty(kw)
-            ? $"共 {_all.Count} 条记录（最多保留 100 条）"
-            : $"匹配 {filtered.Count} / {_all.Count} 条";
+            ? I18n.Format("Str_HistoryCountFmt", _all.Count)
+            : I18n.Format("Str_HistoryMatchFmt", filtered.Count, _all.Count);
 
         if (filtered.Count == 0)
         {
             ListPanel.Children.Add(new TextBlock
             {
-                Text = _all.Count == 0 ? "还没有翻译历史记录" : "没有找到匹配的历史记录",
+                Text = _all.Count == 0 ? I18n.T("Str_HistoryEmpty") : I18n.T("Str_HistoryNoMatch"),
                 FontSize = 13,
                 Foreground = ThemeManager.Brush(_theme.TextMuted),
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -135,10 +140,10 @@ public partial class HistoryWindow : Window
 
         var modeText = item.Mode switch
         {
-            "dict" => "词典",
-            "polish" => "润色",
-            "explain" => "解释",
-            _ => item.Target,
+            "dict" => I18n.T("Str_HistoryModeDict"),
+            "polish" => I18n.T("Str_HistoryModePolish"),
+            "explain" => I18n.T("Str_HistoryModeExplain"),
+            _ => I18n.LangDisplayName(item.Target),
         };
         meta.Children.Add(new Border
         {
@@ -164,30 +169,22 @@ public partial class HistoryWindow : Window
         top.Children.Add(meta);
 
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var copyRes = MakeMiniBtn("复制译文");
+        var copyRes = MakeMiniBtn(I18n.T("Str_HistoryCopyRes"));
         copyRes.Click += (_, _) =>
         {
-            try
-            {
-                ClipboardWatcher.SuppressFor(700);
-                Clipboard.SetText(item.Result);
-                StatusText.Text = "已复制译文";
-            }
-            catch { }
+            ClipboardWatcher.SuppressFor(700);
+            if (TextGrabber.TrySetClipboardText(item.Result))
+                StatusText.Text = I18n.T("Str_HistoryCopiedRes");
         };
-        var copySrc = MakeMiniBtn("复制原文");
+        var copySrc = MakeMiniBtn(I18n.T("Str_HistoryCopySrc"));
         copySrc.Margin = new Thickness(6, 0, 0, 0);
         copySrc.Click += (_, _) =>
         {
-            try
-            {
-                ClipboardWatcher.SuppressFor(700);
-                Clipboard.SetText(item.Source);
-                StatusText.Text = "已复制原文";
-            }
-            catch { }
+            ClipboardWatcher.SuppressFor(700);
+            if (TextGrabber.TrySetClipboardText(item.Source))
+                StatusText.Text = I18n.T("Str_HistoryCopiedSrc");
         };
-        var del = MakeMiniBtn("删除");
+        var del = MakeMiniBtn(I18n.T("Str_Delete"));
         del.Margin = new Thickness(6, 0, 0, 0);
         del.Click += (_, _) =>
         {
@@ -258,7 +255,7 @@ public partial class HistoryWindow : Window
     private void OnClearAllClick(object sender, RoutedEventArgs e)
     {
         if (_all.Count == 0) return;
-        var ok = MessageBox.Show(this, "确定清空全部翻译历史记录？", "清空历史",
+        var ok = MessageBox.Show(this, I18n.T("Str_HistoryClearConfirm"), I18n.T("Str_HistoryClearAll"),
             MessageBoxButton.OKCancel, MessageBoxImage.Question);
         if (ok != MessageBoxResult.OK) return;
         HistoryService.Clear();

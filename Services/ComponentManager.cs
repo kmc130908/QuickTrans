@@ -19,23 +19,103 @@ public sealed record DownloadProgress(long Received, long Total, string Phase)
 public sealed class ComponentManager
 {
     private readonly string _baseDir;
-    private readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly HttpClient _http;
 
-    public ComponentManager(string baseDir) => _baseDir = baseDir;
+    public ComponentManager(string baseDir)
+    {
+        _baseDir = baseDir;
+        _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        // 魔搭 ModelScope 等部分 CDN 对无 User-Agent 请求会返回 403
+        _http.DefaultRequestHeaders.TryAddWithoutValidation(
+            "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+    }
 
     public string ModelsDir => Path.Combine(_baseDir, "models");
     public string EngineDir => Path.Combine(_baseDir, "engine");
     public string EngineCpuDir => Path.Combine(_baseDir, "engine-cpu");
+    public string OcrEngineDir => Path.Combine(_baseDir, "ocr-engine");
+    public string OcrModelsDir => Path.Combine(_baseDir, "ocr-models");
 
     /// <summary>
     /// 查找组件对应的已安装文件路径。
-    /// 对于模型：先按精确 CheckFile 查 models 目录，再按同系列前缀匹配 models 目录里的任意量化 .gguf（如 Q4_K_M / Q8_0）以及用户手动添加的外部模型路径。
     /// </summary>
-    public string? FindInstalledFile(ComponentItem item, IEnumerable<string>? extraModelPaths = null)
+    public string? FindInstalledFile(ComponentItem item, IEnumerable<string>? extraPaths = null)
     {
         if (string.IsNullOrWhiteSpace(item.CheckFile)) return null;
         var target = Path.Combine(_baseDir, item.Target);
         var exact = Path.Combine(target, item.CheckFile);
+
+        if (string.Equals(item.Kind, "ocr-model", StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsOcrModelDirReady(target, item.CheckFile))
+                return exact;
+
+            if (extraPaths != null)
+            {
+                foreach (var dir in extraPaths)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(dir) && IsOcrModelDirReady(dir, item.CheckFile))
+                            return Path.Combine(dir, item.CheckFile);
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        if (string.Equals(item.Kind, "vision-model", StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsVisionModelDirReady(target, item.CheckFile))
+                return exact;
+
+            // 检查用户是否已把主模型 + 匹配 mmproj 直接放进了 models\ 根目录
+            try
+            {
+                if (Directory.Exists(ModelsDir))
+                {
+                    var rootGgufs = Directory.GetFiles(ModelsDir, "*.gguf", SearchOption.TopDirectoryOnly)
+                        .Select(Path.GetFullPath).ToList();
+                    var rootMm = rootGgufs.Where(EngineManager.IsMmprojFile).ToList();
+                    foreach (var f in rootGgufs.Where(p => !EngineManager.IsMmprojFile(p)))
+                    {
+                        if (MatchesVision(Path.GetFileName(f))
+                            && EngineManager.FindBestMatchingMmproj(f, rootMm) != null)
+                            return f;
+                    }
+                }
+            }
+            catch { }
+
+            if (extraPaths != null)
+            {
+                foreach (var p in extraPaths)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(p) && File.Exists(p) && MatchesVision(Path.GetFileName(p)))
+                            return p;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        bool MatchesVision(string fileName)
+        {
+            if (string.Equals(fileName, item.CheckFile, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (item.MatchPrefixes is { Length: > 0 })
+            {
+                foreach (var pre in item.MatchPrefixes)
+                    if (!string.IsNullOrWhiteSpace(pre) && fileName.Contains(pre, StringComparison.OrdinalIgnoreCase))
+                        return true;
+            }
+            return false;
+        }
+
         if (File.Exists(exact)) return exact;
 
         if (!string.Equals(item.Kind, "model", StringComparison.OrdinalIgnoreCase))
@@ -70,9 +150,9 @@ public sealed class ComponentManager
         }
         catch { }
 
-        if (extraModelPaths != null)
+        if (extraPaths != null)
         {
-            foreach (var p in extraModelPaths)
+            foreach (var p in extraPaths)
             {
                 try
                 {
@@ -86,72 +166,118 @@ public sealed class ComponentManager
         return null;
     }
 
-    /// <summary>组件是否已经装好（支持自动识别 models 目录同系列量化模型与外部路径）。</summary>
-    public bool IsInstalled(ComponentItem item, IEnumerable<string>? extraModelPaths = null) =>
-        FindInstalledFile(item, extraModelPaths) != null;
+    private static bool IsVisionModelDirReady(string dir, string checkFile)
+    {
+        if (!Directory.Exists(dir)) return false;
+        var exact = Path.Combine(dir, checkFile);
+        if (!File.Exists(exact)) return false;
+        return Directory.GetFiles(dir, "*.gguf", SearchOption.TopDirectoryOnly)
+            .Any(EngineManager.IsMmprojFile);
+    }
 
-    /// <summary>判断给定路径是否位于安装目录的 models 文件夹内（删除操作仅允许删 models 内部文件，绝不误删用户外部文件）。</summary>
-    public bool IsInsideModelsDir(string filePath)
+    private static bool IsOcrModelDirReady(string dir, string checkFile)
+    {
+        if (!Directory.Exists(dir)) return false;
+        var exact = Path.Combine(dir, checkFile);
+        if (!File.Exists(exact)) return false;
+        var onnx = Directory.GetFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly);
+        var hasDet = onnx.Any(f => Path.GetFileName(f).Contains("det", StringComparison.OrdinalIgnoreCase));
+        var hasRec = onnx.Any(f => Path.GetFileName(f).Contains("rec", StringComparison.OrdinalIgnoreCase));
+        return hasDet && hasRec;
+    }
+
+    /// <summary>组件是否已经装好（支持自动识别同系列模型与外部路径）。</summary>
+    public bool IsInstalled(ComponentItem item, IEnumerable<string>? extraPaths = null) =>
+        FindInstalledFile(item, extraPaths) != null;
+
+    /// <summary>判断给定路径是否位于安装目录内部托管目录（models / ocr-engine / ocr-models）。</summary>
+    public bool IsInsideManagedDir(string filePath)
     {
         try
         {
             var full = Path.GetFullPath(filePath);
-            var dir = Path.GetFullPath(ModelsDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            return full.StartsWith(dir, StringComparison.OrdinalIgnoreCase);
+            foreach (var root in new[] { ModelsDir, OcrEngineDir, OcrModelsDir })
+            {
+                var dir = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (full.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
         catch { return false; }
     }
 
-    /// <summary>下载并安装组件。镜像失败会自动回落主地址。</summary>
+    public bool IsInsideModelsDir(string filePath) => IsInsideManagedDir(filePath);
+
+    /// <summary>判断是否由本组件项的托管目录安装（手动放入 models 根目录或外部路径只显示「已有」，不可通过此按钮删除）。</summary>
+    public bool IsManagedInstall(ComponentItem item, string matchedPath)
+    {
+        try
+        {
+            if (string.Equals(item.Kind, "vision-model", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.Kind, "ocr-model", StringComparison.OrdinalIgnoreCase))
+            {
+                var full = Path.GetFullPath(matchedPath);
+                var targetDir = Path.GetFullPath(Path.Combine(_baseDir, item.Target)).TrimEnd(Path.DirectorySeparatorChar)
+                                + Path.DirectorySeparatorChar;
+                return full.StartsWith(targetDir, StringComparison.OrdinalIgnoreCase);
+            }
+            return IsInsideManagedDir(matchedPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static List<string> BuildUrlOrder(string globalUrl, string cnMirrorUrl, string downloadSource)
+    {
+        var list = new List<string>(2);
+        var preferGlobal = string.Equals(downloadSource, "global", StringComparison.OrdinalIgnoreCase);
+        var first = preferGlobal ? globalUrl : cnMirrorUrl;
+        var second = preferGlobal ? cnMirrorUrl : globalUrl;
+
+        if (!string.IsNullOrWhiteSpace(first)) list.Add(first);
+        if (!string.IsNullOrWhiteSpace(second) && !string.Equals(first, second, StringComparison.Ordinal))
+            list.Add(second);
+        return list;
+    }
+
+    public Task DownloadAsync(
+        ComponentItem item,
+        IProgress<DownloadProgress>? progress,
+        CancellationToken ct = default)
+        => DownloadAsync(item, progress, "cn", ct);
+
+    /// <summary>下载并安装组件。按用户选择的下载渠道排序地址，首地址失败自动回落备选地址。</summary>
     public async Task DownloadAsync(
         ComponentItem item,
         IProgress<DownloadProgress>? progress,
+        string downloadSource,
         CancellationToken ct = default)
     {
         var targetDir = Path.Combine(_baseDir, item.Target);
         Directory.CreateDirectory(targetDir);
 
+        if (string.Equals(item.ArchiveKind, "multi", StringComparison.OrdinalIgnoreCase)
+            && item.Files is { Count: > 0 })
+        {
+            await DownloadMultiFilesAsync(item, targetDir, progress, downloadSource, ct);
+            return;
+        }
+
         var temp = Path.Combine(_baseDir, $".download-{item.Id}.part");
         var isArchive = string.Equals(item.ArchiveKind, "zip", StringComparison.OrdinalIgnoreCase);
 
-        // 已有部分文件说明上次中断了，续传
         var existing = File.Exists(temp) ? new FileInfo(temp).Length : 0;
         if (existing > 0 && progress != null)
             progress.Report(new DownloadProgress(existing, item.SizeBytes, "继续上次的下载"));
 
-        var urls = new List<string> { item.Url };
-        if (!string.IsNullOrWhiteSpace(item.MirrorUrl))
-        {
-            // 镜像放前面：国内环境下通常更快，失败再回落直连
-            urls.Insert(0, item.MirrorUrl);
-        }
-
-        Exception? lastError = null;
-        foreach (var url in urls)
-        {
-            try
-            {
-                await DownloadBestAsync(url, temp, item.SizeBytes, progress, ct);
-                lastError = null;
-                break;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lastError = ex;
-                // 换下一个地址重试，保留已下载的部分
-            }
-        }
-
-        if (lastError != null)
-            throw new InvalidOperationException("下载失败：" + lastError.Message, lastError);
+        var urls = BuildUrlOrder(item.Url, item.MirrorUrl, downloadSource);
+        await DownloadWithFallbackAsync(urls, temp, item.SizeBytes, progress, ct);
 
         try { if (File.Exists(temp + ".chunks")) File.Delete(temp + ".chunks"); } catch { }
 
-        // 校验：官方清单带 SHA256 时做强校验；模型文件额外检查 GGUF 文件头，防止镜像返回 HTML 错误页
         if (!string.IsNullOrWhiteSpace(item.Sha256))
         {
             progress?.Report(new DownloadProgress(1, 1, "校验文件完整性 (SHA256)"));
@@ -174,8 +300,6 @@ public sealed class ComponentManager
             }
         }
 
-        // GPU 引擎是解压到 engine 目录，会覆盖现有的 CPU 引擎。
-        // 覆盖前先把 CPU 引擎复制一份到 engine-cpu，用户以后还能切回来。
         if (item.Id is "engine-vulkan" or "engine-cuda")
             BackupCpuEngineIfNeeded(progress);
 
@@ -193,6 +317,106 @@ public sealed class ComponentManager
         }
 
         progress?.Report(new DownloadProgress(1, 1, "完成"));
+    }
+
+    private async Task DownloadMultiFilesAsync(
+        ComponentItem item, string targetDir, IProgress<DownloadProgress>? progress,
+        string downloadSource, CancellationToken ct)
+    {
+        var files = item.Files!;
+        var totalAll = item.SizeBytes > 0 ? item.SizeBytes : files.Sum(f => f.SizeBytes);
+        long completedBefore = 0;
+
+        for (var i = 0; i < files.Count; i++)
+        {
+            var f = files[i];
+            var dest = Path.Combine(targetDir, f.FileName);
+            if (File.Exists(dest) && new FileInfo(dest).Length >= Math.Max(1024, f.SizeBytes - 1024))
+            {
+                completedBefore += f.SizeBytes > 0 ? f.SizeBytes : new FileInfo(dest).Length;
+                progress?.Report(new DownloadProgress(completedBefore, totalAll, $"已就绪 {f.FileName} ({i + 1}/{files.Count})"));
+                continue;
+            }
+
+            var temp = Path.Combine(_baseDir, $".download-{item.Id}-{i}.part");
+            var urls = BuildUrlOrder(f.Url, f.MirrorUrl, downloadSource);
+            var baseOffset = completedBefore;
+            var fileProgress = new Progress<DownloadProgress>(p =>
+            {
+                var curTotal = baseOffset + p.Received;
+                progress?.Report(new DownloadProgress(
+                    Math.Min(curTotal, totalAll),
+                    totalAll,
+                    $"下载 {f.FileName} ({i + 1}/{files.Count})"));
+            });
+
+            await DownloadWithFallbackAsync(urls, temp, f.SizeBytes, fileProgress, ct);
+            try { if (File.Exists(temp + ".chunks")) File.Delete(temp + ".chunks"); } catch { }
+
+            if (LooksLikeHtmlError(temp))
+            {
+                try { File.Delete(temp); } catch { }
+                throw new InvalidOperationException($"下载 {f.FileName} 返回了网页而非模型文件，请切换下载源重试");
+            }
+
+            if (f.FileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            {
+                var gguf = EngineManager.ValidateGgufHeader(temp);
+                if (!gguf.Ok)
+                {
+                    try { File.Delete(temp); } catch { }
+                    throw new InvalidOperationException($"{f.FileName}: {gguf.Reason}");
+                }
+            }
+
+            if (File.Exists(dest)) File.Delete(dest);
+            File.Move(temp, dest, overwrite: true);
+            completedBefore += f.SizeBytes > 0 ? f.SizeBytes : new FileInfo(dest).Length;
+        }
+
+        progress?.Report(new DownloadProgress(totalAll, totalAll, "完成"));
+    }
+
+    private async Task DownloadWithFallbackAsync(
+        List<string> urls, string temp, long expectedSize,
+        IProgress<DownloadProgress>? progress, CancellationToken ct)
+    {
+        Exception? lastError = null;
+        foreach (var url in urls)
+        {
+            try
+            {
+                await DownloadBestAsync(url, temp, expectedSize, progress, ct);
+                lastError = null;
+                break;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+
+        if (lastError != null)
+            throw new InvalidOperationException("下载失败：" + lastError.Message, lastError);
+    }
+
+    private static bool LooksLikeHtmlError(string filePath)
+    {
+        try
+        {
+            using var fs = File.OpenRead(filePath);
+            var buf = new byte[Math.Min(256, (int)Math.Min(fs.Length, 256))];
+            var read = fs.Read(buf, 0, buf.Length);
+            if (read < 16) return true;
+            var head = System.Text.Encoding.ASCII.GetString(buf, 0, read).TrimStart();
+            return head.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+                || head.StartsWith("<html", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
     }
 
     private const int ParallelChunks = 4;
@@ -498,19 +722,22 @@ public sealed class ComponentManager
             File.Copy(file, file.Replace(source, dest), overwrite: true);
     }
 
-    /// <summary>删除组件文件。模型仅删除 models 目录内匹配到的文件，引擎删整个目录。</summary>
+    /// <summary>删除组件文件。模型仅删除内部文件，引擎与 OCR 模型套装删对应目录。</summary>
     public void Remove(ComponentItem item)
     {
         var target = Path.Combine(_baseDir, item.Target);
 
-        if (string.Equals(item.Kind, "engine", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(item.Kind, "engine", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(item.Kind, "vision-model", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(item.Kind, "ocr-engine", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(item.Kind, "ocr-model", StringComparison.OrdinalIgnoreCase))
         {
             if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
             return;
         }
 
         var matched = FindInstalledFile(item);
-        if (matched != null && IsInsideModelsDir(matched) && File.Exists(matched))
+        if (matched != null && IsInsideManagedDir(matched) && File.Exists(matched))
             File.Delete(matched);
     }
 }

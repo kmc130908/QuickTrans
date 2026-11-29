@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using QuickTrans.Models;
 
 namespace QuickTrans.Services;
@@ -219,18 +220,86 @@ public static class TranslationService
         return new object[] { new { role = "user", content = BuildPrompt(text, target, mode, allowWordDict) } };
     }
 
-    /// <summary>判断文本主体是不是中文，用于自动决定翻译方向。</summary>
+    /// <summary>
+    /// 判断文本主体是不是中文（用于自动决定翻译方向）。
+    /// 按语义词单元而不是单字符个数比较：连续英文字母/代码标识符（如 RecognizeBitmapWithPolicyAsync、App.xaml.cs）
+    /// 折算为词单元而非拆成几十个独立字母，避免含较多技术/代码名词的中文技术段落被误判成英文。
+    /// </summary>
     public static bool IsMostlyChinese(string text)
     {
+        if (string.IsNullOrWhiteSpace(text) || IsMostlyJapanese(text))
+            return false;
+
         var han = 0;
-        var other = 0;
-        foreach (var c in text)
+        var hangul = 0;
+        var kana = 0;
+        double otherUnits = 0;
+
+        var inWord = false;
+        var wordHasLetter = false;
+        var wordHasSep = false;
+        var wordHasInternalUpper = false;
+        var wordLetterIdx = 0;
+
+        void FlushWord()
         {
-            if (char.IsWhiteSpace(c) || char.IsPunctuation(c) || char.IsSymbol(c)) continue;
-            if (c >= 0x4E00 && c <= 0x9FFF) han++;
-            else other++;
+            if (!inWord) return;
+            if (wordHasLetter)
+            {
+                var isCodeLike = wordHasSep || wordHasInternalUpper;
+                otherUnits += isCodeLike ? 0.45 : 1.0;
+            }
+            inWord = false;
+            wordHasLetter = false;
+            wordHasSep = false;
+            wordHasInternalUpper = false;
+            wordLetterIdx = 0;
         }
-        return han > 0 && han >= other;
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
+            {
+                FlushWord();
+                han++;
+            }
+            else if (c >= 0xAC00 && c <= 0xD7AF)
+            {
+                FlushWord();
+                hangul++;
+            }
+            else if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0xFF66 && c <= 0xFF9D))
+            {
+                FlushWord();
+                kana++;
+            }
+            else if (char.IsLetterOrDigit(c))
+            {
+                if (!inWord) inWord = true;
+                if (char.IsLetter(c))
+                {
+                    wordHasLetter = true;
+                    if (wordLetterIdx > 0 && char.IsUpper(c))
+                        wordHasInternalUpper = true;
+                    wordLetterIdx++;
+                }
+            }
+            else if (inWord && (c == '.' || c == '_' || c == '-') && i + 1 < text.Length && char.IsLetterOrDigit(text[i + 1]))
+            {
+                wordHasSep = true;
+            }
+            else
+            {
+                FlushWord();
+            }
+        }
+        FlushWord();
+
+        if (han == 0) return false;
+        var chineseUnits = han / 1.5;
+        var nonChineseUnits = otherUnits + hangul / 1.5 + kana * 0.7;
+        return chineseUnits >= nonChineseUnits;
     }
 
     /// <summary>
@@ -336,6 +405,214 @@ public static class TranslationService
         await foreach (var s in PostAndReadAsync(
                            baseUrl.TrimEnd('/') + "/v1/chat/completions", payload, null, ct, detectRepetition))
             yield return s;
+    }
+
+    private const string VisionSrcMarker = "[SRC]";
+    private const string VisionTgtMarker = "[TGT]";
+
+    /// <summary>
+    /// 视觉多模态模型单次流式截图识别+翻译：先输出 [SRC] 原文，紧接着在同一请求内流式输出 [TGT] 译文，
+    /// 仅占用 1 份 llama-server 显存与 1 次视觉前向推理，兼顾原文核对与低延迟流式渲染。
+    /// </summary>
+    public static async IAsyncEnumerable<string> StreamVisionTranslateAsync(
+        string imageDataUrl,
+        AppConfig cfg,
+        string localBaseUrl,
+        Action<string>? onSourceProgress,
+        Action<string>? onSourceComplete,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var dataUrl = imageDataUrl;
+        var lang = MapLanguage(cfg.TargetLanguage);
+        string targetRule;
+        if (cfg.AutoDirection && string.Equals(cfg.TargetLanguage, "简体中文", StringComparison.Ordinal))
+        {
+            targetRule =
+                "Translation direction (STRICT): Check the main language of [SRC]. " +
+                "If [SRC] is Chinese, you MUST translate it into natural English. " +
+                "If [SRC] is NOT Chinese (e.g. English, Japanese, Korean), you MUST translate it into natural Simplified Chinese. " +
+                "Never leave Chinese text untranslated under [TGT].";
+        }
+        else if (cfg.AutoDirection && string.Equals(cfg.TargetLanguage, "英语", StringComparison.Ordinal))
+        {
+            targetRule =
+                "Translation direction (STRICT): Check the main language of [SRC]. " +
+                "If [SRC] is English, you MUST translate it into natural Simplified Chinese. " +
+                "If [SRC] is NOT English, you MUST translate it into natural English. " +
+                "Never copy English verbatim under [TGT].";
+        }
+        else
+        {
+            targetRule = $"Translation direction (STRICT): Translate all extracted text into natural {lang}.";
+        }
+
+        var messages = new object[]
+        {
+            new
+            {
+                role = "system",
+                content =
+                    "You are an accurate OCR and translation assistant.\n" +
+                    "Step 1 — Under [SRC], transcribe ALL visible text in the image verbatim (including headings, stylized/artistic lettering, and small text) in natural reading order.\n" +
+                    "Step 2 — Under [TGT], output ONLY the translation. Never repeat the untranslated source text when a different target language applies.\n" +
+                    targetRule + "\n" +
+                    "Output EXACTLY in this format with no markdown fences, notes, or explanations:\n" +
+                    "[SRC]\n" +
+                    "<transcribed text>\n" +
+                    "[TGT]\n" +
+                    "<translated text>",
+            },
+            new
+            {
+                role = "user",
+                content = new object[]
+                {
+                    new { type = "image_url", image_url = new { url = dataUrl } },
+                    new
+                    {
+                        type = "text",
+                        text = "Read all visible text from this image under [SRC], then write ONLY its translation under [TGT] following the strict translation direction rule.",
+                    },
+                },
+            },
+        };
+
+        var payload = new
+        {
+            messages,
+            stream = true,
+            n_predict = 1536,
+            temperature = 0.2,
+            top_p = 0.8,
+            repeat_penalty = 1.05,
+            chat_template_kwargs = new { enable_thinking = false },
+        };
+
+        var url = localBaseUrl.TrimEnd('/') + "/v1/chat/completions";
+        var buffer = new StringBuilder();
+        var srcNotified = false;
+        var inTarget = false;
+        var tgtStarted = false;
+        var trimmedStartTgt = false;
+
+        await foreach (var piece in PostAndReadAsync(url, payload, null, ct, detectRepetition: false))
+        {
+            if (inTarget)
+            {
+                var chunk = piece;
+                if (!trimmedStartTgt)
+                {
+                    buffer.Append(chunk);
+                    var cleanedLeading = StripLeadingThinkAndWhitespace(buffer.ToString());
+                    if (cleanedLeading.Length == 0) continue;
+                    trimmedStartTgt = true;
+                    buffer.Clear();
+                    yield return cleanedLeading;
+                }
+                else
+                {
+                    yield return chunk;
+                }
+                continue;
+            }
+
+            buffer.Append(piece);
+            var text = StripCompleteThinkBlocks(buffer.ToString());
+
+            // 尚在缓冲未闭合的 <think> 时先不切分
+            if (HasUnclosedThink(text))
+                continue;
+
+            var tgtIdx = text.IndexOf(VisionTgtMarker, StringComparison.OrdinalIgnoreCase);
+            if (tgtIdx >= 0)
+            {
+                var beforeTgt = text[..tgtIdx];
+                var afterTgt = text[(tgtIdx + VisionTgtMarker.Length)..];
+
+                var srcIdx = beforeTgt.IndexOf(VisionSrcMarker, StringComparison.OrdinalIgnoreCase);
+                var rawSrc = srcIdx >= 0 ? beforeTgt[(srcIdx + VisionSrcMarker.Length)..] : beforeTgt;
+                var cleanSrc = CleanVisionSegment(rawSrc);
+
+                srcNotified = true;
+                onSourceComplete?.Invoke(cleanSrc);
+
+                inTarget = true;
+                buffer.Clear();
+                var initTgt = afterTgt.TrimStart('\r', '\n', ' ');
+                if (initTgt.Length > 0)
+                {
+                    trimmedStartTgt = true;
+                    yield return initTgt;
+                }
+                continue;
+            }
+
+            // 还在读 [SRC] 段：保留末尾可能横跨 chunk 的 "[TGT" 候选前缀，其余及时回传原文预览
+            var partialIdx = text.IndexOf(VisionSrcMarker, StringComparison.OrdinalIgnoreCase);
+            if (partialIdx >= 0 && text.Length > partialIdx + VisionSrcMarker.Length + VisionTgtMarker.Length)
+            {
+                var safeEnd = text.Length - VisionTgtMarker.Length;
+                var preview = text[(partialIdx + VisionSrcMarker.Length)..safeEnd].TrimStart('\r', '\n');
+                if (preview.Length > 0)
+                    onSourceProgress?.Invoke(preview);
+            }
+            tgtStarted = tgtStarted || inTarget;
+        }
+
+        if (!inTarget)
+        {
+            // 模型未输出 [TGT] 标记时的兜底：清理后直接作为译文显示，确保不丢结果
+            var leftover = CleanVisionSegment(StripCompleteThinkBlocks(buffer.ToString()));
+            if (!srcNotified)
+            {
+                var srcIdx = leftover.IndexOf(VisionSrcMarker, StringComparison.OrdinalIgnoreCase);
+                if (srcIdx >= 0)
+                    leftover = CleanVisionSegment(leftover[(srcIdx + VisionSrcMarker.Length)..]);
+                onSourceComplete?.Invoke("");
+            }
+            if (!string.IsNullOrWhiteSpace(leftover))
+                yield return leftover;
+        }
+    }
+
+    private static readonly Regex ThinkBlockRegex =
+        new(@"<think>[\s\S]*?</think>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static string StripCompleteThinkBlocks(string s) =>
+        s.Contains("<think>", StringComparison.OrdinalIgnoreCase) ? ThinkBlockRegex.Replace(s, "") : s;
+
+    private static bool HasUnclosedThink(string s)
+    {
+        var open = s.LastIndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+        if (open < 0) return false;
+        var close = s.IndexOf("</think>", open, StringComparison.OrdinalIgnoreCase);
+        return close < 0;
+    }
+
+    private static string StripLeadingThinkAndWhitespace(string s)
+    {
+        var t = StripCompleteThinkBlocks(s);
+        return HasUnclosedThink(t) ? "" : t.TrimStart('\r', '\n', ' ');
+    }
+
+    public static string CleanVisionSegment(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var s = ThinkBlockRegex.Replace(raw, "");
+        var unclosed = s.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+        if (unclosed >= 0) s = s[..unclosed];
+        s = s.Trim();
+        if (s.StartsWith("```", StringComparison.Ordinal))
+        {
+            var nl = s.IndexOf('\n');
+            if (nl >= 0)
+            {
+                s = s[(nl + 1)..];
+                var endFence = s.LastIndexOf("```", StringComparison.Ordinal);
+                if (endFence >= 0) s = s[..endFence];
+            }
+        }
+        return s.Trim();
     }
 
     /// <summary>

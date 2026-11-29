@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         xmlns:v="clr-namespace:QuickTrans.Views"
-        Title="QuickTrans 翻译历史"
+        Title="{DynamicResource Str_HistoryTitle}"
         Width="660" Height="560"
         MinWidth="520" MinHeight="420"
         WindowStartupLocation="CenterScreen"
@@ -13,9 +13,24 @@
         UseLayoutRounding="True">
 
     <Window.Resources>
+        <SolidColorBrush x:Key="BrushBorder" Color="#D4D8E4" />
+        <SolidColorBrush x:Key="BrushTextMuted" Color="#646876" />
+        <SolidColorBrush x:Key="BrushAccent" Color="#2F54A8" />
         <sys:Double x:Key="FontSizeXs">11.5</sys:Double>
         <sys:Double x:Key="FontSizeSm">12.5</sys:Double>
         <sys:Double x:Key="FontSizeBase">13.5</sys:Double>
+
+        <Style x:Key="SearchBoxBorderStyle" TargetType="Border">
+            <Setter Property="BorderBrush" Value="{DynamicResource BrushBorder}" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource BrushTextMuted}" />
+                </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource BrushAccent}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
 
         <Style x:Key="PillBtn" TargetType="Button">
             <Setter Property="BorderThickness" Value="0" />
@@ -52,7 +67,8 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <Border x:Name="SearchBorder" Grid.Column="0" CornerRadius="8" BorderThickness="1" Padding="10,6" Margin="0,0,10,0">
+            <Border x:Name="SearchBorder" Grid.Column="0" CornerRadius="8" BorderThickness="1" Padding="10,6" Margin="0,0,10,0"
+                    Style="{StaticResource SearchBoxBorderStyle}">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -62,8 +78,10 @@
                                   Margin="0,0,8,0" VerticalAlignment="Center" />
                     <Grid Grid.Column="1">
                         <TextBox x:Name="SearchBox" BorderThickness="0" Background="Transparent" FontSize="{DynamicResource FontSizeBase}"
-                                 VerticalContentAlignment="Center" TextChanged="OnSearchChanged" />
-                        <TextBlock x:Name="SearchPlaceholder" Text="搜索原文或译文…" FontSize="{DynamicResource FontSizeBase}"
+                                 VerticalContentAlignment="Center"
+                                 ContextMenu="{StaticResource ModernTextBoxContextMenu}"
+                                 TextChanged="OnSearchChanged" />
+                        <TextBlock x:Name="SearchPlaceholder" Text="{DynamicResource Str_HistorySearchPlaceholder}" FontSize="{DynamicResource FontSizeBase}"
                                    VerticalAlignment="Center" IsHitTestVisible="False" />
                     </Grid>
                 </Grid>
@@ -72,7 +90,7 @@
                     Padding="14,6" Click="OnClearAllClick">
                 <StackPanel Orientation="Horizontal">
                     <v:VectorIcon Data="{StaticResource IconTrash}" Size="13" Margin="0,0,6,0" VerticalAlignment="Center" />
-                    <TextBlock Text="清空历史" VerticalAlignment="Center" />
+                    <TextBlock Text="{DynamicResource Str_HistoryClearAll}" VerticalAlignment="Center" />
                 </StackPanel>
             </Button>
         </Grid>
@@ -85,7 +103,7 @@
         <!-- 底部状态 -->
         <Grid Grid.Row="2" Margin="0,12,0,0">
             <TextBlock x:Name="StatusText" FontSize="11.5" VerticalAlignment="Center" />
-            <Button x:Name="CloseBtn" Content="关闭" Style="{StaticResource PillBtn}" Padding="18,6"
+            <Button x:Name="CloseBtn" Content="{DynamicResource Str_Close}" Style="{StaticResource PillBtn}" Padding="18,6"
                     HorizontalAlignment="Right" Click="OnCloseClick" />
         </Grid>
     </Grid>

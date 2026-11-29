@@ -16,6 +16,8 @@ public partial class ScreenSelector : Window
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
 
+    private const int IDC_ARROW = 32512;
+
     [DllImport("imm32.dll")]
     private static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
 
@@ -27,6 +29,12 @@ public partial class ScreenSelector : Window
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetCursor(IntPtr hCursor);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
@@ -151,6 +159,7 @@ public partial class ScreenSelector : Window
 
         if (w < 6 || h < 6)
         {
+            RestoreNormalCursor();
             Close();
             return;
         }
@@ -162,6 +171,7 @@ public partial class ScreenSelector : Window
         var pxH = (int)Math.Round(p2.Y - p1.Y);
         if (pxW < 4 || pxH < 4)
         {
+            RestoreNormalCursor();
             Close();
             return;
         }
@@ -173,6 +183,7 @@ public partial class ScreenSelector : Window
             pxH);
 
         _done = true;
+        RestoreNormalCursor();
         Close();
     }
 
@@ -181,13 +192,29 @@ public partial class ScreenSelector : Window
         if (e.Key == Key.Escape)
         {
             _done = true;
+            RestoreNormalCursor();
             Close();
         }
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        RestoreNormalCursor();
         base.OnClosed(e);
         if (!_done) SelectedRegion = null;
+    }
+
+    /// <summary>松手或取消截图时立刻切回系统默认箭头光标，避免阻塞等待期间停留在十字光标准心。</summary>
+    private void RestoreNormalCursor()
+    {
+        Cursor = Cursors.Arrow;
+        Mouse.OverrideCursor = null;
+        try
+        {
+            var arrow = LoadCursor(IntPtr.Zero, IDC_ARROW);
+            if (arrow != IntPtr.Zero) SetCursor(arrow);
+            Mouse.UpdateCursor();
+        }
+        catch { }
     }
 }

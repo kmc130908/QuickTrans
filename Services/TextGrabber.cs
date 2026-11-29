@@ -648,59 +648,75 @@ public static class TextGrabber
     private static bool IsCjk(char c) =>
         (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7AF);
 
-    private static bool SetClipboardTextFast(string text)
+    private static bool SetClipboardTextFast(string text) =>
+        TrySetClipboardText(text, excludeFromHistory: true, maxAttempts: 1);
+
+    /// <summary>
+    /// 通过原生 Win32 OpenClipboard + SetClipboardData(CF_UNICODETEXT) 可靠写入文本（无 OleFlushClipboard），
+    /// 避免第三方剪贴板管理工具在收到 WM_CLIPBOARDUPDATE 后瞬时锁定剪贴板导致误报 COMException 失败。
+    /// </summary>
+    public static bool TrySetClipboardText(string text, bool excludeFromHistory = false, int maxAttempts = 8)
     {
-        try
+        for (var attempt = 0; attempt < Math.Max(1, maxAttempts); attempt++)
         {
-            if (!OpenClipboard(IntPtr.Zero)) return false;
-
-            try
+            if (OpenClipboard(IntPtr.Zero))
             {
-                EmptyClipboard();
-
-                var bytes = (text.Length + 1) * 2;
-                var handle = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)(uint)bytes);
-                if (handle == IntPtr.Zero) return false;
-
-                var ptr = GlobalLock(handle);
-                if (ptr == IntPtr.Zero)
-                {
-                    GlobalFree(handle);
-                    return false;
-                }
-
                 try
                 {
-                    var chars = text.ToCharArray();
-                    Marshal.Copy(chars, 0, ptr, chars.Length);
-                    Marshal.WriteInt16(ptr, chars.Length * 2, 0);
+                    EmptyClipboard();
+
+                    var bytes = (text.Length + 1) * 2;
+                    var handle = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)(uint)bytes);
+                    if (handle == IntPtr.Zero) return false;
+
+                    var ptr = GlobalLock(handle);
+                    if (ptr == IntPtr.Zero)
+                    {
+                        GlobalFree(handle);
+                        return false;
+                    }
+
+                    try
+                    {
+                        var chars = text.ToCharArray();
+                        Marshal.Copy(chars, 0, ptr, chars.Length);
+                        Marshal.WriteInt16(ptr, chars.Length * 2, 0);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(handle);
+                    }
+
+                    if (SetClipboardData(CF_UNICODETEXT, handle) == IntPtr.Zero)
+                    {
+                        GlobalFree(handle);
+                        return false;
+                    }
+
+                    if (excludeFromHistory)
+                    {
+                        // 标记为临时内部写入，通知 Windows 剪贴板历史及遵循该约定的剪贴板工具跳过记录
+                        SetClipboardDwordFlag(CfExcludeMonitor, 0);
+                        SetClipboardDwordFlag(CfCanIncludeHistory, 0);
+                    }
+
+                    return true;
+                }
+                catch
+                {
+                    return false;
                 }
                 finally
                 {
-                    GlobalUnlock(handle);
+                    CloseClipboard();
                 }
-
-                if (SetClipboardData(CF_UNICODETEXT, handle) == IntPtr.Zero)
-                {
-                    GlobalFree(handle);
-                    return false;
-                }
-
-                // 标记为临时内部写入，通知 Windows 剪贴板历史及遵循该约定的剪贴板工具跳过记录
-                SetClipboardDwordFlag(CfExcludeMonitor, 0);
-                SetClipboardDwordFlag(CfCanIncludeHistory, 0);
-
-                return true;
             }
-            finally
-            {
-                CloseClipboard();
-            }
+
+            if (attempt + 1 < maxAttempts)
+                Thread.Sleep(25);
         }
-        catch
-        {
-            return false;
-        }
+
+        return false;
     }
 
     private static void SetClipboardDwordFlag(uint format, int value)

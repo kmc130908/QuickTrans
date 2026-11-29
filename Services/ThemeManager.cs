@@ -116,6 +116,31 @@ public static class ThemeManager
         return b;
     }
 
+    /// <summary>同步菜单与悬停浮窗（ToolTip / ContextMenu）所需动态画刷到窗口和 Application 级资源池。</summary>
+    public static void ApplyPopupSurfaceBrushes(ResourceDictionary? windowResources, Palette t)
+    {
+        var bg = Brush(t.CardBg);
+        var border = Brush(t.Border);
+        var text = Brush(t.TextPrimary);
+        var muted = Brush(t.TextMuted);
+        var hover = Brush(t.PillHoverBg);
+
+        void WriteTo(ResourceDictionary? dict)
+        {
+            if (dict == null) return;
+            dict["BrushMenuBg"] = bg;
+            dict["BrushMenuBorder"] = border;
+            dict["BrushMenuText"] = text;
+            dict["BrushMenuMuted"] = muted;
+            dict["BrushMenuHover"] = hover;
+        }
+
+        WriteTo(windowResources);
+        var appRes = System.Windows.Application.Current?.Resources;
+        if (!ReferenceEquals(appRes, windowResources))
+            WriteTo(appRes);
+    }
+
     /// <summary>按用户设定的缩放倍率刷新窗口动态字号资源（0.85–1.35）。</summary>
     public static void ApplyFontScale(ResourceDictionary resources, double scale)
     {
