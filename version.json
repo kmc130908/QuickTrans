@@ -1,8 +1,8 @@
 {
-  "version": "2.3.0",
-  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.3.0/QuickTrans-win-x64-2.3.0.zip",
-  "zipSha256": "B5B0D952EAED6C4D182D93A9860A80182D97936C9485FAEE0BD3087355B69725",
-  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.3.0/QuickTrans-Lite-win-x64-2.3.0.zip",
-  "liteZipSha256": "6FDD00CE24A16F6C8A6441294AB0D366815184675B255A48A3C7D4BB0085ED6D",
-  "notes": "UI 子进程高刷硬件加速(60–240Hz)与 VSync 平滑滚动、全新 4 套图标与 Win11 Fluent 自绘托盘菜单、字体大小与浮窗尺寸调节；修复窗口拖动粘滞、半透明浮窗亮度闪烁、设置页下拉框交互等问题。"
+  "version": "2.4.0",
+  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.4.0/QuickTrans-Lite-win-x64-2.4.0.zip",
+  "zipSha256": "365F84DAFE28409BBD24C7463255B362C5DF7E48EEFF454F34538FFAD8528AE7",
+  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.4.0/QuickTrans-Lite-win-x64-2.4.0.zip",
+  "liteZipSha256": "365F84DAFE28409BBD24C7463255B362C5DF7E48EEFF454F34538FFAD8528AE7",
+  "notes": "支持 .gguf+mmproj 视觉一体识图直译与纯 CPU 离线 PP-OCRv5；分类下载中心新增 4 款视觉包；模型秒切按需加载与 5 国语言零卡顿切换；托盘新增 OCR 切换；浮窗复制原文、朗读防误关、OCR 流畅拖窗与中英技术混排判定。本版起统一为轻量版，需 .NET 8 桌面运行时 (x64)，若更新后提示缺少运行时，下载新版安装包即可自动安装。"
 }
