@@ -1,8 +1,8 @@
 {
-  "version": "2.4.0",
-  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.4.0/QuickTrans-Lite-win-x64-2.4.0.zip",
-  "zipSha256": "365F84DAFE28409BBD24C7463255B362C5DF7E48EEFF454F34538FFAD8528AE7",
-  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.4.0/QuickTrans-Lite-win-x64-2.4.0.zip",
-  "liteZipSha256": "365F84DAFE28409BBD24C7463255B362C5DF7E48EEFF454F34538FFAD8528AE7",
-  "notes": "支持 .gguf+mmproj 视觉一体识图直译与纯 CPU 离线 PP-OCRv5；分类下载中心新增 4 款视觉包；模型秒切按需加载与 5 国语言零卡顿切换；托盘新增 OCR 切换；浮窗复制原文、朗读防误关、OCR 流畅拖窗与中英技术混排判定。本版起统一为轻量版，需 .NET 8 桌面运行时 (x64)，若更新后提示缺少运行时，下载新版安装包即可自动安装。"
+  "version": "2.5.0",
+  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.5.0/QuickTrans-Lite-win-x64-2.5.0.zip",
+  "zipSha256": "C2D6366F1C48D73403ABEEE32D6B49FF475E196DB8E059F496227309E6CF1486",
+  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.5.0/QuickTrans-Lite-win-x64-2.5.0.zip",
+  "liteZipSha256": "C2D6366F1C48D73403ABEEE32D6B49FF475E196DB8E059F496227309E6CF1486",
+  "notes": "本地模型三目录隔离与「纯文本+OCR / 视觉一体」双模式独立卸载；非模态下载中心新增暂停/断点续传/后台队列、Zip Slip 校验与纯文本推荐排序优化；新增 PP-OCRv6、HunyuanOCR-1.5、Gemma-3、Qwen3-VL-4B、Qwen3.5-9B；界面/默认/反向目标语言联动；多语种离线语音（SAPI5 / NaturalVoiceSAPIAdapter、高对比朗读态与 8 秒超时提示）；快捷键实时冲突检测、滑块默认值标注、原文框上限 420px 与全窗口配置实时同步；ReadyToRun 与极速 GGUF 扫描大幅提升流畅度。"
 }
