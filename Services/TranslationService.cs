@@ -132,11 +132,11 @@ public static class TranslationService
                    $"Now explain \"{word}\":";
         }
 
-        // 措辞刻意严格：Qwen3 这类通用模型偶尔会复述指令或先说一句"翻译结果如下"，
-        // 这里把要求讲死，配合后处理把漏网的套话剥掉。
-        return $"Translate the following text into {lang}. " +
-               "Reply with the translation only. Do not repeat or explain these instructions, " +
-               "and do not add any preamble or commentary.\n\n" +
+        // 措辞刻意严格：部分小参数模型在源码/混合文本中容易原样回显原文或先说一句套话，
+        // 这里明确禁止原文照抄，只要求输出目标语言译文。
+        return $"Translate the following text into {lang}. Output ONLY the {lang} translation. " +
+               $"Do NOT keep or copy the source text untranslated, do NOT repeat or explain these instructions, " +
+               $"and do NOT add any preamble or commentary.\n\n" +
                text;
     }
 
@@ -214,6 +214,18 @@ public static class TranslationService
                         new { role = "user", content = text },
                     };
                 }
+            }
+
+            if (IsHunyuanOcrModel(modelName))
+            {
+                return new object[]
+                {
+                    new
+                    {
+                        role = "user",
+                        content = $"将下面这段文字直接翻译成自然{target}，只输出译文正文，不要保留原文或添加任何解释：\n\n{text}",
+                    },
+                };
             }
         }
 
@@ -320,9 +332,119 @@ public static class TranslationService
         return kana >= 2 && total >= 2 && kana * 100 >= total * 25;
     }
 
+    public static bool IsMostlyKorean(string text)
+    {
+        var hangul = 0;
+        var other = 0;
+        foreach (var c in text)
+        {
+            if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F))
+                hangul++;
+            else if (char.IsLetter(c))
+                other++;
+        }
+        return hangul >= 2 && hangul >= other;
+    }
+
+    public static bool IsMostlyCyrillic(string text)
+    {
+        var cyr = 0;
+        var other = 0;
+        foreach (var c in text)
+        {
+            if (c >= 0x0400 && c <= 0x04FF) cyr++;
+            else if (char.IsLetter(c)) other++;
+        }
+        return cyr >= 2 && cyr >= other;
+    }
+
+    public static bool IsMostlyArabic(string text)
+    {
+        var ar = 0;
+        var other = 0;
+        foreach (var c in text)
+        {
+            if ((c >= 0x0600 && c <= 0x06FF) || (c >= 0x0750 && c <= 0x077F)) ar++;
+            else if (char.IsLetter(c)) other++;
+        }
+        return ar >= 2 && ar >= other;
+    }
+
+    public static bool IsMostlyThai(string text)
+    {
+        var th = 0;
+        var other = 0;
+        foreach (var c in text)
+        {
+            if (c >= 0x0E00 && c <= 0x0E7F) th++;
+            else if (char.IsLetter(c)) other++;
+        }
+        return th >= 2 && th >= other;
+    }
+
+    public static bool IsMostlyVietnamese(string text)
+    {
+        var vi = 0;
+        var latin = 0;
+        foreach (var c in text)
+        {
+            if ((c >= '\u1EA0' && c <= '\u1EF9') || "ăâđêôơưĂÂĐÊÔƠƯ".Contains(c))
+            {
+                vi++;
+                latin++;
+            }
+            else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+            {
+                latin++;
+            }
+        }
+        return vi >= 2 && latin > 0;
+    }
+
+    public static bool IsMostlyEnglish(string text)
+    {
+        if (IsMostlyChinese(text) || IsMostlyJapanese(text) || IsMostlyKorean(text)
+            || IsMostlyCyrillic(text) || IsMostlyArabic(text) || IsMostlyThai(text)
+            || IsMostlyVietnamese(text))
+            return false;
+
+        var asciiLetters = 0;
+        var nonAsciiLetters = 0;
+        foreach (var c in text)
+        {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                asciiLetters++;
+            else if (char.IsLetter(c))
+                nonAsciiLetters++;
+        }
+
+        // 含大量西欧重音字母（法/德/西/意等）时，不误判为英语
+        return asciiLetters >= 2 && asciiLetters * 100 >= (asciiLetters + nonAsciiLetters) * 85;
+    }
+
+    /// <summary>判断文本主体语种是否已经匹配指定的目标语言名。</summary>
+    public static bool MatchesLanguage(string sourceText, string targetLanguage)
+    {
+        if (string.IsNullOrWhiteSpace(sourceText) || string.IsNullOrWhiteSpace(targetLanguage))
+            return false;
+
+        return targetLanguage switch
+        {
+            "简体中文" or "繁体中文" or "繁體中文" => IsMostlyChinese(sourceText) && !IsMostlyJapanese(sourceText),
+            "日语" or "日文" => IsMostlyJapanese(sourceText),
+            "韩语" or "韩文" => IsMostlyKorean(sourceText),
+            "英语" or "英文" => IsMostlyEnglish(sourceText),
+            "俄语" => IsMostlyCyrillic(sourceText),
+            "阿拉伯语" => IsMostlyArabic(sourceText),
+            "泰语" => IsMostlyThai(sourceText),
+            "越南语" => IsMostlyVietnamese(sourceText),
+            _ => false,
+        };
+    }
+
     /// <summary>
-    /// 决定目标语言。手动指定优先；否则中文译成英语，其他语言译成默认目标语言，
-    /// 并且避免出现「译成同一种语言」这种无意义的结果。
+    /// 决定目标语言：手动指定优先；否则若原文已是默认目标语言则切到反向目标语言，
+    /// 其余一律译成默认目标语言，避免出现“译成同一种语言”。
     /// </summary>
     public static string ResolveTarget(string sourceText, AppConfig cfg, string? overrideTarget = null)
     {
@@ -330,16 +452,16 @@ public static class TranslationService
 
         if (!cfg.AutoDirection) return cfg.TargetLanguage;
 
-        var isChinese = IsMostlyChinese(sourceText);
-        var target = cfg.TargetLanguage;
+        var secondary = cfg.SecondaryTargetLanguage?.Trim() ?? "";
+        if (string.IsNullOrEmpty(secondary)
+            || string.Equals(secondary, cfg.TargetLanguage, StringComparison.Ordinal))
+        {
+            return cfg.TargetLanguage;
+        }
 
-        if (isChinese && string.Equals(target, "简体中文", StringComparison.Ordinal))
-            return "英语";
-
-        if (!isChinese && string.Equals(target, "英语", StringComparison.Ordinal))
-            return "简体中文";
-
-        return target;
+        return MatchesLanguage(sourceText, cfg.TargetLanguage)
+            ? secondary
+            : cfg.TargetLanguage;
     }
 
     public static async IAsyncEnumerable<string> TranslateAsync(
@@ -376,9 +498,41 @@ public static class TranslationService
         }
         else
         {
-            await foreach (var s in StreamLlamaAsync(text, target, localBaseUrl, mode, allowWordDict, cfg.SelectedModel, ct))
+            await foreach (var s in StreamLlamaAsync(text, target, localBaseUrl, mode, allowWordDict, cfg.ActiveLocalModelName, ct))
                 yield return s;
         }
+    }
+
+    public readonly record struct SamplingProfile(
+        double Temperature, double TopP, int TopK, double RepeatPenalty, bool DisableThinking);
+
+    public static bool IsHunyuanOcrModel(string? modelName) =>
+        !string.IsNullOrEmpty(modelName)
+        && (modelName.Contains("hunyuanocr", StringComparison.OrdinalIgnoreCase)
+            || modelName.Contains("hyocr", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>按模型家族与任务类型返回稳定低幻觉的采样参数，并统一关闭多余思考输出。</summary>
+    public static SamplingProfile GetSamplingProfile(string? modelName, string mode, bool isVision)
+    {
+        if (IsHunyuanOcrModel(modelName))
+            return new(0.0, 1.0, 20, 1.02, true);
+
+        if (isVision)
+            return new(0.15, 0.8, 20, 1.05, true);
+
+        var isTrans = string.Equals(mode, "translate", StringComparison.OrdinalIgnoreCase);
+        if (IsSakuraModel(modelName) && isTrans)
+            return new(0.10, 0.3, 40, 1.05, true);
+        if (IsPlamoTranslateModel(modelName) && isTrans)
+            return new(0.15, 0.8, 20, 1.02, true);
+
+        var lower = (modelName ?? "").ToLowerInvariant();
+        if ((lower.Contains("hy-mt") || lower.Contains("translategemma")) && isTrans)
+            return new(0.20, 0.8, 20, 1.05, true);
+        if (lower.Contains("gemma-3") || lower.Contains("gemma3"))
+            return new(isTrans ? 0.25 : 0.45, 0.85, 40, 1.05, true);
+
+        return new(isTrans ? 0.30 : 0.55, 0.8, 20, 1.05, true);
     }
 
     private static async IAsyncEnumerable<string> StreamLlamaAsync(
@@ -386,25 +540,120 @@ public static class TranslationService
         [EnumeratorCancellation] CancellationToken ct)
     {
         var messages = BuildMessages(text, target, mode, allowWordDict, modelName);
+        var profile = GetSamplingProfile(modelName, mode, isVision: false);
 
         var payload = new
         {
             messages,
             stream = true,
-            n_predict = 1024,
-            temperature = 0.7,
-            top_p = 0.6,
-            top_k = 20,
-            repeat_penalty = 1.05,
+            n_predict = 1536,
+            temperature = profile.Temperature,
+            top_p = profile.TopP,
+            top_k = profile.TopK,
+            repeat_penalty = profile.RepeatPenalty,
             cache_prompt = true,
+            chat_template_kwargs = new { enable_thinking = !profile.DisableThinking },
         };
 
         // 翻译请求才做重复熔断；润色/解释/词典保持原有输出行为。
         var detectRepetition = IsTranslateRequest(mode, allowWordDict, text);
+        var thinkFilter = new StreamThinkFilter();
 
         await foreach (var s in PostAndReadAsync(
                            baseUrl.TrimEnd('/') + "/v1/chat/completions", payload, null, ct, detectRepetition))
-            yield return s;
+        {
+            var cleaned = thinkFilter.Push(s);
+            if (!string.IsNullOrEmpty(cleaned))
+                yield return cleaned;
+        }
+        var tail = thinkFilter.Flush();
+        if (!string.IsNullOrEmpty(tail))
+            yield return tail;
+    }
+
+    /// <summary>流式剥离模型意外输出的 &lt;think&gt;...&lt;/think&gt; 块及开头空白。</summary>
+    public sealed class StreamThinkFilter
+    {
+        private readonly StringBuilder _buf = new();
+        private bool _inThink;
+        private bool _emittedAny;
+
+        public string Push(string chunk)
+        {
+            if (string.IsNullOrEmpty(chunk)) return "";
+            _buf.Append(chunk);
+            return Drain(final: false);
+        }
+
+        public string Flush() => Drain(final: true);
+
+        private string Drain(bool final)
+        {
+            var outSb = new StringBuilder();
+            while (_buf.Length > 0)
+            {
+                var s = _buf.ToString();
+                if (_inThink)
+                {
+                    var closeIdx = s.IndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+                    if (closeIdx >= 0)
+                    {
+                        _buf.Remove(0, closeIdx + 8);
+                        _inThink = false;
+                        continue;
+                    }
+                    if (!final)
+                    {
+                        // 保留最后 8 个字符防跨 chunk 切断 </think>
+                        var keep = Math.Min(8, _buf.Length);
+                        if (_buf.Length > keep)
+                            _buf.Remove(0, _buf.Length - keep);
+                        break;
+                    }
+                    _buf.Clear();
+                    break;
+                }
+
+                var openIdx = s.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+                if (openIdx >= 0)
+                {
+                    if (openIdx > 0)
+                        AppendClean(outSb, s[..openIdx]);
+                    _buf.Remove(0, openIdx + 7);
+                    _inThink = true;
+                    continue;
+                }
+
+                if (!final)
+                {
+                    // 保留末尾可能截断的 "<think"（最多 6 字符）
+                    var ltIdx = s.LastIndexOf('<');
+                    var safeLen = (ltIdx >= 0 && s.Length - ltIdx < 7 && "<think>".StartsWith(s[ltIdx..], StringComparison.OrdinalIgnoreCase))
+                        ? ltIdx
+                        : s.Length;
+                    if (safeLen > 0)
+                    {
+                        AppendClean(outSb, s[..safeLen]);
+                        _buf.Remove(0, safeLen);
+                    }
+                    break;
+                }
+
+                AppendClean(outSb, s);
+                _buf.Clear();
+            }
+            return outSb.ToString();
+        }
+
+        private void AppendClean(StringBuilder sb, string text)
+        {
+            var t = _emittedAny ? text : text.TrimStart('\r', '\n', ' ');
+            if (t.Length > 0)
+            {
+                _emittedAny = true;
+                sb.Append(t);
+            }
+        }
     }
 
     private const string VisionSrcMarker = "[SRC]";
@@ -446,46 +695,89 @@ public static class TranslationService
             targetRule = $"Translation direction (STRICT): Translate all extracted text into natural {lang}.";
         }
 
-        var messages = new object[]
+        var isHunyuanOcr = IsHunyuanOcrModel(cfg.ActiveLocalModelName);
+        var profile = GetSamplingProfile(cfg.ActiveLocalModelName, "translate", isVision: true);
+
+        object[] messages;
+        if (isHunyuanOcr)
         {
-            new
+            var cnDirection = cfg.AutoDirection && string.Equals(cfg.TargetLanguage, "简体中文", StringComparison.Ordinal)
+                ? "若提取文字主要是中文，必须翻译成自然英语；若不是中文，必须翻译成自然简体中文。"
+                : (cfg.AutoDirection && string.Equals(cfg.TargetLanguage, "英语", StringComparison.Ordinal)
+                    ? "若提取文字主要是英语，必须翻译成自然简体中文；若不是英语，必须翻译成自然英语。"
+                    : $"将提取的全部文字直接翻译成自然{cfg.TargetLanguage}。");
+
+            messages = new object[]
             {
-                role = "system",
-                content =
-                    "You are an accurate OCR and translation assistant.\n" +
-                    "Step 1 — Under [SRC], transcribe ALL visible text in the image verbatim (including headings, stylized/artistic lettering, and small text) in natural reading order.\n" +
-                    "Step 2 — Under [TGT], output ONLY the translation. Never repeat the untranslated source text when a different target language applies.\n" +
-                    targetRule + "\n" +
-                    "Output EXACTLY in this format with no markdown fences, notes, or explanations:\n" +
-                    "[SRC]\n" +
-                    "<transcribed text>\n" +
-                    "[TGT]\n" +
-                    "<translated text>",
-            },
-            new
-            {
-                role = "user",
-                content = new object[]
+                new
                 {
-                    new { type = "image_url", image_url = new { url = dataUrl } },
-                    new
+                    role = "system",
+                    content =
+                        "你是高精度截图识别与翻译引擎。请严格按以下格式分两段输出，禁止输出 Markdown 代码块、注释或任何多余说明：\n" +
+                        "[SRC]\n" +
+                        "<逐字提取图片中的所有可见文字，按自然阅读顺序排列>\n" +
+                        "[TGT]\n" +
+                        $"<译文正文。{cnDirection}>",
+                },
+                new
+                {
+                    role = "user",
+                    content = new object[]
                     {
-                        type = "text",
-                        text = "Read all visible text from this image under [SRC], then write ONLY its translation under [TGT] following the strict translation direction rule.",
+                        new { type = "image_url", image_url = new { url = dataUrl } },
+                        new
+                        {
+                            type = "text",
+                            text = "先提取图中的文字放到 [SRC] 下，再严格按翻译方向要求把译文放到 [TGT] 下。",
+                        },
                     },
                 },
-            },
-        };
+            };
+        }
+        else
+        {
+            messages = new object[]
+            {
+                new
+                {
+                    role = "system",
+                    content =
+                        "You are an accurate OCR and translation assistant.\n" +
+                        "Step 1 — Under [SRC], transcribe ALL visible text in the image verbatim (including headings, stylized/artistic lettering, and small text) in natural reading order.\n" +
+                        "Step 2 — Under [TGT], output ONLY the translation. Never repeat the untranslated source text when a different target language applies.\n" +
+                        targetRule + "\n" +
+                        "Output EXACTLY in this format with no markdown fences, notes, or explanations:\n" +
+                        "[SRC]\n" +
+                        "<transcribed text>\n" +
+                        "[TGT]\n" +
+                        "<translated text>",
+                },
+                new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new { type = "image_url", image_url = new { url = dataUrl } },
+                        new
+                        {
+                            type = "text",
+                            text = "Read all visible text from this image under [SRC], then write ONLY its translation under [TGT] following the strict translation direction rule.",
+                        },
+                    },
+                },
+            };
+        }
 
         var payload = new
         {
             messages,
             stream = true,
             n_predict = 1536,
-            temperature = 0.2,
-            top_p = 0.8,
-            repeat_penalty = 1.05,
-            chat_template_kwargs = new { enable_thinking = false },
+            temperature = profile.Temperature,
+            top_p = profile.TopP,
+            top_k = profile.TopK,
+            repeat_penalty = profile.RepeatPenalty,
+            chat_template_kwargs = new { enable_thinking = !profile.DisableThinking },
         };
 
         var url = localBaseUrl.TrimEnd('/') + "/v1/chat/completions";
@@ -495,7 +787,7 @@ public static class TranslationService
         var tgtStarted = false;
         var trimmedStartTgt = false;
 
-        await foreach (var piece in PostAndReadAsync(url, payload, null, ct, detectRepetition: false))
+        await foreach (var piece in PostAndReadAsync(url, payload, null, ct, detectRepetition: true))
         {
             if (inTarget)
             {
@@ -593,6 +885,114 @@ public static class TranslationService
     {
         var t = StripCompleteThinkBlocks(s);
         return HasUnclosedThink(t) ? "" : t.TrimStart('\r', '\n', ' ');
+    }
+
+    /// <summary>
+    /// 两阶段视觉流式第 1 步：只负责高精度逐字 OCR 提取图片中的文字（不做翻译，防止小模型混淆指令后原样复述原文）。
+    /// </summary>
+    public static async IAsyncEnumerable<string> StreamVisionOcrAsync(
+        string imageDataUrl,
+        AppConfig cfg,
+        string localBaseUrl,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var isHunyuanOcr = IsHunyuanOcrModel(cfg.ActiveLocalModelName);
+        var systemPrompt = isHunyuanOcr
+            ? "你是高精度文字识别引擎。只输出图片中的所有可见文字正文，按自然阅读顺序排列；不要翻译，不要输出 Markdown 代码块，也不要添加任何解释或前缀。"
+            : "You are a verbatim OCR transcription engine. Transcribe ALL visible text in this image verbatim in natural reading order. Output ONLY the raw text with no translation, no markdown fences, and no commentary.";
+        var userPrompt = isHunyuanOcr
+            ? "检测并识别图片中的所有可见文字，按自然阅读顺序逐字输出纯文本。"
+            : "Transcribe all visible text in this image verbatim.";
+
+        var payload = new
+        {
+            messages = new object[]
+            {
+                new { role = "system", content = systemPrompt },
+                new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new { type = "image_url", image_url = new { url = imageDataUrl } },
+                        new { type = "text", text = userPrompt },
+                    },
+                },
+            },
+            stream = true,
+            n_predict = 2048,
+            temperature = 0.0,
+            top_p = 1.0,
+            top_k = 20,
+            repeat_penalty = 1.02,
+            chat_template_kwargs = new { enable_thinking = false },
+        };
+
+        var url = localBaseUrl.TrimEnd('/') + "/v1/chat/completions";
+        var thinkFilter = new StreamThinkFilter();
+        await foreach (var s in PostAndReadAsync(url, payload, null, ct, detectRepetition: true))
+        {
+            var cleaned = thinkFilter.Push(s);
+            if (!string.IsNullOrEmpty(cleaned))
+                yield return cleaned;
+        }
+        var tail = thinkFilter.Flush();
+        if (!string.IsNullOrEmpty(tail))
+            yield return tail;
+    }
+
+    /// <summary>
+    /// 两阶段视觉流式第 2 步（HunyuanOCR-1.5 专用）：在 C# 明确判定唯一目标语言后直接看图翻译，不带歧义条件判断。
+    /// </summary>
+    public static async IAsyncEnumerable<string> StreamVisionDirectTranslateAsync(
+        string imageDataUrl,
+        string targetLanguage,
+        AppConfig cfg,
+        string localBaseUrl,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var langName = string.IsNullOrWhiteSpace(targetLanguage) ? cfg.TargetLanguage : targetLanguage;
+        var profile = GetSamplingProfile(cfg.ActiveLocalModelName, "translate", isVision: true);
+
+        var payload = new
+        {
+            messages = new object[]
+            {
+                new
+                {
+                    role = "system",
+                    content = $"你是专业图片翻译引擎。将图片中的文字直接翻译成自然流畅的{langName}，只输出译文正文，不要保留原文，不要输出 Markdown 代码块或任何解释。",
+                },
+                new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new { type = "image_url", image_url = new { url = imageDataUrl } },
+                        new { type = "text", text = $"将图片中的所有文字直接翻译成自然{langName}，只输出译文正文。" },
+                    },
+                },
+            },
+            stream = true,
+            n_predict = 2048,
+            temperature = profile.Temperature,
+            top_p = profile.TopP,
+            top_k = profile.TopK,
+            repeat_penalty = profile.RepeatPenalty,
+            chat_template_kwargs = new { enable_thinking = !profile.DisableThinking },
+        };
+
+        var url = localBaseUrl.TrimEnd('/') + "/v1/chat/completions";
+        var thinkFilter = new StreamThinkFilter();
+        await foreach (var s in PostAndReadAsync(url, payload, null, ct, detectRepetition: true))
+        {
+            var cleaned = thinkFilter.Push(s);
+            if (!string.IsNullOrEmpty(cleaned))
+                yield return cleaned;
+        }
+        var tail = thinkFilter.Flush();
+        if (!string.IsNullOrEmpty(tail))
+            yield return tail;
     }
 
     public static string CleanVisionSegment(string raw)

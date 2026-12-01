@@ -117,8 +117,10 @@ public partial class SettingsWindow : Window
     private readonly EngineManager _engine;
     private readonly bool _childMode;
     private readonly ObservableCollection<ModelRow> _rows = new();
+    private readonly ObservableCollection<ModelRow> _visionRows = new();
     private readonly ObservableCollection<OcrModelRow> _ocrRows = new();
     private readonly ObservableCollection<ApiProfileRow> _profileRows = new();
+    private ComponentWindow? _componentWin;
     private readonly List<LangOption> _langOptions = new();
     private readonly List<string> _blacklist = new();
     private bool _gpuOk;
@@ -130,6 +132,12 @@ public partial class SettingsWindow : Window
     private bool _comboApiDirty;
     private bool _comboPopupDirty;
     private bool _combosInitialized;
+    private bool _linkingTarget;
+    private Dictionary<string, string> _ttsVoicesWorking = new(StringComparer.OrdinalIgnoreCase);
+    private List<(string Name, string Language)>? _systemVoices;
+    private bool _loadingVoices;
+    private SpeechService? _previewSpeech;
+    private string? _selectedTtsLangCode;
     private ThemeManager.Palette _theme = ThemeManager.Light;
     private int _activeTab;
     private string? _editingProfileName;
@@ -194,9 +202,12 @@ public partial class SettingsWindow : Window
 
     private readonly List<LocalizedOption> _uiLangOpts = new();
     private readonly List<LocalizedOption> _langOpts = new();
+    private readonly List<LocalizedOption> _secondaryLangOpts = new();
+    private readonly List<LocalizedOption> _ttsLangOpts = new();
     private readonly List<LocalizedOption> _grabOpts = new();
     private readonly List<LocalizedOption> _varOpts = new();
     private readonly List<LocalizedOption> _transUnloadOpts = new();
+    private readonly List<LocalizedOption> _visionUnloadOpts = new();
     private readonly List<LocalizedOption> _ocrIdleOpts = new();
     private readonly List<LocalizedOption> _ocrModeOpts = new();
     private readonly List<LocalizedOption> _sortOpts = new();
@@ -239,9 +250,14 @@ public partial class SettingsWindow : Window
             ("Str_UiLang_Ko", false),
         });
         InitComboOptions(LanguageBox, _langOpts, Languages.Select(l => (l, true)));
+        InitComboOptions(SecondaryTargetBox, _secondaryLangOpts,
+            new[] { ("Str_P0SecTargetNone", false) }.Concat(Languages.Select(l => (l, true))));
+        TtsLangBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        TtsLangBox.ItemsSource = _ttsLangOpts;
         InitComboOptions(GrabModeBox, _grabOpts, GrabModes.Select(g => (g.Key, false)));
         InitComboOptions(EngineVariantBox, _varOpts, new[] { ("Str_P1VarGpu", false), ("Str_P1VarCpu", false) });
         InitComboOptions(TranslateUnloadBox, _transUnloadOpts, TranslateUnloadOptions.Select(o => (o.Key, false)));
+        InitComboOptions(VisionUnloadBox, _visionUnloadOpts, TranslateUnloadOptions.Select(o => (o.Key, false)));
         InitComboOptions(OcrIdleSecondsBox, _ocrIdleOpts, OcrIdleOptions.Select(o => (o.Key, false)));
         InitComboOptions(OcrEngineModeBox, _ocrModeOpts, OcrModes.Select(m => (m.Key, false)));
 
@@ -250,6 +266,8 @@ public partial class SettingsWindow : Window
             _sortOpts.Add(new LocalizedOption { Key = o.StrKey });
         ModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
         ModelSortBox.ItemsSource = _sortOpts;
+        VisionModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        VisionModelSortBox.ItemsSource = _sortOpts;
         OcrModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
         OcrModelSortBox.ItemsSource = _sortOpts;
 
@@ -281,12 +299,16 @@ public partial class SettingsWindow : Window
 
         RefreshComboLabels(_uiLangOpts);
         RefreshComboLabels(_langOpts);
+        RefreshComboLabels(_secondaryLangOpts);
         RefreshComboLabels(_grabOpts);
+        if (!onlyActiveTab || _activeTab == 5)
+            RefreshTtsLanguageOptions();
 
         if (!onlyActiveTab || _activeTab == 1)
         {
             RefreshComboLabels(_varOpts);
             RefreshComboLabels(_transUnloadOpts);
+            RefreshComboLabels(_visionUnloadOpts);
             RefreshComboLabels(_ocrIdleOpts);
             RefreshComboLabels(_ocrModeOpts);
             RefreshComboLabels(_sortOpts);
@@ -329,10 +351,26 @@ public partial class SettingsWindow : Window
         foreach (var opt in _langOptions)
             opt.DisplayName = I18n.LangDisplayName(opt.Name);
 
+        // 界面语言自动检测/手动切换时，同步联动「默认目标语言」与「反向目标语言」
+        var linkedTarget = I18n.DefaultTargetLanguageForUi(I18n.ResolveLanguageCode(uiLang));
+        var targetIdx = Array.IndexOf(Languages, linkedTarget);
+        if (targetIdx >= 0 && LanguageBox != null)
+        {
+            _linkingTarget = true;
+            try
+            {
+                LanguageBox.SelectedIndex = targetIdx;
+                ApplySecondaryTargetLinkage(linkedTarget, forceAuto: true);
+            }
+            finally
+            {
+                _linkingTarget = false;
+            }
+        }
+
         if (_activeTab == 1)
         {
-            RefreshModels();
-            RefreshOcrModels();
+            RefreshAllModelLists();
             UpdateEngineStatusText();
             _tabModelDirty = false;
         }
@@ -362,7 +400,13 @@ public partial class SettingsWindow : Window
             _tabDndDirty = true;
         }
 
-        UpdateTtsRateLabel();
+        if (_activeTab == 5)
+        {
+            RefreshTtsLanguageOptions();
+            RefreshTtsVoicesForSelectedLang();
+        }
+        RefreshAllSliderLabels();
+        ValidateAndRenderHotkeyHints();
         VersionText.Text = UpdateService.IsLiteBuild
             ? I18n.Format("Str_P5VerLiteFmt", UpdateService.CurrentVersion)
             : UpdateService.CurrentVersion;
@@ -374,37 +418,352 @@ public partial class SettingsWindow : Window
             CheckUpdateButton.Content = I18n.T("Str_TrayCheckUpdate");
     }
 
-    private void OnPrewarmChanged(object sender, RoutedEventArgs e) => UpdatePrewarmPolicyState();
-
-    private void UpdatePrewarmPolicyState() => UpdateOcrAvailabilityState();
-
-    private void UpdateOcrAvailabilityState()
+    private string CurrentTargetLanguage()
     {
-        if (PrewarmModelBox == null || TranslateUnloadBox == null || OcrIdleSecondsBox == null) return;
+        var li = LanguageBox?.SelectedIndex ?? -1;
+        return li >= 0 && li < Languages.Length ? Languages[li] : _config.TargetLanguage;
+    }
+
+    private string CurrentSecondaryTargetLanguage()
+    {
+        var si = SecondaryTargetBox?.SelectedIndex ?? 0;
+        return si >= 1 && si - 1 < Languages.Length ? Languages[si - 1] : "";
+    }
+
+    private void OnTargetLanguageChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty || _linkingTarget) return;
+        _linkingTarget = true;
+        try
+        {
+            ApplySecondaryTargetLinkage(CurrentTargetLanguage(), forceAuto: false);
+            if (_activeTab == 5) RefreshTtsLanguageOptions();
+        }
+        finally
+        {
+            _linkingTarget = false;
+        }
+    }
+
+    private void OnSecondaryTargetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty || _linkingTarget) return;
+        _linkingTarget = true;
+        try
+        {
+            var primary = CurrentTargetLanguage();
+            var secondary = CurrentSecondaryTargetLanguage();
+            if (!string.IsNullOrEmpty(secondary)
+                && string.Equals(secondary, primary, StringComparison.Ordinal))
+            {
+                SecondaryTargetBox.SelectedIndex = 0;
+                UpdateSecondaryTargetHint(primary, "", sameConflict: true);
+            }
+            else
+            {
+                UpdateSecondaryTargetHint(primary, secondary, sameConflict: false);
+            }
+            if (_activeTab == 5) RefreshTtsLanguageOptions();
+        }
+        finally
+        {
+            _linkingTarget = false;
+        }
+    }
+
+    private void ApplySecondaryTargetLinkage(string primaryTarget, bool forceAuto)
+    {
+        if (SecondaryTargetBox == null) return;
+
+        if (string.Equals(primaryTarget, "英语", StringComparison.Ordinal))
+        {
+            SecondaryTargetBox.SelectedIndex = 0;
+            UpdateSecondaryTargetHint(primaryTarget, "", sameConflict: false);
+            return;
+        }
+
+        var currentSec = CurrentSecondaryTargetLanguage();
+        if (forceAuto
+            || string.IsNullOrEmpty(currentSec)
+            || string.Equals(currentSec, primaryTarget, StringComparison.Ordinal))
+        {
+            var enIdx = Array.IndexOf(Languages, "英语");
+            SecondaryTargetBox.SelectedIndex = enIdx >= 0 ? enIdx + 1 : 0;
+            currentSec = CurrentSecondaryTargetLanguage();
+        }
+        UpdateSecondaryTargetHint(primaryTarget, currentSec, sameConflict: false);
+    }
+
+    private void UpdateSecondaryTargetHint(string primaryTarget, string secondaryTarget, bool sameConflict)
+    {
+        if (SecondaryTargetHint == null) return;
+        if (sameConflict)
+        {
+            SecondaryTargetHint.Text = I18n.T("Str_P0SecTargetSameHint");
+            SecondaryTargetHint.Visibility = Visibility.Visible;
+        }
+        else if (string.Equals(primaryTarget, "英语", StringComparison.Ordinal)
+                 && string.IsNullOrEmpty(secondaryTarget))
+        {
+            SecondaryTargetHint.Text = I18n.T("Str_P0SecTargetEnHint");
+            SecondaryTargetHint.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SecondaryTargetHint.Text = "";
+            SecondaryTargetHint.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnPrewarmChanged(object sender, RoutedEventArgs e) => UpdateWorkModeAndPolicyState();
+
+    private void OnLocalWorkModeChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty) return;
+        _config.LocalWorkMode = WorkModeVisionRadio.IsChecked == true ? "vision" : "text_ocr";
+        AppConfig.Update(c => c.LocalWorkMode = _config.LocalWorkMode);
+        if (_snapshot != null) _snapshot.LocalWorkMode = _config.LocalWorkMode;
+
+        if (_childMode)
+        {
+            NotifyMainReload();
+        }
+        else
+        {
+            if (string.Equals(_config.LocalWorkMode, "vision", StringComparison.OrdinalIgnoreCase))
+                _ = OfflineOcrClient.ShutdownWorkerAsync();
+            if (_engine.IsRunning)
+            {
+                var targetModel = _engine.ResolveSelectedModel(_config);
+                if (targetModel == null
+                    || !string.Equals(_engine.LoadedModelPath ?? "", targetModel.FilePath, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(_engine.LoadedMmprojPath ?? "", targetModel.MmprojPath ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    _engine.Unload();
+                }
+            }
+        }
+
+        UpdateWorkModeAndPolicyState();
+        RefreshAllModelLists();
+        UpdateEngineStatusText();
+    }
+
+    private void UpdatePrewarmPolicyState() => UpdateWorkModeAndPolicyState();
+
+    private void UpdateWorkModeAndPolicyState()
+    {
+        if (PrewarmModelBox == null || TranslateUnloadBox == null || OcrIdleSecondsBox == null || VisionUnloadBox == null) return;
 
         var prewarm = PrewarmModelBox.IsChecked == true;
-        var activeModel = _engine.ResolveSelectedModel(_config);
-        var visionActive = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase)
-                           && activeModel is { HasVision: true };
+        var visionMode = WorkModeVisionRadio?.IsChecked == true;
+
+        if (TextOcrUnloadPanel != null)
+            TextOcrUnloadPanel.Visibility = visionMode ? Visibility.Collapsed : Visibility.Visible;
+        if (VisionUnloadPanel != null)
+            VisionUnloadPanel.Visibility = visionMode ? Visibility.Visible : Visibility.Collapsed;
+
+        if (TextModelCard != null)
+            TextModelCard.Visibility = visionMode ? Visibility.Collapsed : Visibility.Visible;
+        if (OcrModelCard != null)
+            OcrModelCard.Visibility = visionMode ? Visibility.Collapsed : Visibility.Visible;
+        if (VisionModelCard != null)
+            VisionModelCard.Visibility = visionMode ? Visibility.Visible : Visibility.Collapsed;
 
         TranslateUnloadBox.IsEnabled = !prewarm;
         if (TranslateUnloadLabel != null) TranslateUnloadLabel.Opacity = prewarm ? 0.5 : 1.0;
 
-        OcrIdleSecondsBox.IsEnabled = !prewarm && !visionActive;
-        if (OcrIdleLabel != null) OcrIdleLabel.Opacity = (prewarm || visionActive) ? 0.5 : 1.0;
+        OcrIdleSecondsBox.IsEnabled = !prewarm;
+        if (OcrIdleLabel != null) OcrIdleLabel.Opacity = prewarm ? 0.5 : 1.0;
 
-        if (OcrVisionOverrideNotice != null)
-            OcrVisionOverrideNotice.Visibility = visionActive ? Visibility.Visible : Visibility.Collapsed;
-        if (OcrCardBody != null)
+        VisionUnloadBox.IsEnabled = !prewarm;
+        if (VisionUnloadLabel != null) VisionUnloadLabel.Opacity = prewarm ? 0.5 : 1.0;
+    }
+
+    private System.Windows.Threading.DispatcherTimer? _dlPollTimer;
+    private readonly HashSet<string> _prevSettingsDlIds = new(StringComparer.OrdinalIgnoreCase);
+    private string _settingsDlSignature = "";
+    private bool _settingsDlPollBusy;
+
+    private void RefreshAllModelLists()
+    {
+        RefreshModels();
+        RefreshVisionModels();
+        RefreshOcrModels();
+    }
+
+    private async Task PollSettingsDownloadsAsync()
+    {
+        if (_settingsDlPollBusy || SettingsDownloadsCard == null) return;
+        _settingsDlPollBusy = true;
+        try
         {
-            OcrCardBody.IsEnabled = !visionActive;
-            OcrCardBody.Opacity = visionActive ? 0.48 : 1.0;
+            var baseDir = _engine?.BaseDir ?? AppContext.BaseDirectory;
+            var list = await DownloadQueueService.FetchSnapshotsAsync(baseDir);
+            var hadCompleted = false;
+            var activeNow = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in list)
+            {
+                if (string.Equals(t.Status, "downloading", StringComparison.OrdinalIgnoreCase))
+                    activeNow.Add(t.Id);
+            }
+            foreach (var prev in _prevSettingsDlIds)
+            {
+                if (!list.Any(x => string.Equals(x.Id, prev, StringComparison.OrdinalIgnoreCase)))
+                    hadCompleted = true;
+            }
+            _prevSettingsDlIds.Clear();
+            foreach (var id in activeNow) _prevSettingsDlIds.Add(id);
+
+            RenderSettingsDownloadsCard(list, baseDir);
+            if (hadCompleted)
+                RefreshAllModelLists();
         }
-        if (OcrHeaderButtons != null)
+        finally
         {
-            OcrHeaderButtons.IsEnabled = !visionActive;
-            OcrHeaderButtons.Opacity = visionActive ? 0.48 : 1.0;
+            _settingsDlPollBusy = false;
         }
+    }
+
+    private void RenderSettingsDownloadsCard(List<DownloadTaskSnapshot> tasks, string baseDir)
+    {
+        if (tasks.Count == 0)
+        {
+            if (SettingsDownloadsCard.Visibility != Visibility.Collapsed)
+            {
+                SettingsDownloadsCard.Visibility = Visibility.Collapsed;
+                SettingsDownloadsPanel.Children.Clear();
+                _settingsDlSignature = "";
+            }
+            return;
+        }
+
+        SettingsDownloadsCard.Visibility = Visibility.Visible;
+        SettingsDownloadsTitle.Text = I18n.Format("Str_DlQueueTitleFmt", tasks.Count);
+
+        var sig = string.Join("|", tasks.Select(t =>
+            $"{t.Id}:{t.Status}:{t.Percent:F1}:{t.ReceivedBytes}:{t.SpeedBytesPerSec:F0}:{t.Phase}"));
+        if (sig == _settingsDlSignature) return;
+        _settingsDlSignature = sig;
+
+        SettingsDownloadsPanel.Children.Clear();
+        var accent = TryFindResource("BrushAccent") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.RoyalBlue;
+        var pillBg = TryFindResource("BrushPillBg") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.LightGray;
+        var textPrimary = TryFindResource("BrushTextPrimary") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.Black;
+        var textMuted = TryFindResource("BrushTextMuted") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.Gray;
+        var trackBg = TryFindResource("BrushBorder") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.LightGray;
+
+        for (var i = 0; i < tasks.Count; i++)
+        {
+            var t = tasks[i];
+            var row = new Grid { Margin = i > 0 ? new Thickness(0, 10, 0, 0) : new Thickness(0) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var left = new StackPanel();
+            var title = string.IsNullOrWhiteSpace(t.VariantLabel) ? t.Name : $"{t.Name}  ·  {t.VariantLabel}";
+            left.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = textPrimary,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+
+            var pctText = $"{t.Percent:F0}%";
+            var sizePart = t.TotalBytes > 0
+                ? $"{DownloadQueueService.FormatBytes(t.ReceivedBytes)} / {DownloadQueueService.FormatBytes(t.TotalBytes)} ({pctText})"
+                : pctText;
+            var spd = DownloadQueueService.FormatSpeed(t.SpeedBytesPerSec);
+            var isDownloading = string.Equals(t.Status, "downloading", StringComparison.OrdinalIgnoreCase);
+            var isFailed = string.Equals(t.Status, "failed", StringComparison.OrdinalIgnoreCase);
+            var detail = isDownloading
+                ? (string.IsNullOrEmpty(spd) ? $"{t.Phase} · {sizePart}" : $"{t.Phase} · {sizePart} · {spd}")
+                : (string.Equals(t.Status, "paused", StringComparison.OrdinalIgnoreCase)
+                    ? $"{I18n.T("Str_DlPaused")} · {sizePart}"
+                    : $"{I18n.T("Str_DlFailed")}：{t.Phase}");
+
+            left.Children.Add(new TextBlock
+            {
+                Text = detail,
+                FontSize = 11.5,
+                Foreground = isFailed ? System.Windows.Media.Brushes.IndianRed : textMuted,
+                Margin = new Thickness(0, 2, 0, 5),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+
+            left.Children.Add(new ProgressBar
+            {
+                Height = 4,
+                Minimum = 0,
+                Maximum = 100,
+                Value = t.Percent,
+                Background = trackBg,
+                Foreground = accent,
+            });
+            Grid.SetColumn(left, 0);
+            row.Children.Add(left);
+
+            var btns = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0),
+            };
+            var capId = t.Id;
+            var capSrc = string.IsNullOrWhiteSpace(t.DownloadSource) ? "cn" : t.DownloadSource;
+            var toggleBtn = new Button
+            {
+                Content = isDownloading ? I18n.T("Str_DlPause") : (isFailed ? I18n.T("Str_DlRetry") : I18n.T("Str_DlResume")),
+                Style = (Style)FindResource("FlatButton"),
+                Margin = new Thickness(0, 0, 6, 0),
+                Background = isDownloading ? pillBg : accent,
+                Foreground = isDownloading ? textPrimary : System.Windows.Media.Brushes.White,
+            };
+            toggleBtn.Click += async (_, _) =>
+            {
+                if (isDownloading)
+                    await DownloadQueueService.PauseAsync(baseDir, capId);
+                else
+                    await DownloadQueueService.StartAsync(baseDir, capId, capSrc);
+                await PollSettingsDownloadsAsync();
+            };
+            btns.Children.Add(toggleBtn);
+
+            var cancelBtn = new Button
+            {
+                Content = I18n.T("Str_Cancel"),
+                Style = (Style)FindResource("FlatButton"),
+            };
+            cancelBtn.Click += async (_, _) =>
+            {
+                await DownloadQueueService.CancelAsync(baseDir, capId);
+                await PollSettingsDownloadsAsync();
+            };
+            btns.Children.Add(cancelBtn);
+
+            Grid.SetColumn(btns, 1);
+            row.Children.Add(btns);
+            SettingsDownloadsPanel.Children.Add(row);
+        }
+    }
+
+    private IntPtr SettingsWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == ThemeManager.WM_QT_REFRESH_MODELS)
+        {
+            handled = true;
+            var latest = AppConfig.Load();
+            _config.HiddenTextModels = new List<string>(latest.HiddenTextModels);
+            _config.HiddenVisionModels = new List<string>(latest.HiddenVisionModels);
+            _config.HiddenOcrModels = new List<string>(latest.HiddenOcrModels);
+            _config.CustomModelPaths = new List<string>(latest.CustomModelPaths);
+            _config.CustomVisionModels = latest.CustomVisionModels.Select(v => v.Clone()).ToList();
+            _config.CustomOcrModelDirs = new List<string>(latest.CustomOcrModelDirs);
+            RefreshAllModelLists();
+        }
+        return IntPtr.Zero;
     }
 
     public SettingsWindow(AppConfig config, EngineManager engine, bool childMode = false, string? loadedModelPath = null)
@@ -418,6 +777,11 @@ public partial class SettingsWindow : Window
                 CloseOpenComboBoxes();
         };
         LocationChanged += (_, _) => CloseOpenComboBoxes();
+        SourceInitialized += (_, _) =>
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            System.Windows.Interop.HwndSource.FromHwnd(hwnd)?.AddHook(SettingsWndProc);
+        };
 
         _config = config;
         _engine = engine;
@@ -428,12 +792,13 @@ public partial class SettingsWindow : Window
         PopulateLocalizedComboBoxes(onlyActiveTab: false);
 
         ModelList.ItemsSource = _rows;
+        VisionModelList.ItemsSource = _visionRows;
         OcrModelList.ItemsSource = _ocrRows;
         ApiProfileList.ItemsSource = _profileRows;
 
         LoadUi();
-        RefreshModels();
-        RefreshOcrModels();
+        // 模型列表延迟到切入「本地模型」标签页再扫描，避免窗口首帧弹出被 GGUF 扫描阻塞
+        _tabModelDirty = true;
 
         // 初始化完成后再挂监听，否则 LoadUi 赋值会被当成用户改动
         SelectTab(0);
@@ -455,7 +820,7 @@ public partial class SettingsWindow : Window
         CheckEngineAsync();
 
         // 布局和数据绑定完成前会产生一些假改动事件（Slider 微调、列表自动选中），
-        // 等界面彻底稳定后再把"有修改"状态清零。
+        // 等界面彻底稳定后再把"有修改"状态清零，再在空闲期异步预热多语言和系统语音包。
         Loaded += (_, _) =>
         {
             Dispatcher.BeginInvoke(new Action(() =>
@@ -464,7 +829,19 @@ public partial class SettingsWindow : Window
                 SaveHint.Text = "";
                 I18n.PrewarmAllTablesAsync();
                 PrewarmRemainingLanguageDicts();
+                _ = EnsureSystemVoicesLoadedAsync();
+                _ = PollSettingsDownloadsAsync();
+                _dlPollTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+                _dlPollTimer.Tick += async (_, _) => await PollSettingsDownloadsAsync();
+                _dlPollTimer.Start();
             }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+        };
+        Closed += (_, _) =>
+        {
+            _dlPollTimer?.Stop();
+            _dlPollTimer = null;
+            try { _previewSpeech?.Stop(); _previewSpeech?.Dispose(); } catch { }
+            _previewSpeech = null;
         };
     }
 
@@ -490,6 +867,7 @@ public partial class SettingsWindow : Window
 
     private readonly HashSet<UIElement> _wheelAttached = new();
     private readonly HashSet<ScrollViewer> _innerSmoothAttached = new();
+    private readonly HashSet<FrameworkElement> _pageScrollInitialized = new();
     private readonly HashSet<ComboBox> _comboBehaviorAttached = new();
     private readonly Dictionary<ComboBox, (ScrollViewer ScrollViewer, SmoothScrollController Controller)> _comboPopupScrollers = new();
 
@@ -503,9 +881,9 @@ public partial class SettingsWindow : Window
     {
         ComboBox?[] boxes =
         {
-            UiLanguageBox, LanguageBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox,
-            ModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
-            ApiTypeBox, ThemeBox, IconStyleBox, TtsVoiceZhBox, TtsVoiceEnBox,
+            UiLanguageBox, LanguageBox, SecondaryTargetBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox, VisionUnloadBox,
+            ModelSortBox, VisionModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
+            ApiTypeBox, ThemeBox, IconStyleBox, TtsLangBox, TtsVoiceBox,
         };
         foreach (var cb in boxes)
         {
@@ -542,6 +920,7 @@ public partial class SettingsWindow : Window
                 _comboModelDirty = false;
                 RefreshComboLabels(_varOpts);
                 RefreshComboLabels(_transUnloadOpts);
+                RefreshComboLabels(_visionUnloadOpts);
                 RefreshComboLabels(_ocrIdleOpts);
                 RefreshComboLabels(_ocrModeOpts);
                 RefreshComboLabels(_sortOpts);
@@ -549,8 +928,7 @@ public partial class SettingsWindow : Window
             if (_tabModelDirty)
             {
                 _tabModelDirty = false;
-                RefreshModels();
-                RefreshOcrModels();
+                RefreshAllModelLists();
                 UpdateEngineStatusText();
             }
         }
@@ -583,17 +961,35 @@ public partial class SettingsWindow : Window
             }
             RefreshRunningApps();
         }
+        else if (index == 5)
+        {
+            var prevSup = _suppressDirty;
+            _suppressDirty = true;
+            try
+            {
+                RefreshTtsLanguageOptions();
+                RefreshTtsVoicesForSelectedLang();
+            }
+            finally
+            {
+                _suppressDirty = prevSup;
+            }
+            _ = EnsureSystemVoicesLoadedAsync();
+        }
 
         _smoothScroll?.JumpToTop();
         if (index >= 0 && index < pages.Length)
         {
             var page = pages[index];
             if (IsLoaded) AnimatePageEnter(page);
-            Dispatcher.BeginInvoke(new Action(() =>
+            if (_pageScrollInitialized.Add(page))
             {
-                AttachWheelHandlers(page);
-                AttachInnerSmoothScroll(page);
-            }), System.Windows.Threading.DispatcherPriority.Loaded);
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    AttachWheelHandlers(page);
+                    AttachInnerSmoothScroll(page);
+                }), System.Windows.Threading.DispatcherPriority.Loaded);
+            }
         }
     }
 
@@ -668,6 +1064,9 @@ public partial class SettingsWindow : Window
                 navs[i].BorderBrush = on ? activeFg : System.Windows.Media.Brushes.Transparent;
             }
         }
+
+        if (IsLoaded && HotkeyHint != null)
+            ValidateAndRenderHotkeyHints();
     }
 
     // ---------- 免打扰与黑名单 ----------
@@ -838,9 +1237,9 @@ public partial class SettingsWindow : Window
     {
         ComboBox?[] boxes =
         {
-            UiLanguageBox, LanguageBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox,
-            ModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
-            ApiTypeBox, ThemeBox, IconStyleBox, TtsVoiceZhBox, TtsVoiceEnBox,
+            UiLanguageBox, LanguageBox, SecondaryTargetBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox, VisionUnloadBox,
+            ModelSortBox, VisionModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
+            ApiTypeBox, ThemeBox, IconStyleBox, TtsLangBox, TtsVoiceBox,
         };
         foreach (var cb in boxes)
         {
@@ -1125,22 +1524,37 @@ public partial class SettingsWindow : Window
         }
     }
 
-    /// <summary>打开模型下载与管理窗口。</summary>
+    /// <summary>打开模型下载与管理窗口（独立非模态运行，设置页和下载管理页可自由移动覆盖）。</summary>
     private void OnOpenComponentsClick(object sender, RoutedEventArgs e)
     {
-        var category = (sender as Button)?.Tag?.ToString();
+        var category = (sender as Button)?.Tag?.ToString()
+                       ?? (_config.IsVisionWorkMode ? "vision" : "model");
+
+        if (_childMode)
+        {
+            _ = AppIpcClient.SendAsync("OPEN_COMPONENTS\t" + category);
+            return;
+        }
+
+        if (_componentWin is { IsVisible: true })
+        {
+            _componentWin.SelectCategory(category);
+            if (_componentWin.WindowState == WindowState.Minimized)
+                _componentWin.WindowState = WindowState.Normal;
+            _componentWin.Activate();
+            return;
+        }
+
         var win = new ComponentWindow(
             new ComponentManager(AppContext.BaseDirectory),
             _config.CustomModelPaths,
             SelectedThemeValue(),
             _config.CustomOcrModelDirs,
-            category)
-        {
-            Owner = this,
-        };
-        win.ShowDialog();
-        RefreshModels();
-        RefreshOcrModels();
+            category);
+        win.ModelsChanged += () => Dispatcher.BeginInvoke(new Action(RefreshAllModelLists));
+        win.Closed += (_, _) => _componentWin = null;
+        _componentWin = win;
+        win.Show();
     }
 
     /// <summary>重新打开首次使用引导教程。</summary>
@@ -1171,12 +1585,30 @@ public partial class SettingsWindow : Window
 
     private void OnTtsRateChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdateTtsRateLabel();
 
+    private static string FormatSliderWithDefault(string current, string defaultText)
+        => I18n.Format("Str_SliderDefaultFmt", current, defaultText);
+
+    private void RefreshAllSliderLabels()
+    {
+        if (OpacityLabel != null)
+            OpacityLabel.Text = FormatSliderWithDefault($"{OpacitySlider.Value * 100:F0}%", "100%");
+        if (FontScaleLabel != null)
+            FontScaleLabel.Text = FormatSliderWithDefault($"{Math.Clamp(FontScaleSlider.Value, 0.85, 1.35) * 100:F0}%", "100%");
+        if (PopupWidthLabel != null)
+            PopupWidthLabel.Text = FormatSliderWithDefault($"{PopupWidthSlider.Value:F0} px", "580 px");
+        if (PopupSourceHeightLabel != null)
+            PopupSourceHeightLabel.Text = FormatSliderWithDefault($"{PopupSourceHeightSlider.Value:F0} px", "96 px");
+        if (PopupResultHeightLabel != null)
+            PopupResultHeightLabel.Text = FormatSliderWithDefault($"{PopupResultHeightSlider.Value:F0} px", "400 px");
+        UpdateTtsRateLabel();
+    }
+
     private void UpdateTtsRateLabel()
     {
         if (TtsRateLabel == null) return;
 
         var v = (int)Math.Round(TtsRateSlider.Value);
-        TtsRateLabel.Text = v switch
+        var cur = v switch
         {
             0 => I18n.T("Str_P5RateNormal"),
             < -25 => I18n.Format("Str_P5RateVerySlow", v),
@@ -1184,6 +1616,247 @@ public partial class SettingsWindow : Window
             > 50 => I18n.Format("Str_P5RateVeryFast", v),
             _ => I18n.Format("Str_P5RateFast", v),
         };
+        TtsRateLabel.Text = FormatSliderWithDefault(cur, I18n.T("Str_P5RateNormal"));
+    }
+
+    private static readonly (string Code, string CanonicalLang)[] SupportedTtsLanguages =
+    {
+        ("zh", "简体中文"),
+        ("en", "英语"),
+        ("ja", "日语"),
+        ("ko", "韩语"),
+        ("fr", "法语"),
+        ("de", "德语"),
+        ("es", "西班牙语"),
+        ("ru", "俄语"),
+        ("pt", "葡萄牙语"),
+        ("it", "意大利语"),
+        ("ar", "阿拉伯语"),
+        ("th", "泰语"),
+        ("vi", "越南语"),
+    };
+
+    private async Task EnsureSystemVoicesLoadedAsync()
+    {
+        if (_systemVoices != null || _loadingVoices) return;
+        _loadingVoices = true;
+        try
+        {
+            var voices = await Task.Run(() => SpeechService.GetSystemVoices().ToList());
+            if (!IsLoaded) return;
+            _systemVoices = voices;
+            var prevSup = _suppressDirty;
+            _suppressDirty = true;
+            try
+            {
+                RefreshTtsLanguageOptions();
+                RefreshTtsVoicesForSelectedLang();
+            }
+            finally
+            {
+                _suppressDirty = prevSup;
+            }
+        }
+        catch
+        {
+            _systemVoices ??= new List<(string Name, string Language)>();
+        }
+        finally
+        {
+            _loadingVoices = false;
+        }
+    }
+
+    private void RefreshTtsLanguageOptions()
+    {
+        if (TtsLangBox == null) return;
+
+        var primaryName = CurrentTargetLanguage();
+        var secondaryName = CurrentSecondaryTargetLanguage();
+        var primaryCode = SpeechService.LanguageNameToTtsCode(primaryName);
+        var secondaryCode = SpeechService.LanguageNameToTtsCode(secondaryName);
+        if (string.Equals(secondaryCode, primaryCode, StringComparison.OrdinalIgnoreCase))
+            secondaryCode = "";
+
+        var ordered = new List<(string Code, string Canonical, string Tag)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string code, string tag)
+        {
+            if (string.IsNullOrEmpty(code) || !seen.Add(code)) return;
+            var spec = SupportedTtsLanguages.FirstOrDefault(s => string.Equals(s.Code, code, StringComparison.OrdinalIgnoreCase));
+            var canonical = !string.IsNullOrEmpty(spec.CanonicalLang) ? spec.CanonicalLang : code;
+            ordered.Add((code, canonical, tag));
+        }
+
+        if (!string.IsNullOrEmpty(primaryCode))
+            TryAdd(primaryCode, I18n.T("Str_P5TtsTagPrimary"));
+        if (!string.IsNullOrEmpty(secondaryCode))
+            TryAdd(secondaryCode, I18n.T("Str_P5TtsTagSecondary"));
+        foreach (var (code, canonical) in SupportedTtsLanguages)
+            TryAdd(code, "");
+
+        var keepCode = _selectedTtsLangCode;
+        if (string.IsNullOrEmpty(keepCode) || !ordered.Any(o => string.Equals(o.Code, keepCode, StringComparison.OrdinalIgnoreCase)))
+            keepCode = !string.IsNullOrEmpty(primaryCode) ? primaryCode : "zh";
+
+        var prevSup = _suppressDirty;
+        _suppressDirty = true;
+        try
+        {
+            _ttsLangOpts.Clear();
+            foreach (var (code, canonical, tag) in ordered)
+            {
+                var label = I18n.LangDisplayName(canonical);
+                var count = _systemVoices?.Count(v => v.Language.StartsWith(code, StringComparison.OrdinalIgnoreCase)) ?? -1;
+                var badges = new List<string>();
+                if (!string.IsNullOrEmpty(tag)) badges.Add(tag);
+                if (count == 0) badges.Add(I18n.T("Str_P5TtsNotInstalled"));
+                else if (count > 0) badges.Add(count.ToString());
+
+                var display = badges.Count > 0 ? $"{label} ({string.Join(" · ", badges)})" : label;
+                _ttsLangOpts.Add(new LocalizedOption { Key = code, DisplayName = display });
+            }
+
+            TtsLangBox.Items.Refresh();
+            var idx = _ttsLangOpts.FindIndex(o => string.Equals(o.Key, keepCode, StringComparison.OrdinalIgnoreCase));
+            TtsLangBox.SelectedIndex = idx >= 0 ? idx : 0;
+            _selectedTtsLangCode = TtsLangBox.SelectedItem is LocalizedOption sel ? sel.Key : keepCode;
+        }
+        finally
+        {
+            _suppressDirty = prevSup;
+        }
+    }
+
+    private string CurrentSelectedTtsLangCode() =>
+        TtsLangBox?.SelectedItem is LocalizedOption opt && !string.IsNullOrWhiteSpace(opt.Key)
+            ? opt.Key
+            : (!string.IsNullOrWhiteSpace(_selectedTtsLangCode) ? _selectedTtsLangCode : "zh");
+
+    private void RefreshTtsVoicesForSelectedLang()
+    {
+        if (TtsVoiceBox == null || TtsMissingPanel == null || TtsHint == null) return;
+
+        var code = CurrentSelectedTtsLangCode();
+        _selectedTtsLangCode = code;
+
+        var prevSup = _suppressDirty;
+        _suppressDirty = true;
+        try
+        {
+            if (_systemVoices == null)
+            {
+                TtsVoiceBox.ItemsSource = Array.Empty<string>();
+                TtsVoiceBox.IsEnabled = false;
+                if (TtsPreviewButton != null) TtsPreviewButton.IsEnabled = false;
+                TtsMissingPanel.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var matching = _systemVoices
+                .Where(v => v.Language.StartsWith(code, StringComparison.OrdinalIgnoreCase))
+                .Select(v => v.Name)
+                .ToList();
+
+            TtsVoiceBox.ItemsSource = matching;
+            if (matching.Count == 0)
+            {
+                TtsVoiceBox.SelectedIndex = -1;
+                TtsVoiceBox.IsEnabled = false;
+                if (TtsPreviewButton != null) TtsPreviewButton.IsEnabled = false;
+                var spec = SupportedTtsLanguages.FirstOrDefault(s => string.Equals(s.Code, code, StringComparison.OrdinalIgnoreCase));
+                var langDisp = I18n.LangDisplayName(!string.IsNullOrEmpty(spec.CanonicalLang) ? spec.CanonicalLang : code);
+                TtsHint.Text = I18n.Format("Str_P5TtsNoLangFmt", langDisp);
+                TtsMissingPanel.Visibility = Visibility.Visible;
+                return;
+            }
+
+            TtsVoiceBox.IsEnabled = true;
+            if (TtsPreviewButton != null) TtsPreviewButton.IsEnabled = true;
+            TtsMissingPanel.Visibility = Visibility.Collapsed;
+
+            _ttsVoicesWorking.TryGetValue(code, out var savedVoice);
+            var matched = !string.IsNullOrWhiteSpace(savedVoice)
+                ? matching.FirstOrDefault(n => string.Equals(n, savedVoice, StringComparison.OrdinalIgnoreCase))
+                : null;
+            TtsVoiceBox.SelectedItem = matched ?? matching[0];
+        }
+        finally
+        {
+            _suppressDirty = prevSup;
+        }
+    }
+
+    private void OnTtsLangChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        _selectedTtsLangCode = CurrentSelectedTtsLangCode();
+        RefreshTtsVoicesForSelectedLang();
+    }
+
+    private void OnTtsVoiceChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty) return;
+        var code = CurrentSelectedTtsLangCode();
+        if (TtsVoiceBox.SelectedItem is string voice && !string.IsNullOrWhiteSpace(voice))
+            _ttsVoicesWorking[code] = voice;
+    }
+
+    private async void OnTtsPreviewClick(object sender, RoutedEventArgs e)
+    {
+        var code = CurrentSelectedTtsLangCode();
+        var voice = TtsVoiceBox.SelectedItem as string;
+        if (string.IsNullOrWhiteSpace(voice)) return;
+
+        try
+        {
+            var previewCfg = new AppConfig
+            {
+                TtsRatePercent = (int)Math.Round(TtsRateSlider.Value),
+                TtsVoicesByLang = new Dictionary<string, string>(_ttsVoicesWorking, StringComparer.OrdinalIgnoreCase),
+            };
+            previewCfg.SetTtsVoice(code, voice);
+            previewCfg.SyncTtsVoices();
+
+            var speech = _previewSpeech ??= new SpeechService();
+            speech.SpeakFailed -= OnPreviewSpeakFailed;
+            speech.SpeakFailed += OnPreviewSpeakFailed;
+            await speech.SpeakAsync(SpeechService.SampleTextForLanguage(code), code, previewCfg);
+        }
+        catch (Exception ex)
+        {
+            OnPreviewSpeakFailed(ex.Message);
+        }
+    }
+
+    private void OnPreviewSpeakFailed(string msg)
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            SaveHint.Text = msg;
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+        }));
+    }
+
+    private void OnOpenWinSpeechClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:speech") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private void OnHyperlinkNavigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch { }
+        e.Handled = true;
     }
 
     // ---------- 多套接口配置（可视化列表 + 草稿新建，不保存不落盘） ----------
@@ -1338,9 +2011,13 @@ public partial class SettingsWindow : Window
         finally { _suppressDirty = false; }
 
         _config.Save();
-        NotifyMainReload();
+        if (_snapshot != null) _snapshot = _config.Clone();
+        if (_childMode)
+            NotifyMainReload();
+        else if (_engine.IsRunning)
+            _engine.Unload();
         RefreshProfileList(p.Name);
-        RefreshModels();
+        RefreshAllModelLists();
 
         SetDirty(false);
         SaveHint.Text = I18n.Format("Str_MsgSwitchedApi", p.Name);
@@ -1481,7 +2158,11 @@ public partial class SettingsWindow : Window
         AddHandler(System.Windows.Controls.Primitives.Selector.SelectionChangedEvent,
             new SelectionChangedEventHandler((_, e) =>
             {
-                if (e.OriginalSource is ComboBox cb && !ReferenceEquals(cb, ModelSortBox) && !ReferenceEquals(cb, OcrModelSortBox))
+                if (e.OriginalSource is ComboBox cb
+                    && !ReferenceEquals(cb, ModelSortBox)
+                    && !ReferenceEquals(cb, VisionModelSortBox)
+                    && !ReferenceEquals(cb, OcrModelSortBox)
+                    && !ReferenceEquals(cb, TtsLangBox))
                     SetDirty(true);
             }), true);
 
@@ -1630,35 +2311,13 @@ public partial class SettingsWindow : Window
             ApplyApiTypeLayout();
         }
 
-        // 语音朗读
+        // 语音朗读（系统语音包延迟异步加载，避免阻塞设置页首帧弹出）
         TtsEnabledBox.IsChecked = _config.TtsEnabled;
-
-        var voices = SpeechService.GetSystemVoices();
-        var zhVoiceNames = voices.Where(v => v.Language.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
-                                 .Select(v => v.Name).ToList();
-        var enVoiceNames = voices.Where(v => v.Language.StartsWith("en", StringComparison.OrdinalIgnoreCase))
-                                 .Select(v => v.Name).ToList();
-
-        TtsVoiceZhBox.ItemsSource = zhVoiceNames;
-        TtsVoiceZhBox.SelectedItem = zhVoiceNames.FirstOrDefault(n => n == _config.TtsVoiceZh)
-                                     ?? zhVoiceNames.FirstOrDefault();
-
-        TtsVoiceEnBox.ItemsSource = enVoiceNames;
-        TtsVoiceEnBox.SelectedItem = enVoiceNames.FirstOrDefault(n => n == _config.TtsVoiceEn)
-                                     ?? enVoiceNames.FirstOrDefault();
-
-        if (zhVoiceNames.Count == 0)
-        {
-            TtsHint.Text = I18n.T("Str_P5TtsNoZh");
-            TtsHint.Visibility = Visibility.Visible;
-            TtsVoiceZhBox.IsEnabled = false;
-        }
-        else
-        {
-            TtsHint.Text = "";
-            TtsHint.Visibility = Visibility.Collapsed;
-            TtsVoiceZhBox.IsEnabled = true;
-        }
+        _config.SyncTtsVoices();
+        _ttsVoicesWorking = new Dictionary<string, string>(_config.TtsVoicesByLang, StringComparer.OrdinalIgnoreCase);
+        _selectedTtsLangCode = null;
+        RefreshTtsLanguageOptions();
+        RefreshTtsVoicesForSelectedLang();
 
         TtsRateSlider.Value = Math.Clamp(_config.TtsRatePercent, -50, 100);
         UpdateTtsRateLabel();
@@ -1685,6 +2344,7 @@ public partial class SettingsWindow : Window
         HotkeyBox.Text = _config.Hotkey;
         OcrHotkeyBox.Text = _config.OcrHotkey;
         ReplaceHotkeyBox.Text = string.IsNullOrWhiteSpace(_config.ReplaceHotkey) ? "Alt+R" : _config.ReplaceHotkey;
+        ValidateAndRenderHotkeyHints();
         DoubleCtrlCBox.IsChecked = _config.DoubleCtrlCEnabled;
         SmartJoinLinesBox.IsChecked = _config.SmartJoinLines;
         WordDictBox.IsChecked = _config.WordDictEnabled;
@@ -1701,21 +2361,30 @@ public partial class SettingsWindow : Window
         var langIdx = Array.IndexOf(Languages, _config.TargetLanguage);
         LanguageBox.SelectedIndex = langIdx >= 0 ? langIdx : 0;
 
+        var secTarget = _config.SecondaryTargetLanguage?.Trim() ?? "";
+        var secIdx = !string.IsNullOrEmpty(secTarget)
+                     && !string.Equals(secTarget, _config.TargetLanguage, StringComparison.Ordinal)
+            ? Array.IndexOf(Languages, secTarget)
+            : -1;
+        SecondaryTargetBox.SelectedIndex = secIdx >= 0 ? secIdx + 1 : 0;
+        UpdateSecondaryTargetHint(Languages[Math.Max(langIdx, 0)], secIdx >= 0 ? Languages[secIdx] : "", sameConflict: false);
+
         var idx = Array.FindIndex(GrabModes, g => g.Value == _config.GrabMode);
         GrabModeBox.SelectedIndex = idx >= 0 ? idx : 0;
-
-        AutoDirectionBox.IsChecked = _config.AutoDirection;
 
         GpuRadio.IsChecked = _config.UseGpu;
         CpuRadio.IsChecked = !_config.UseGpu;
 
         AutoStartBox.IsChecked = AutoStartService.IsEnabled();
         PrewarmModelBox.IsChecked = _config.PrewarmModel;
+        WorkModeVisionRadio.IsChecked = _config.IsVisionWorkMode;
+        WorkModeTextOcrRadio.IsChecked = !_config.IsVisionWorkMode;
         EngineVariantBox.SelectedIndex = string.Equals(_config.EngineVariant, "cpu", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         ApplyEngineVariantState();
 
-        // 翻译模型卸载策略
+        // 独立卸载策略（文本+OCR vs 视觉一体）
         TranslateUnloadBox.SelectedIndex = ResolveTranslateUnloadIndex(_config.UnloadPolicy, _config.UnloadMinutes);
+        VisionUnloadBox.SelectedIndex = ResolveTranslateUnloadIndex(_config.VisionUnloadPolicy, _config.VisionUnloadMinutes);
 
         // 离线 OCR 设置
         var ocrModeIdx = Array.FindIndex(OcrModes, m => string.Equals(m.Value, _config.OcrEngineMode, StringComparison.OrdinalIgnoreCase));
@@ -1725,35 +2394,38 @@ public partial class SettingsWindow : Window
         OcrIdleSecondsBox.SelectedIndex = idleIdx >= 0 ? idleIdx : 4; // 默认 30 秒
 
         OcrUseClsBox.IsChecked = _config.OcrUseCls;
-        UpdatePrewarmPolicyState();
+        UpdateWorkModeAndPolicyState();
 
-        // 模型列表与 OCR 模型列表排序方式
+        // 三类模型列表排序方式
         var sortIdx = Array.FindIndex(ModelSortOptions, o => string.Equals(o.Key, _config.ModelSortOrder, StringComparison.OrdinalIgnoreCase));
         ModelSortBox.SelectedIndex = sortIdx >= 0 ? sortIdx : 0;
+
+        var visionSortIdx = Array.FindIndex(ModelSortOptions, o => string.Equals(o.Key, _config.VisionModelSortOrder, StringComparison.OrdinalIgnoreCase));
+        VisionModelSortBox.SelectedIndex = visionSortIdx >= 0 ? visionSortIdx : 0;
 
         var ocrSortIdx = Array.FindIndex(ModelSortOptions, o => string.Equals(o.Key, _config.OcrModelSortOrder, StringComparison.OrdinalIgnoreCase));
         OcrModelSortBox.SelectedIndex = ocrSortIdx >= 0 ? ocrSortIdx : 0;
 
         OpacitySlider.Value = Math.Clamp(_config.PopupOpacity, 0.3, 1.0);
-        OpacityLabel.Text = $"{OpacitySlider.Value * 100:F0}%";
+        OpacityLabel.Text = FormatSliderWithDefault($"{OpacitySlider.Value * 100:F0}%", "100%");
 
         var fontScale = Math.Clamp(_config.UiFontScale <= 0 ? 1.0 : _config.UiFontScale, 0.85, 1.35);
         FontScaleSlider.Value = fontScale;
-        FontScaleLabel.Text = $"{fontScale * 100:F0}%";
+        FontScaleLabel.Text = FormatSliderWithDefault($"{fontScale * 100:F0}%", "100%");
         ThemeManager.ApplyFontScale(Resources, fontScale);
         ApplySixItemDropdownHeights(fontScale);
 
         var popW = _config.PopupWidth < 460 ? 580 : Math.Clamp(_config.PopupWidth, 460, 840);
         PopupWidthSlider.Value = popW;
-        PopupWidthLabel.Text = $"{popW:F0} px";
+        PopupWidthLabel.Text = FormatSliderWithDefault($"{popW:F0} px", "580 px");
 
-        var srcH = _config.PopupSourceMaxHeight <= 0 ? 96 : Math.Clamp(_config.PopupSourceMaxHeight, 60, 240);
+        var srcH = _config.PopupSourceMaxHeight <= 0 ? 96 : Math.Clamp(_config.PopupSourceMaxHeight, 60, 420);
         PopupSourceHeightSlider.Value = srcH;
-        PopupSourceHeightLabel.Text = $"{srcH:F0} px";
+        PopupSourceHeightLabel.Text = FormatSliderWithDefault($"{srcH:F0} px", "96 px");
 
         var resH = _config.PopupResultMaxHeight <= 0 ? 400 : Math.Clamp(_config.PopupResultMaxHeight, 220, 680);
         PopupResultHeightSlider.Value = resH;
-        PopupResultHeightLabel.Text = $"{resH:F0} px";
+        PopupResultHeightLabel.Text = FormatSliderWithDefault($"{resH:F0} px", "400 px");
 
         IconStyleBox.SelectedIndex = Math.Clamp(_config.TrayIconStyle - 1, 0, 3);
         ApplyBrandIcon(_config.TrayIconStyle);
@@ -1851,10 +2523,12 @@ public partial class SettingsWindow : Window
             finally { _suppressDirty = prev; }
         }
 
+        var activeModelsDir = _config.IsVisionWorkMode ? _engine.VisionModelsDir : _engine.TextModelsDir;
+
         // 纯 CPU 精简版：引擎目录里本来就没有 GPU 后端，不是"检测不到显卡"
         if (!_gpuOk && !EngineManager.HasGpuBackend(_engine.EngineDir))
         {
-            EngineStatus.Text = I18n.Format("Str_EngineReadyCpuOnly", _engine.ModelsDir);
+            EngineStatus.Text = I18n.Format("Str_EngineReadyCpuOnly", activeModelsDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.SeaGreen;
             return;
         }
@@ -1864,12 +2538,12 @@ public partial class SettingsWindow : Window
             var gpuLabel = string.IsNullOrWhiteSpace(deviceName)
                 ? $"{backend} GPU"
                 : $"{backend} GPU: {deviceName}";
-            EngineStatus.Text = I18n.Format("Str_EngineReadyGpu", gpuLabel, _engine.ModelsDir);
+            EngineStatus.Text = I18n.Format("Str_EngineReadyGpu", gpuLabel, activeModelsDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.SeaGreen;
         }
         else
         {
-            EngineStatus.Text = I18n.Format("Str_EngineFallbackCpu", backend, _engine.ModelsDir);
+            EngineStatus.Text = I18n.Format("Str_EngineFallbackCpu", backend, activeModelsDir);
             EngineStatus.Foreground = System.Windows.Media.Brushes.DarkOrange;
         }
     }
@@ -1919,6 +2593,19 @@ public partial class SettingsWindow : Window
         RefreshModels();
     }
 
+    private void OnVisionModelSortChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _suppressDirty || VisionModelSortBox.SelectedIndex < 0 || VisionModelSortBox.SelectedIndex >= ModelSortOptions.Length) return;
+        var key = ModelSortOptions[VisionModelSortBox.SelectedIndex].Key;
+        if (string.Equals(_config.VisionModelSortOrder, key, StringComparison.OrdinalIgnoreCase)) return;
+
+        _config.VisionModelSortOrder = key;
+        if (_snapshot != null) _snapshot.VisionModelSortOrder = key;
+        AppConfig.Update(c => c.VisionModelSortOrder = key);
+        NotifyMainReload();
+        RefreshVisionModels();
+    }
+
     private void OnOcrModelSortChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!IsLoaded || _suppressDirty || OcrModelSortBox.SelectedIndex < 0 || OcrModelSortBox.SelectedIndex >= ModelSortOptions.Length) return;
@@ -1936,29 +2623,23 @@ public partial class SettingsWindow : Window
     {
         var current = highlight ?? _config.SelectedModel;
         var models = SortModelItems(
-            _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels),
+            _engine.ScanTextModels(_config.CustomModelPaths, _config.HiddenTextModels),
             _config.ModelSortOrder,
             m => m.SizeBytes,
             m => m.DisplayName).ToList();
-        var isLocal = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
+        var isLocalText = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase) && !_config.IsVisionWorkMode;
 
         _rows.Clear();
         foreach (var m in models)
         {
             var isCurrent = string.Equals(m.DisplayName, current, StringComparison.OrdinalIgnoreCase);
-            var isActive = isLocal && isCurrent;
+            var isActive = isLocalText && isCurrent;
 
             var badge = isActive ? I18n.T("Str_BadgeInUse") : "";
-
-            var visionTag = m.HasVision
-                ? " · " + I18n.Format("Str_ModelVisionTagFmt", m.MmprojFileName)
-                : "";
-
             var note = (m.DisplayName.Contains("2Bit", StringComparison.OrdinalIgnoreCase)
                         || m.DisplayName.Contains("1.25", StringComparison.OrdinalIgnoreCase))
                 ? I18n.T("Str_ModelNoteTencent")
                 : "";
-
             var loc = m.IsCustomPath
                 ? I18n.Format("Str_ModelExternalTag", Path.GetDirectoryName(m.FilePath) ?? "")
                 : "";
@@ -1966,16 +2647,16 @@ public partial class SettingsWindow : Window
             _rows.Add(new ModelRow
             {
                 DisplayName = m.DisplayName,
-                Subtitle = $"{m.SizeText} · {m.Quant}{visionTag}{loc}{note}",
+                Subtitle = $"{m.SizeText} · {m.Quant}{loc}{note}",
                 Badge = badge,
                 BadgeVisibility = isActive ? Visibility.Visible : Visibility.Collapsed,
-                RemoveVisibility = m.IsCustomPath ? Visibility.Visible : Visibility.Collapsed,
+                RemoveVisibility = Visibility.Visible,
                 UseVisibility = Visibility.Visible,
                 UseText = isActive ? I18n.T("Str_BtnInUse") : I18n.T("Str_BtnUse"),
                 UseEnabled = !isActive,
                 IsCustomPath = m.IsCustomPath,
                 FilePath = m.FilePath,
-                MmprojPath = m.MmprojPath ?? "",
+                MmprojPath = "",
             });
         }
 
@@ -1985,17 +2666,83 @@ public partial class SettingsWindow : Window
             {
                 DisplayName = I18n.T("Str_ModelEmptyTitle"),
                 Subtitle = I18n.T("Str_ModelEmptySub"),
+                RemoveVisibility = Visibility.Collapsed,
                 UseVisibility = Visibility.Collapsed,
             });
         }
+    }
 
-        UpdateOcrAvailabilityState();
+    private void RefreshVisionModels(string? highlight = null)
+    {
+        if (VisionModelList == null) return;
+        var current = highlight ?? _config.SelectedVisionModel;
+        var models = SortModelItems(
+            _engine.ScanVisionModels(_config.CustomVisionModels, _config.HiddenVisionModels),
+            _config.VisionModelSortOrder,
+            m => m.SizeBytes,
+            m => m.DisplayName).ToList();
+        var isLocalVision = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase) && _config.IsVisionWorkMode;
+
+        _visionRows.Clear();
+        foreach (var m in models)
+        {
+            var isCurrent = string.Equals(m.DisplayName, current, StringComparison.OrdinalIgnoreCase);
+            var isActive = isLocalVision && isCurrent;
+
+            var badge = isActive ? I18n.T("Str_BadgeInUse") : "";
+            var visionTag = " · " + I18n.Format("Str_ModelVisionTagFmt", m.MmprojFileName);
+            var loc = m.IsCustomPath
+                ? I18n.Format("Str_ModelExternalTag", Path.GetDirectoryName(m.FilePath) ?? "")
+                : "";
+
+            _visionRows.Add(new ModelRow
+            {
+                DisplayName = m.DisplayName,
+                Subtitle = $"{m.SizeText} · {m.Quant}{visionTag}{loc}",
+                Badge = badge,
+                BadgeVisibility = isActive ? Visibility.Visible : Visibility.Collapsed,
+                RemoveVisibility = Visibility.Visible,
+                UseVisibility = Visibility.Visible,
+                UseText = isActive ? I18n.T("Str_BtnInUse") : I18n.T("Str_BtnUse"),
+                UseEnabled = !isActive,
+                IsCustomPath = m.IsCustomPath,
+                FilePath = m.FilePath,
+                MmprojPath = m.MmprojPath ?? "",
+            });
+        }
+
+        if (_visionRows.Count == 0)
+        {
+            _visionRows.Add(new ModelRow
+            {
+                DisplayName = I18n.T("Str_VisionEmptyTitle"),
+                Subtitle = I18n.T("Str_VisionEmptySub"),
+                RemoveVisibility = Visibility.Collapsed,
+                UseVisibility = Visibility.Collapsed,
+            });
+        }
     }
 
     private void OnRefreshClick(object sender, RoutedEventArgs e)
     {
+        _config.HiddenTextModels.Clear();
+        AppConfig.Update(c => c.HiddenTextModels.Clear());
+        if (_snapshot != null) _snapshot.HiddenTextModels.Clear();
+        NotifyMainReload();
         RefreshModels();
-        SaveHint.Text = I18n.Format("Str_MsgModelsScannedFmt", _engine.ScanModels(_config.CustomModelPaths, _config.CustomVisionModels).Count);
+        SaveHint.Text = I18n.Format("Str_MsgModelsScannedFmt",
+            _engine.ScanTextModels(_config.CustomModelPaths, _config.HiddenTextModels).Count);
+    }
+
+    private void OnRefreshVisionClick(object sender, RoutedEventArgs e)
+    {
+        _config.HiddenVisionModels.Clear();
+        AppConfig.Update(c => c.HiddenVisionModels.Clear());
+        if (_snapshot != null) _snapshot.HiddenVisionModels.Clear();
+        NotifyMainReload();
+        RefreshVisionModels();
+        SaveHint.Text = I18n.Format("Str_MsgVisionScannedFmt",
+            _engine.ScanVisionModels(_config.CustomVisionModels, _config.HiddenVisionModels).Count);
     }
 
     private void OnAddModelMenuClick(object sender, RoutedEventArgs e)
@@ -2088,16 +2835,18 @@ public partial class SettingsWindow : Window
         if (existingIdx >= 0) _config.CustomVisionModels[existingIdx] = entry;
         else _config.CustomVisionModels.Add(entry);
 
-        // 若同一主模型曾在纯文本列表里，移除重复项以免列表中重复显示
+        // 若新增的视觉模型原先位于纯文本列表或隐藏列表，一并清理
+        _config.HiddenVisionModels.RemoveAll(h => string.Equals(h, display, StringComparison.OrdinalIgnoreCase));
         _config.CustomModelPaths.RemoveAll(p => string.Equals(Path.GetFullPath(p), mainPath, StringComparison.OrdinalIgnoreCase));
 
         AppConfig.Update(c =>
         {
             c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
             c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
+            c.HiddenVisionModels = new List<string>(_config.HiddenVisionModels);
         });
         NotifyMainReload();
-        RefreshModels();
+        RefreshAllModelLists();
         _snapshot = _config.Clone();
 
         SaveHint.Text = I18n.Format("Str_MsgVlmAddedPairFmt", display, Path.GetFileName(mmprojPath));
@@ -2118,7 +2867,7 @@ public partial class SettingsWindow : Window
 
         var added = 0;
         string? lastErr = null;
-        var modelsDirFull = Path.GetFullPath(_engine.ModelsDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var modelsDirFull = Path.GetFullPath(_engine.TextModelsDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
         foreach (var raw in dlg.FileNames)
         {
@@ -2135,9 +2884,10 @@ public partial class SettingsWindow : Window
                 continue;
             }
 
-            // 已经在默认 models 目录下的无需重复添加
             if (full.StartsWith(modelsDirFull, StringComparison.OrdinalIgnoreCase))
             {
+                var name = Path.GetFileNameWithoutExtension(full);
+                _config.HiddenTextModels.RemoveAll(h => string.Equals(h, name, StringComparison.OrdinalIgnoreCase));
                 added++;
                 continue;
             }
@@ -2151,7 +2901,11 @@ public partial class SettingsWindow : Window
 
         if (added > 0)
         {
-            AppConfig.Update(c => c.CustomModelPaths = new List<string>(_config.CustomModelPaths));
+            AppConfig.Update(c =>
+            {
+                c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
+                c.HiddenTextModels = new List<string>(_config.HiddenTextModels);
+            });
             NotifyMainReload();
             RefreshModels();
             _snapshot = _config.Clone();
@@ -2180,7 +2934,7 @@ public partial class SettingsWindow : Window
         SaveHint.Text = I18n.T("Str_MsgScanningModels");
         try
         {
-            var modelsDir = _engine.ModelsDir;
+            var modelsDir = _engine.TextModelsDir;
             var existing = _config.CustomModelPaths
                 .Concat(_config.CustomVisionModels.Select(v => v.ModelPath))
                 .ToList();
@@ -2193,18 +2947,22 @@ public partial class SettingsWindow : Window
                 return;
             }
 
+            var visionDirFull = Path.GetFullPath(_engine.VisionModelsDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             foreach (var p in found)
             {
                 var full = Path.GetFullPath(p);
+                if (full.StartsWith(visionDirFull, StringComparison.OrdinalIgnoreCase)) continue;
+
                 var mmCandidates = EngineManager.FindMmprojCandidates(Path.GetDirectoryName(full) ?? "");
-                if (mmCandidates.Count == 1)
+                var matchedMm = EngineManager.FindBestMatchingMmproj(full, mmCandidates, allowSinglePairFallback: mmCandidates.Count == 1);
+                if (matchedMm != null)
                 {
                     if (!_config.CustomVisionModels.Any(x => string.Equals(Path.GetFullPath(x.ModelPath), full, StringComparison.OrdinalIgnoreCase)))
                     {
                         _config.CustomVisionModels.Add(new VisionModelEntry
                         {
                             ModelPath = full,
-                            MmprojPath = mmCandidates[0],
+                            MmprojPath = matchedMm,
                             DisplayName = Path.GetFileNameWithoutExtension(full),
                         });
                     }
@@ -2221,7 +2979,7 @@ public partial class SettingsWindow : Window
                 c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
             });
             NotifyMainReload();
-            RefreshModels();
+            RefreshAllModelLists();
             _snapshot = _config.Clone();
 
             SaveHint.Text = I18n.Format("Str_MsgScanModelsOkFmt", found.Count);
@@ -2238,35 +2996,79 @@ public partial class SettingsWindow : Window
         }
     }
 
-    /// <summary>仅从自定义列表中移除外部模型记录，不删除硬盘上的模型文件。</summary>
-    private void OnRemoveCustomModelClick(object sender, RoutedEventArgs e)
+    /// <summary>从纯文本列表移除模型：外部模型彻底删除记录，目录内模型仅隐藏（不删文件），点「刷新」后恢复。</summary>
+    private void OnRemoveTextModelClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button btn || btn.Tag is not ModelRow row || !row.IsCustomPath) return;
+        if (sender is not Button btn || btn.Tag is not ModelRow row || string.IsNullOrEmpty(row.FilePath)) return;
 
-        var removed = _config.CustomModelPaths.RemoveAll(p =>
-            string.Equals(Path.GetFullPath(p), Path.GetFullPath(row.FilePath), StringComparison.OrdinalIgnoreCase));
-        removed += _config.CustomVisionModels.RemoveAll(v =>
-            string.Equals(Path.GetFullPath(v.ModelPath), Path.GetFullPath(row.FilePath), StringComparison.OrdinalIgnoreCase));
-        if (removed > 0)
+        if (row.IsCustomPath)
         {
-            AppConfig.Update(c =>
-            {
-                c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
-                c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
-            });
-            NotifyMainReload();
-            RefreshModels();
-            _snapshot = _config.Clone();
-            SaveHint.Text = I18n.Format("Str_MsgRemovedModelFmt", row.DisplayName);
+            var removed = _config.CustomModelPaths.RemoveAll(p =>
+                string.Equals(Path.GetFullPath(p), Path.GetFullPath(row.FilePath), StringComparison.OrdinalIgnoreCase));
+            if (removed == 0) return;
         }
+        else if (!_config.HiddenTextModels.Contains(row.DisplayName, StringComparer.OrdinalIgnoreCase))
+        {
+            _config.HiddenTextModels.Add(row.DisplayName);
+        }
+
+        AppConfig.Update(c =>
+        {
+            c.CustomModelPaths = new List<string>(_config.CustomModelPaths);
+            c.HiddenTextModels = new List<string>(_config.HiddenTextModels);
+        });
+        NotifyMainReload();
+        RefreshModels();
+        _snapshot = _config.Clone();
+        SaveHint.Text = I18n.Format("Str_MsgRemovedModelFmt", row.DisplayName);
+    }
+
+    /// <summary>从视觉模型列表移除：外部配对彻底删除记录，目录内模型仅隐藏（不删文件），点「刷新」后恢复。</summary>
+    private void OnRemoveVisionModelClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not ModelRow row || string.IsNullOrEmpty(row.FilePath)) return;
+
+        if (row.IsCustomPath)
+        {
+            var removed = _config.CustomVisionModels.RemoveAll(v =>
+                string.Equals(Path.GetFullPath(v.ModelPath), Path.GetFullPath(row.FilePath), StringComparison.OrdinalIgnoreCase));
+            if (removed == 0) return;
+        }
+        else if (!_config.HiddenVisionModels.Contains(row.DisplayName, StringComparer.OrdinalIgnoreCase))
+        {
+            _config.HiddenVisionModels.Add(row.DisplayName);
+        }
+
+        AppConfig.Update(c =>
+        {
+            c.CustomVisionModels = _config.CustomVisionModels.Select(v => v.Clone()).ToList();
+            c.HiddenVisionModels = new List<string>(_config.HiddenVisionModels);
+        });
+        NotifyMainReload();
+        RefreshVisionModels();
+        _snapshot = _config.Clone();
+        SaveHint.Text = I18n.Format("Str_MsgRemovedModelFmt", row.DisplayName);
     }
 
     private void OnOpenModelsFolder(object sender, RoutedEventArgs e)
     {
         try
         {
-            Directory.CreateDirectory(_engine.ModelsDir);
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_engine.ModelsDir}\"") { UseShellExecute = true });
+            Directory.CreateDirectory(_engine.TextModelsDir);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_engine.TextModelsDir}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SaveHint.Text = I18n.Format("Str_MsgOpenDirFailFmt", ex.Message);
+        }
+    }
+
+    private void OnOpenVisionModelsFolder(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(_engine.VisionModelsDir);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_engine.VisionModelsDir}\"") { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -2285,7 +3087,10 @@ public partial class SettingsWindow : Window
         {
             _config.SelectedModel = row.DisplayName;
             _config.Engine = "local";
+            _config.LocalWorkMode = "text_ocr";
             LocalRadio.IsChecked = true;
+            WorkModeTextOcrRadio.IsChecked = true;
+            UpdateWorkModeAndPolicyState();
         }
         finally
         {
@@ -2296,11 +3101,13 @@ public partial class SettingsWindow : Window
         {
             c.SelectedModel = row.DisplayName;
             c.Engine = "local";
+            c.LocalWorkMode = "text_ocr";
         });
         if (_snapshot != null)
         {
             _snapshot.SelectedModel = row.DisplayName;
             _snapshot.Engine = "local";
+            _snapshot.LocalWorkMode = "text_ocr";
         }
 
         if (_childMode)
@@ -2309,7 +3116,63 @@ public partial class SettingsWindow : Window
         }
         else
         {
-            if (row.IsVision) _ = OfflineOcrClient.ShutdownWorkerAsync();
+            if (_engine.IsRunning
+                && (!string.Equals(_engine.LoadedModelPath ?? "", row.FilePath, StringComparison.OrdinalIgnoreCase)
+                    || !string.IsNullOrWhiteSpace(_engine.LoadedMmprojPath)))
+            {
+                _engine.Unload();
+            }
+        }
+
+        RefreshModels();
+        if (!string.Equals(SaveHint.Text, "", StringComparison.Ordinal) || _profileRows.Any(p => !p.UseEnabled))
+            RefreshProfileList(_editingProfileName);
+        SaveHint.Text = I18n.Format("Str_MsgModelSwitchedFmt", row.DisplayName);
+        SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
+            System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
+    }
+
+    private void OnUseVisionModelClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not ModelRow row) return;
+        if (string.IsNullOrEmpty(row.FilePath)) return;
+
+        var prevSuppress = _suppressDirty;
+        _suppressDirty = true;
+        try
+        {
+            _config.SelectedVisionModel = row.DisplayName;
+            _config.Engine = "local";
+            _config.LocalWorkMode = "vision";
+            LocalRadio.IsChecked = true;
+            WorkModeVisionRadio.IsChecked = true;
+            UpdateWorkModeAndPolicyState();
+        }
+        finally
+        {
+            _suppressDirty = prevSuppress;
+        }
+
+        AppConfig.Update(c =>
+        {
+            c.SelectedVisionModel = row.DisplayName;
+            c.Engine = "local";
+            c.LocalWorkMode = "vision";
+        });
+        if (_snapshot != null)
+        {
+            _snapshot.SelectedVisionModel = row.DisplayName;
+            _snapshot.Engine = "local";
+            _snapshot.LocalWorkMode = "vision";
+        }
+
+        if (_childMode)
+        {
+            NotifyMainReload();
+        }
+        else
+        {
+            _ = OfflineOcrClient.ShutdownWorkerAsync();
             if (_engine.IsRunning
                 && (!string.Equals(_engine.LoadedModelPath ?? "", row.FilePath, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(_engine.LoadedMmprojPath ?? "", row.MmprojPath ?? "", StringComparison.OrdinalIgnoreCase)))
@@ -2318,8 +3181,9 @@ public partial class SettingsWindow : Window
             }
         }
 
-        RefreshModels(row.DisplayName);
-        RefreshProfileList(_editingProfileName);
+        RefreshVisionModels();
+        if (_profileRows.Any(p => !p.UseEnabled))
+            RefreshProfileList(_editingProfileName);
         SaveHint.Text = I18n.Format("Str_MsgModelSwitchedFmt", row.DisplayName);
         SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
             System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
@@ -2329,14 +3193,14 @@ public partial class SettingsWindow : Window
     {
         if (!IsLoaded || _suppressDirty) return;
         _config.Engine = ApiRadio.IsChecked == true ? "api" : "local";
-        RefreshModels();
+        RefreshAllModelLists();
         RefreshProfileList(_editingProfileName);
     }
 
     private void OnOpacityChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (OpacityLabel != null)
-            OpacityLabel.Text = $"{e.NewValue * 100:F0}%";
+            OpacityLabel.Text = FormatSliderWithDefault($"{e.NewValue * 100:F0}%", "100%");
         if (IsLoaded && !_suppressDirty)
             BroadcastThemePreview(SelectedThemeValue(), e.NewValue);
     }
@@ -2361,10 +3225,12 @@ public partial class SettingsWindow : Window
         var dropHeight = Math.Round(6.0 * (16.7 * fontScale + 16.0) + 10.0);
         if (UiLanguageBox != null) UiLanguageBox.MaxDropDownHeight = dropHeight;
         if (LanguageBox != null) LanguageBox.MaxDropDownHeight = dropHeight;
+        if (SecondaryTargetBox != null) SecondaryTargetBox.MaxDropDownHeight = dropHeight;
         if (TranslateUnloadBox != null) TranslateUnloadBox.MaxDropDownHeight = dropHeight;
+        if (VisionUnloadBox != null) VisionUnloadBox.MaxDropDownHeight = dropHeight;
         if (OcrIdleSecondsBox != null) OcrIdleSecondsBox.MaxDropDownHeight = dropHeight;
-        if (TtsVoiceZhBox != null) TtsVoiceZhBox.MaxDropDownHeight = dropHeight;
-        if (TtsVoiceEnBox != null) TtsVoiceEnBox.MaxDropDownHeight = dropHeight;
+        if (TtsLangBox != null) TtsLangBox.MaxDropDownHeight = dropHeight;
+        if (TtsVoiceBox != null) TtsVoiceBox.MaxDropDownHeight = dropHeight;
     }
 
     private void RefreshOcrModels(string? highlight = null)
@@ -2374,7 +3240,7 @@ public partial class SettingsWindow : Window
         var baseDir = _engine.BaseDir;
         var workerReady = OfflineOcrClient.IsWorkerInstalled(baseDir);
         var list = SortModelItems(
-            OfflineOcrClient.ScanOcrModels(baseDir, _config.CustomOcrModelDirs),
+            OfflineOcrClient.ScanOcrModels(baseDir, _config.CustomOcrModelDirs, _config.HiddenOcrModels),
             _config.OcrModelSortOrder,
             m => m.TotalBytes,
             m => m.DisplayName).ToList();
@@ -2396,7 +3262,7 @@ public partial class SettingsWindow : Window
                 Subtitle = $"{m.SizeText} · {clsTag}{extTag}",
                 Badge = isCurrent ? I18n.T("Str_BadgeInUse") : "",
                 BadgeVisibility = isCurrent ? Visibility.Visible : Visibility.Collapsed,
-                RemoveVisibility = m.IsExternal ? Visibility.Visible : Visibility.Collapsed,
+                RemoveVisibility = Visibility.Visible,
                 UseVisibility = Visibility.Visible,
                 UseText = isCurrent ? I18n.T("Str_BtnInUse") : I18n.T("Str_BtnUse"),
                 UseEnabled = !isCurrent,
@@ -2411,6 +3277,7 @@ public partial class SettingsWindow : Window
             {
                 DisplayName = I18n.T("Str_OcrEmptyTitle"),
                 Subtitle = I18n.T("Str_OcrEmptySub"),
+                RemoveVisibility = Visibility.Collapsed,
                 UseVisibility = Visibility.Collapsed,
             });
         }
@@ -2532,28 +3399,42 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void OnRemoveCustomOcrDirClick(object sender, RoutedEventArgs e)
+    private void OnRemoveOcrModelClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button btn || btn.Tag is not OcrModelRow row || !row.IsExternal) return;
+        if (sender is not Button btn || btn.Tag is not OcrModelRow row || string.IsNullOrEmpty(row.DirPath)) return;
 
-        var removed = _config.CustomOcrModelDirs.RemoveAll(d =>
-            string.Equals(Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar),
-                          Path.GetFullPath(row.DirPath).TrimEnd(Path.DirectorySeparatorChar),
-                          StringComparison.OrdinalIgnoreCase));
-        if (removed > 0)
+        if (row.IsExternal)
         {
-            AppConfig.Update(c => c.CustomOcrModelDirs = new List<string>(_config.CustomOcrModelDirs));
-            NotifyMainReload();
-            RefreshOcrModels();
-            _snapshot = _config.Clone();
-            SaveHint.Text = I18n.Format("Str_MsgRemovedOcrFmt", row.DisplayName);
+            var removed = _config.CustomOcrModelDirs.RemoveAll(d =>
+                string.Equals(Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar),
+                              Path.GetFullPath(row.DirPath).TrimEnd(Path.DirectorySeparatorChar),
+                              StringComparison.OrdinalIgnoreCase));
+            if (removed == 0) return;
         }
+        else if (!_config.HiddenOcrModels.Contains(row.DisplayName, StringComparer.OrdinalIgnoreCase))
+        {
+            _config.HiddenOcrModels.Add(row.DisplayName);
+        }
+
+        AppConfig.Update(c =>
+        {
+            c.CustomOcrModelDirs = new List<string>(_config.CustomOcrModelDirs);
+            c.HiddenOcrModels = new List<string>(_config.HiddenOcrModels);
+        });
+        NotifyMainReload();
+        RefreshOcrModels();
+        _snapshot = _config.Clone();
+        SaveHint.Text = I18n.Format("Str_MsgRemovedOcrFmt", row.DisplayName);
     }
 
     private void OnRefreshOcrClick(object sender, RoutedEventArgs e)
     {
+        _config.HiddenOcrModels.Clear();
+        AppConfig.Update(c => c.HiddenOcrModels.Clear());
+        if (_snapshot != null) _snapshot.HiddenOcrModels.Clear();
+        NotifyMainReload();
         RefreshOcrModels();
-        var count = OfflineOcrClient.ScanOcrModels(_engine.BaseDir, _config.CustomOcrModelDirs).Count;
+        var count = OfflineOcrClient.ScanOcrModels(_engine.BaseDir, _config.CustomOcrModelDirs, _config.HiddenOcrModels).Count;
         SaveHint.Text = I18n.Format("Str_MsgOcrScannedFmt", count);
     }
 
@@ -2575,7 +3456,7 @@ public partial class SettingsWindow : Window
     {
         var s = Math.Clamp(e.NewValue, 0.85, 1.35);
         if (FontScaleLabel != null)
-            FontScaleLabel.Text = $"{s * 100:F0}%";
+            FontScaleLabel.Text = FormatSliderWithDefault($"{s * 100:F0}%", "100%");
         if (IsLoaded && !_suppressDirty)
         {
             ThemeManager.ApplyFontScale(Resources, s);
@@ -2586,19 +3467,19 @@ public partial class SettingsWindow : Window
     private void OnPopupWidthChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (PopupWidthLabel != null)
-            PopupWidthLabel.Text = $"{e.NewValue:F0} px";
+            PopupWidthLabel.Text = FormatSliderWithDefault($"{e.NewValue:F0} px", "580 px");
     }
 
     private void OnPopupSourceHeightChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (PopupSourceHeightLabel != null)
-            PopupSourceHeightLabel.Text = $"{e.NewValue:F0} px";
+            PopupSourceHeightLabel.Text = FormatSliderWithDefault($"{e.NewValue:F0} px", "96 px");
     }
 
     private void OnPopupResultHeightChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (PopupResultHeightLabel != null)
-            PopupResultHeightLabel.Text = $"{e.NewValue:F0} px";
+            PopupResultHeightLabel.Text = FormatSliderWithDefault($"{e.NewValue:F0} px", "400 px");
     }
 
     private void OnHotkeyKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -2631,6 +3512,104 @@ public partial class SettingsWindow : Window
         parts.Add(key.ToString());
         box.Text = string.Join("+", parts);
         SaveHint.Text = "";
+        ValidateAndRenderHotkeyHints();
+    }
+
+    /// <summary>
+    /// 检测 3 组热键的格式、内部重复、常见冲突以及实时系统占用，把结果直接写到右侧单行提示，
+    /// 并返回是否允许保存（存在硬冲突返回 false）。
+    /// </summary>
+    private bool ValidateAndRenderHotkeyHints()
+    {
+        if (HotkeyHint == null || OcrHotkeyHint == null || ReplaceHotkeyHint == null)
+            return true;
+
+        var baseline = _snapshot ?? _config;
+        var heldBySelf = new HashSet<string>(
+            new[] { baseline.Hotkey, baseline.OcrHotkey, baseline.ReplaceHotkey }
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Select(s => s.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+
+        var slots = new[]
+        {
+            (Box: HotkeyBox, Hint: HotkeyHint, DefaultKey: "Str_P0HintHotkey"),
+            (Box: OcrHotkeyBox, Hint: OcrHotkeyHint, DefaultKey: "Str_P0HintOcr"),
+            (Box: ReplaceHotkeyBox, Hint: ReplaceHotkeyHint, DefaultKey: "Str_P0HintReplace"),
+        };
+
+        var values = slots.Select(s => s.Box.Text?.Trim() ?? "").ToArray();
+        var errBrush = new System.Windows.Media.SolidColorBrush(_theme.IsDark
+            ? System.Windows.Media.Color.FromRgb(0xF0, 0x71, 0x67)
+            : System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+        var warnBrush = new System.Windows.Media.SolidColorBrush(_theme.IsDark
+            ? System.Windows.Media.Color.FromRgb(0xF5, 0xA6, 0x23)
+            : System.Windows.Media.Color.FromRgb(0xB9, 0x6D, 0x00));
+        var okBrush = new System.Windows.Media.SolidColorBrush(_theme.IsDark
+            ? System.Windows.Media.Color.FromRgb(0x52, 0xC4, 0x80)
+            : System.Windows.Media.Color.FromRgb(0x2E, 0x8B, 0x57));
+        var mutedBrush = ThemeManager.Brush(_theme.TextMuted);
+
+        var allOk = true;
+        for (var i = 0; i < slots.Length; i++)
+        {
+            var spec = values[i];
+            var hint = slots[i].Hint;
+
+            if (!HotkeyManager.TryParse(spec, out _, out _, out var parseErr))
+            {
+                hint.Text = parseErr;
+                hint.Foreground = errBrush;
+                allOk = false;
+                continue;
+            }
+
+            var hasDup = false;
+            for (var j = 0; j < values.Length; j++)
+            {
+                if (i != j && string.Equals(spec, values[j], StringComparison.OrdinalIgnoreCase))
+                {
+                    hasDup = true;
+                    break;
+                }
+            }
+            if (hasDup)
+            {
+                hint.Text = I18n.T("Str_HotkeyDupConflict");
+                hint.Foreground = errBrush;
+                allOk = false;
+                continue;
+            }
+
+            if (!heldBySelf.Contains(spec) && !HotkeyManager.TryProbeSystemAvailable(spec, out _))
+            {
+                hint.Text = I18n.T("Str_HotkeySystemOccupied");
+                hint.Foreground = errBrush;
+                allOk = false;
+                continue;
+            }
+
+            var common = HotkeyManager.GetCommonConflictLabel(spec);
+            if (!string.IsNullOrEmpty(common))
+            {
+                hint.Text = I18n.Format("Str_HotkeyCommonWarnFmt", common);
+                hint.Foreground = warnBrush;
+                continue;
+            }
+
+            if (heldBySelf.Contains(spec))
+            {
+                hint.Text = I18n.T(slots[i].DefaultKey);
+                hint.Foreground = mutedBrush;
+            }
+            else
+            {
+                hint.Text = I18n.T("Str_HotkeyOk");
+                hint.Foreground = okBrush;
+            }
+        }
+
+        return allOk;
     }
 
     private void OnSaveClick(object sender, RoutedEventArgs e)
@@ -2705,7 +3684,18 @@ public partial class SettingsWindow : Window
             || string.Equals(hotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(ocrHotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase))
         {
+            ValidateAndRenderHotkeyHints();
             SaveHint.Text = I18n.T("Str_MsgDupHotkeys");
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
+            return;
+        }
+
+        if (!ValidateAndRenderHotkeyHints())
+        {
+            SaveHint.Text = I18n.T("Str_HotkeySaveBlocked");
+            SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0xC0, 0x39, 0x2B));
             return;
         }
 
@@ -2771,11 +3761,15 @@ public partial class SettingsWindow : Window
 
         var li = LanguageBox.SelectedIndex;
         _config.TargetLanguage = li >= 0 && li < Languages.Length ? Languages[li] : Languages[0];
-        _config.AutoDirection = AutoDirectionBox.IsChecked == true;
+        var secLang = CurrentSecondaryTargetLanguage();
+        _config.SecondaryTargetLanguage = string.Equals(secLang, _config.TargetLanguage, StringComparison.Ordinal)
+            ? ""
+            : secLang;
+        _config.AutoDirection = !string.IsNullOrWhiteSpace(_config.SecondaryTargetLanguage);
         _config.PopupOpacity = Math.Clamp(OpacitySlider.Value, 0.3, 1.0);
         _config.UiFontScale = Math.Round(Math.Clamp(FontScaleSlider.Value, 0.85, 1.35), 2);
         _config.PopupWidth = Math.Round(Math.Clamp(PopupWidthSlider.Value, 460, 840));
-        _config.PopupSourceMaxHeight = Math.Round(Math.Clamp(PopupSourceHeightSlider.Value, 60, 240));
+        _config.PopupSourceMaxHeight = Math.Round(Math.Clamp(PopupSourceHeightSlider.Value, 60, 420));
         _config.PopupResultMaxHeight = Math.Round(Math.Clamp(PopupResultHeightSlider.Value, 220, 680));
         _config.TrayIconStyle = IconStyleBox.SelectedIndex + 1;
         _config.PopupAutoClose = AutoClosePopupBox.IsChecked == true;
@@ -2796,8 +3790,8 @@ public partial class SettingsWindow : Window
         _config.ShowSettingsOnStartup = ShowSettingsOnStartupBox.IsChecked == true;
         _config.TtsRatePercent = (int)Math.Round(TtsRateSlider.Value);
 
-        if (TtsVoiceZhBox.SelectedItem is string zhVoice) _config.TtsVoiceZh = zhVoice;
-        if (TtsVoiceEnBox.SelectedItem is string enVoice) _config.TtsVoiceEn = enVoice;
+        _config.TtsVoicesByLang = new Dictionary<string, string>(_ttsVoicesWorking, StringComparer.OrdinalIgnoreCase);
+        _config.SyncTtsVoices();
 
         // 面板被隐藏时（只有一套引擎）不去动原有选择
         if (EngineVariantPanel.Visibility == Visibility.Visible)
@@ -2821,7 +3815,11 @@ public partial class SettingsWindow : Window
         var gi = GrabModeBox.SelectedIndex;
         _config.GrabMode = gi >= 0 && gi < GrabModes.Length ? GrabModes[gi].Value : "auto";
 
-        // 翻译模型卸载策略
+        // 本地翻译方式与独立卸载策略
+        var oldWorkMode = _config.LocalWorkMode;
+        _config.LocalWorkMode = WorkModeVisionRadio.IsChecked == true ? "vision" : "text_ocr";
+        var workModeChanged = !string.Equals(_config.LocalWorkMode, oldWorkMode, StringComparison.OrdinalIgnoreCase);
+
         var tui = TranslateUnloadBox.SelectedIndex;
         if (tui >= 0 && tui < TranslateUnloadOptions.Length)
         {
@@ -2833,6 +3831,23 @@ public partial class SettingsWindow : Window
         {
             _config.UnloadPolicy = "never";
         }
+
+        var vui = VisionUnloadBox.SelectedIndex;
+        if (vui >= 0 && vui < TranslateUnloadOptions.Length)
+        {
+            _config.VisionUnloadPolicy = TranslateUnloadOptions[vui].Policy;
+            if (TranslateUnloadOptions[vui].Minutes > 0)
+                _config.VisionUnloadMinutes = TranslateUnloadOptions[vui].Minutes;
+        }
+        else
+        {
+            _config.VisionUnloadPolicy = "never";
+        }
+
+        if (ModelSortBox.SelectedIndex >= 0 && ModelSortBox.SelectedIndex < ModelSortOptions.Length)
+            _config.ModelSortOrder = ModelSortOptions[ModelSortBox.SelectedIndex].Key;
+        if (VisionModelSortBox.SelectedIndex >= 0 && VisionModelSortBox.SelectedIndex < ModelSortOptions.Length)
+            _config.VisionModelSortOrder = ModelSortOptions[VisionModelSortBox.SelectedIndex].Key;
 
         // 免打扰与黑名单
         _config.DndFullscreenGame = DndGameBox.IsChecked == true;
@@ -2873,10 +3888,15 @@ public partial class SettingsWindow : Window
             QuickTrans.Views.PopupWindow.TimedCloseEnabled = _config.PopupTimedCloseEnabled;
             QuickTrans.Views.PopupWindow.TimedCloseSeconds = _config.PopupTimedCloseSeconds;
 
-            // 换了推理设备就先把当前模型卸掉，下次翻译会用新设备重新加载
-            if (deviceChanged && _engine.IsRunning) _engine.Unload();
+            // 换了推理设备、本地翻译方式或切到在线接口就先把当前模型卸掉，立刻释放显存/内存
+            if ((deviceChanged || workModeChanged || string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase))
+                && _engine.IsRunning)
+            {
+                _engine.Unload();
+            }
         }
 
+        RefreshAllModelLists();
         SetDirty(false);
         SaveHint.Text = I18n.T("Str_MsgSaved");
         SaveHint.Foreground = new System.Windows.Media.SolidColorBrush(
@@ -2884,6 +3904,7 @@ public partial class SettingsWindow : Window
 
         // 保存后把快照也刷新，之后点取消撤回的是这次保存之后的变化
         _snapshot = _config.Clone();
+        ValidateAndRenderHotkeyHints();
     }
 
     private void NotifyMainReload()
@@ -2925,8 +3946,7 @@ public partial class SettingsWindow : Window
             I18n.Apply(_config.UiLanguage, Resources);
             PopulateLocalizedComboBoxes(onlyActiveTab: false);
             LoadUi();
-            RefreshModels();
-            RefreshOcrModels();
+            RefreshAllModelLists();
             CheckEngineAsync();
         }
         finally
@@ -2940,3 +3960,4 @@ public partial class SettingsWindow : Window
             System.Windows.Media.Color.FromRgb(0x8A, 0x8A, 0x93));
     }
 }
+

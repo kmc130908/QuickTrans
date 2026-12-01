@@ -25,7 +25,10 @@ public partial class HistoryWindow : Window
         UiQualityHelper.ApplyWindowIcon(this, cfg.TrayIconStyle);
         _theme = ThemeManager.Resolve(themeSetting);
         ApplyTheme(themeSetting);
-        Reload();
+
+        Loaded += (_, _) => Dispatcher.BeginInvoke(
+            new Action(Reload),
+            System.Windows.Threading.DispatcherPriority.Background);
 
         SourceInitialized += (_, _) =>
         {

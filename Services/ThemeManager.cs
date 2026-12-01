@@ -32,6 +32,9 @@ public static class ThemeManager
     /// <summary>主进程通知已打开的翻译浮窗更新附属窗口句柄（wParam: 1=设置页, 2=历史窗; lParam: HWND 或 0）。</summary>
     public const int WM_QT_SET_AUX_HWND = 0x8000 + 102;
 
+    /// <summary>组件下载/删除完成后通知已打开的设置页刷新模型列表。</summary>
+    public const int WM_QT_REFRESH_MODELS = 0x8000 + 103;
+
     public static int ToCode(string? theme)
     {
         if (string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase)) return 1;

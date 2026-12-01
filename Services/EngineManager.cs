@@ -53,7 +53,9 @@ public sealed class EngineManager : IDisposable
     private volatile bool _ready;
 
     public string BaseDir { get; }
-    public string ModelsDir { get; }
+    public string TextModelsDir { get; }
+    public string VisionModelsDir { get; }
+    public string ModelsDir => TextModelsDir;
     public string EngineDir { get; private set; }
 
     public string? LoadedModelPath { get; private set; }
@@ -88,6 +90,9 @@ public sealed class EngineManager : IDisposable
     /// <summary>本轮翻译结束，解除忙碌租约。</summary>
     public void EndTranslateLease() => Volatile.Write(ref _busyUntilTick, 0);
 
+    /// <summary>进程是否正处于加载或活跃翻译租约中（未释放）。</summary>
+    public bool IsBusy => _loading || Environment.TickCount64 < Volatile.Read(ref _busyUntilTick);
+
     /// <summary>闲置时长，未加载或正在翻译时返回 null。</summary>
     public TimeSpan? IdleFor
     {
@@ -105,11 +110,90 @@ public sealed class EngineManager : IDisposable
     public EngineManager(string baseDir, string engineVariant = "gpu", int initialPort = 8771)
     {
         BaseDir = baseDir;
-        ModelsDir = Path.Combine(baseDir, "models");
+        TextModelsDir = Path.Combine(baseDir, "text-models");
+        VisionModelsDir = Path.Combine(baseDir, "vision-models");
         EngineDir = ResolveEngineDir(baseDir, engineVariant);
         EngineVariant = ResolveVariant(baseDir, engineVariant);
         _port = initialPort;
-        try { Directory.CreateDirectory(ModelsDir); } catch { /* 只读目录不致命 */ }
+        try
+        {
+            Directory.CreateDirectory(TextModelsDir);
+            Directory.CreateDirectory(VisionModelsDir);
+            MigrateLegacyModelsFolder(baseDir);
+        }
+        catch { /* 只读目录不致命 */ }
+    }
+
+    /// <summary>兼容老版本根目录下的 models\：首次启动自动按纯文本 / 视觉一体拆迁到 text-models\ 与 vision-models\。</summary>
+    public static void MigrateLegacyModelsFolder(string baseDir)
+    {
+        try
+        {
+            var legacyDir = Path.Combine(baseDir, "models");
+            if (!Directory.Exists(legacyDir)) return;
+
+            var textDir = Path.Combine(baseDir, "text-models");
+            var visionDir = Path.Combine(baseDir, "vision-models");
+            Directory.CreateDirectory(textDir);
+            Directory.CreateDirectory(visionDir);
+
+            // 1) 根目录散放文件：先识别视觉配对，再移动其余主模型
+            var rootGgufs = Directory.GetFiles(legacyDir, "*.gguf", SearchOption.TopDirectoryOnly)
+                .Select(Path.GetFullPath).ToList();
+            if (rootGgufs.Count > 0)
+            {
+                var rootMm = rootGgufs.Where(IsMmprojOrClipFile).ToList();
+                var rootMains = rootGgufs.Where(f => !IsMmprojOrClipFile(f)).ToList();
+                var movedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var main in rootMains)
+                {
+                    var matchedMm = FindBestMatchingMmproj(main, rootMm, allowSinglePairFallback: rootMains.Count == 1);
+                    if (matchedMm != null)
+                    {
+                        MoveFileIfMissing(main, Path.Combine(visionDir, Path.GetFileName(main)));
+                        MoveFileIfMissing(matchedMm, Path.Combine(visionDir, Path.GetFileName(matchedMm)));
+                        movedFiles.Add(main);
+                        movedFiles.Add(matchedMm);
+                    }
+                    else
+                    {
+                        MoveFileIfMissing(main, Path.Combine(textDir, Path.GetFileName(main)));
+                        movedFiles.Add(main);
+                    }
+                }
+                foreach (var mm in rootMm.Where(m => !movedFiles.Contains(m)))
+                    MoveFileIfMissing(mm, Path.Combine(visionDir, Path.GetFileName(mm)));
+            }
+
+            // 2) 子目录：含 mmproj 的整夹迁入 vision-models，其余迁入 text-models
+            foreach (var sub in Directory.GetDirectories(legacyDir))
+            {
+                try
+                {
+                    var name = Path.GetFileName(sub);
+                    var subGgufs = Directory.GetFiles(sub, "*.gguf", SearchOption.TopDirectoryOnly);
+                    if (subGgufs.Length == 0) continue;
+                    var hasMm = subGgufs.Any(IsMmprojOrClipFile);
+                    var destSub = Path.Combine(hasMm ? visionDir : textDir, name);
+                    if (!Directory.Exists(destSub))
+                        Directory.Move(sub, destSub);
+                }
+                catch { }
+            }
+
+            // 若旧 models 目录已完全为空则顺手清理，不强制
+            if (Directory.GetFileSystemEntries(legacyDir).Length == 0)
+                Directory.Delete(legacyDir, false);
+        }
+        catch { }
+    }
+
+    private static void MoveFileIfMissing(string srcPath, string dstPath)
+    {
+        if (!File.Exists(srcPath)) return;
+        if (!File.Exists(dstPath))
+            File.Move(srcPath, dstPath);
     }
 
     /// <summary>当前使用的引擎版本：gpu 或 cpu。</summary>
@@ -202,42 +286,24 @@ public sealed class EngineManager : IDisposable
                 return cached.Info;
             }
 
-            using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 16384);
-            using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
-
+            using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
             if (fs.Length < 24) return null;
-            var magic = br.ReadBytes(4);
-            if (magic.Length < 4 || magic[0] != 'G' || magic[1] != 'G' || magic[2] != 'U' || magic[3] != 'F')
+            var r = new FastGgufReader(fs);
+
+            var magic = r.ReadUInt32();
+            if (magic != 0x46554747) // 'G' 'G' 'U' 'F' little-endian
                 return null;
 
-            var version = br.ReadUInt32();
+            var version = r.ReadUInt32();
             if (version < 2 || version > 3) return null;
 
-            _ = br.ReadUInt64(); // tensor_count
-            var kvCount = br.ReadUInt64();
+            _ = r.ReadUInt64(); // tensor_count
+            var kvCount = r.ReadUInt64();
             if (kvCount > 100_000) return null;
 
             string arch = "", genType = "", name = "", basename = "", projType = "";
             bool hasVisionEncoder = false;
             int projDim = 0, embLen = 0;
-
-            static string ReadGgufString(BinaryReader r, Stream s)
-            {
-                var n = r.ReadUInt64();
-                if (n > 16_777_216) throw new InvalidDataException("string too long");
-                if (n == 0) return "";
-                var bytes = r.ReadBytes((int)n);
-                if (bytes.Length != (int)n) throw new EndOfStreamException();
-                return Encoding.UTF8.GetString(bytes);
-            }
-
-            static void SkipGgufString(BinaryReader r, Stream s)
-            {
-                var n = r.ReadUInt64();
-                if (n > 67_108_864 || s.Position + (long)n > s.Length)
-                    throw new InvalidDataException("string skip out of bounds");
-                s.Seek((long)n, SeekOrigin.Current);
-            }
 
             static int ScalarSize(uint t) => t switch
             {
@@ -248,18 +314,19 @@ public sealed class EngineManager : IDisposable
                 _ => -1,
             };
 
-            static void SkipValue(BinaryReader r, Stream s, uint t)
+            static void SkipValue(FastGgufReader r, uint t)
             {
                 var sz = ScalarSize(t);
                 if (sz > 0)
                 {
-                    if (s.Position + sz > s.Length) throw new EndOfStreamException();
-                    s.Seek(sz, SeekOrigin.Current);
+                    r.Skip(sz);
                     return;
                 }
                 if (t == 8)
                 {
-                    SkipGgufString(r, s);
+                    var sn = r.ReadUInt64();
+                    if (sn > 67_108_864) throw new InvalidDataException("string skip out of bounds");
+                    r.Skip((long)sn);
                     return;
                 }
                 if (t == 9)
@@ -271,21 +338,21 @@ public sealed class EngineManager : IDisposable
                     if (elemSz > 0)
                     {
                         var total = (long)count * elemSz;
-                        if (total < 0 || s.Position + total > s.Length) throw new EndOfStreamException();
-                        s.Seek(total, SeekOrigin.Current);
+                        if (total < 0) throw new EndOfStreamException();
+                        r.Skip(total);
                         return;
                     }
                     for (ulong j = 0; j < count; j++)
-                        SkipValue(r, s, elemType);
+                        SkipValue(r, elemType);
                     return;
                 }
                 throw new InvalidDataException($"Unknown GGUF type {t}");
             }
 
-            static int ReadIntScalar(BinaryReader r, uint t) => t switch
+            static int ReadIntScalar(FastGgufReader r, uint t) => t switch
             {
                 0 => r.ReadByte(),
-                1 => r.ReadSByte(),
+                1 => (sbyte)r.ReadByte(),
                 2 => r.ReadUInt16(),
                 3 => r.ReadInt16(),
                 4 => checked((int)r.ReadUInt32()),
@@ -295,31 +362,42 @@ public sealed class EngineManager : IDisposable
                 _ => 0,
             };
 
-            for (ulong i = 0; i < kvCount && fs.Position < fs.Length; i++)
+            for (ulong i = 0; i < kvCount && r.Position < r.Length; i++)
             {
-                var key = ReadGgufString(br, fs);
-                var valType = br.ReadUInt32();
+                var key = r.ReadString();
+                var valType = r.ReadUInt32();
+
+                // 遇到词表数组等超长字段且关键架构/维度信息已读全时，直接提前结束（免去几十万次无意义跳过）
+                if (key.StartsWith("tokenizer.", StringComparison.Ordinal)
+                    && !string.IsNullOrEmpty(arch)
+                    && (embLen > 0
+                        || projDim > 0
+                        || string.Equals(arch, "clip", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(genType, "mmproj", StringComparison.OrdinalIgnoreCase)))
+                {
+                    break;
+                }
 
                 if (valType == 8 && string.Equals(key, "general.architecture", StringComparison.Ordinal))
-                    arch = ReadGgufString(br, fs);
+                    arch = r.ReadString();
                 else if (valType == 8 && string.Equals(key, "general.type", StringComparison.Ordinal))
-                    genType = ReadGgufString(br, fs);
+                    genType = r.ReadString();
                 else if (valType == 8 && string.Equals(key, "general.name", StringComparison.Ordinal))
-                    name = ReadGgufString(br, fs);
+                    name = r.ReadString();
                 else if (valType == 8 && string.Equals(key, "general.basename", StringComparison.Ordinal))
-                    basename = ReadGgufString(br, fs);
+                    basename = r.ReadString();
                 else if (valType == 8 && string.Equals(key, "clip.projector_type", StringComparison.Ordinal))
-                    projType = ReadGgufString(br, fs);
+                    projType = r.ReadString();
                 else if (valType == 7 && string.Equals(key, "clip.has_vision_encoder", StringComparison.Ordinal))
-                    hasVisionEncoder = br.ReadByte() != 0;
+                    hasVisionEncoder = r.ReadByte() != 0;
                 else if (string.Equals(key, "clip.vision.projection_dim", StringComparison.Ordinal) && ScalarSize(valType) > 0)
-                    projDim = ReadIntScalar(br, valType);
+                    projDim = ReadIntScalar(r, valType);
                 else if (key.EndsWith(".embedding_length", StringComparison.Ordinal)
                          && !key.StartsWith("clip.", StringComparison.Ordinal)
                          && ScalarSize(valType) > 0)
-                    embLen = ReadIntScalar(br, valType);
+                    embLen = ReadIntScalar(r, valType);
                 else
-                    SkipValue(br, fs, valType);
+                    SkipValue(r, valType);
             }
 
             var info = new GgufHeaderInfo(arch, genType, name, basename, projType, hasVisionEncoder, projDim, embLen);
@@ -329,6 +407,136 @@ public sealed class EngineManager : IDisposable
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>纯内存缓冲 GGUF 头部顺序读取器，避免 BinaryReader + Seek 对几十万个词表项触发数十万次系统调用。</summary>
+    private sealed class FastGgufReader(FileStream fs)
+    {
+        private readonly FileStream _fs = fs;
+        private readonly byte[] _buf = new byte[65536];
+        private int _pos;
+        private int _len;
+
+        public long Length { get; } = fs.Length;
+        public long Position => _fs.Position - _len + _pos;
+
+        private void Ensure(int needed)
+        {
+            if (_len - _pos >= needed) return;
+            var rem = _len - _pos;
+            if (rem > 0 && _pos > 0)
+                Buffer.BlockCopy(_buf, _pos, _buf, 0, rem);
+            _pos = 0;
+            _len = rem;
+            while (_len < needed)
+            {
+                var read = _fs.Read(_buf, _len, _buf.Length - _len);
+                if (read <= 0) throw new EndOfStreamException();
+                _len += read;
+            }
+        }
+
+        public byte ReadByte()
+        {
+            Ensure(1);
+            return _buf[_pos++];
+        }
+
+        public ushort ReadUInt16()
+        {
+            Ensure(2);
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(_buf.AsSpan(_pos, 2));
+            _pos += 2;
+            return v;
+        }
+
+        public short ReadInt16()
+        {
+            Ensure(2);
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(_buf.AsSpan(_pos, 2));
+            _pos += 2;
+            return v;
+        }
+
+        public uint ReadUInt32()
+        {
+            Ensure(4);
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_buf.AsSpan(_pos, 4));
+            _pos += 4;
+            return v;
+        }
+
+        public int ReadInt32()
+        {
+            Ensure(4);
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(_buf.AsSpan(_pos, 4));
+            _pos += 4;
+            return v;
+        }
+
+        public ulong ReadUInt64()
+        {
+            Ensure(8);
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(_buf.AsSpan(_pos, 8));
+            _pos += 8;
+            return v;
+        }
+
+        public long ReadInt64()
+        {
+            Ensure(8);
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(_buf.AsSpan(_pos, 8));
+            _pos += 8;
+            return v;
+        }
+
+        public void Skip(long count)
+        {
+            if (count <= 0) return;
+            var rem = _len - _pos;
+            if (count <= rem)
+            {
+                _pos += (int)count;
+                return;
+            }
+            var target = Position + count;
+            if (target > Length) throw new EndOfStreamException();
+            _pos = 0;
+            _len = 0;
+            _fs.Seek(target, SeekOrigin.Begin);
+        }
+
+        public string ReadString()
+        {
+            var n = ReadUInt64();
+            if (n > 16_777_216) throw new InvalidDataException("string too long");
+            if (n == 0) return "";
+            var len = (int)n;
+            if (len <= _buf.Length)
+            {
+                Ensure(len);
+                var s = Encoding.UTF8.GetString(_buf, _pos, len);
+                _pos += len;
+                return s;
+            }
+            var dst = new byte[len];
+            var copied = 0;
+            var rem = _len - _pos;
+            if (rem > 0)
+            {
+                var take = Math.Min(rem, len);
+                Buffer.BlockCopy(_buf, _pos, dst, 0, take);
+                _pos += take;
+                copied += take;
+            }
+            while (copied < len)
+            {
+                var r = _fs.Read(dst, copied, len - copied);
+                if (r <= 0) throw new EndOfStreamException();
+                copied += r;
+            }
+            return Encoding.UTF8.GetString(dst);
         }
     }
 
@@ -360,6 +568,8 @@ public sealed class EngineManager : IDisposable
             var arch = main.Architecture.ToLowerInvariant();
             if ((proj.Contains("qwen") && !arch.Contains("qwen"))
                 || (proj.Contains("gemma") && !arch.Contains("gemma"))
+                || (proj.Contains("hunyuan") && !arch.Contains("hunyuan"))
+                || (proj.Contains("paddle") && !arch.Contains("paddle"))
                 || (proj.Contains("pixtral") && !arch.Contains("mistral") && !arch.Contains("llama"))
                 || (proj.Contains("internvl") && !arch.Contains("intern") && !arch.Contains("qwen"))
                 || (proj.Contains("minicpm") && !arch.Contains("minicpm") && !arch.Contains("qwen")))
@@ -483,111 +693,62 @@ public sealed class EngineManager : IDisposable
 
     public ModelInfo? ResolveSelectedModel(AppConfig cfg)
     {
-        var models = ScanModels(cfg.CustomModelPaths, cfg.CustomVisionModels);
-        if (models.Count == 0) return null;
-        return models.FirstOrDefault(m =>
+        if (cfg.IsVisionWorkMode)
+        {
+            var visions = ScanVisionModels(cfg.CustomVisionModels, cfg.HiddenVisionModels);
+            if (visions.Count == 0) return null;
+            return visions.FirstOrDefault(m =>
+                       string.Equals(m.DisplayName, cfg.SelectedVisionModel, StringComparison.OrdinalIgnoreCase))
+                   ?? visions[0];
+        }
+
+        var texts = ScanTextModels(cfg.CustomModelPaths, cfg.HiddenTextModels);
+        if (texts.Count == 0) return null;
+        return texts.FirstOrDefault(m =>
                    string.Equals(m.DisplayName, cfg.SelectedModel, StringComparison.OrdinalIgnoreCase))
-               ?? models[0];
+               ?? texts[0];
     }
 
-    /// <summary>扫描 models 目录及子目录中的纯文本与视觉（.gguf + mmproj）模型，并合并用户手动添加的外部模型。</summary>
-    public List<ModelInfo> ScanModels(
+    /// <summary>只扫描纯文本翻译模型（text-models 目录及用户自定义纯文本路径）。</summary>
+    public List<ModelInfo> ScanTextModels(
         IEnumerable<string>? extraPaths = null,
-        IEnumerable<VisionModelEntry>? customVisionModels = null)
+        IEnumerable<string>? hiddenNames = null)
     {
         var list = new List<ModelInfo>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hidden = hiddenNames != null
+            ? new HashSet<string>(hiddenNames, StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void TryAddPlain(string full, bool isCustomPath)
         {
-            if (IsMmprojOrClipFile(full) || !File.Exists(full) || !seen.Add(full)) return;
+            if (IsMmprojOrClipFile(full) || !File.Exists(full)) return;
             var fi = new FileInfo(full);
-            list.Add(new ModelInfo(full, Path.GetFileNameWithoutExtension(fi.Name), fi.Length, GuessQuant(fi.Name), isCustomPath));
-        }
-
-        void TryAddVision(string mainFull, string mmprojFull, string? displayOverride, bool isCustomPath)
-        {
-            if (IsMmprojOrClipFile(mainFull) || !File.Exists(mainFull) || !File.Exists(mmprojFull)) return;
-            if (!seen.Add(mainFull)) return;
-            var fiMain = new FileInfo(mainFull);
-            var fiMm = new FileInfo(mmprojFull);
-            var display = !string.IsNullOrWhiteSpace(displayOverride)
-                ? displayOverride.Trim()
-                : Path.GetFileNameWithoutExtension(fiMain.Name);
-            list.Add(new ModelInfo(
-                mainFull,
-                display,
-                fiMain.Length + fiMm.Length,
-                GuessQuant(fiMain.Name),
-                isCustomPath,
-                mmprojFull));
-        }
-
-        // 优先加载用户显式配对的视觉模型（即使用户指向 models 目录内文件，也保留视觉配对不被纯文本覆盖）
-        if (customVisionModels != null)
-        {
-            foreach (var v in customVisionModels)
-            {
-                try
-                {
-                    if (v == null || string.IsNullOrWhiteSpace(v.ModelPath) || string.IsNullOrWhiteSpace(v.MmprojPath))
-                        continue;
-                    var mainFull = Path.GetFullPath(v.ModelPath.Trim());
-                    var mmFull = Path.GetFullPath(v.MmprojPath.Trim());
-                    var isCustom = !IsPathInsideDirectory(mainFull, ModelsDir);
-                    TryAddVision(mainFull, mmFull, v.DisplayName, isCustomPath: isCustom);
-                }
-                catch { }
-            }
+            var display = Path.GetFileNameWithoutExtension(fi.Name);
+            if (!isCustomPath && hidden.Contains(display)) return;
+            if (!seen.Add(full)) return;
+            list.Add(new ModelInfo(full, display, fi.Length, GuessQuant(fi.Name), isCustomPath));
         }
 
         try
         {
-            if (Directory.Exists(ModelsDir))
+            if (Directory.Exists(TextModelsDir))
             {
-                // 1) models 根目录：通过 GGUF 元数据与架构校验，自动把主模型与匹配的 mmproj 配对为视觉一体模型
-                var rootGgufs = Directory.GetFiles(ModelsDir, "*.gguf", SearchOption.TopDirectoryOnly)
-                    .Select(Path.GetFullPath).ToList();
-                var rootMm = rootGgufs.Where(IsMmprojOrClipFile).ToList();
-                var rootMains = rootGgufs.Where(f => !IsMmprojOrClipFile(f)).ToList();
-                foreach (var main in rootMains)
-                {
-                    try
-                    {
-                        var matchedMm = FindBestMatchingMmproj(main, rootMm, allowSinglePairFallback: rootMains.Count == 1);
-                        if (matchedMm != null)
-                            TryAddVision(main, matchedMm, null, isCustomPath: false);
-                        else
-                            TryAddPlain(main, isCustomPath: false);
-                    }
-                    catch { }
-                }
+                foreach (var f in Directory.GetFiles(TextModelsDir, "*.gguf", SearchOption.TopDirectoryOnly))
+                    TryAddPlain(Path.GetFullPath(f), isCustomPath: false);
 
-                // 2) models\<subdir>\ 下载或手动放入的视觉/单模型包
-                foreach (var sub in Directory.GetDirectories(ModelsDir))
+                foreach (var sub in Directory.GetDirectories(TextModelsDir))
                 {
                     try
                     {
-                        var subGgufs = Directory.GetFiles(sub, "*.gguf", SearchOption.TopDirectoryOnly)
-                            .Select(Path.GetFullPath).ToList();
-                        if (subGgufs.Count == 0) continue;
-                        var subMm = subGgufs.Where(IsMmprojOrClipFile).ToList();
-                        var subMains = subGgufs.Where(f => !IsMmprojOrClipFile(f)).ToList();
-                        var singleFolderPair = subMains.Count == 1 && subMm.Count == 1;
-                        foreach (var m in subMains)
-                        {
-                            var matchedMm = FindBestMatchingMmproj(m, subMm, allowSinglePairFallback: singleFolderPair);
-                            if (matchedMm != null)
-                                TryAddVision(m, matchedMm, null, isCustomPath: false);
-                            else
-                                TryAddPlain(m, isCustomPath: false);
-                        }
+                        foreach (var f in Directory.GetFiles(sub, "*.gguf", SearchOption.TopDirectoryOnly))
+                            TryAddPlain(Path.GetFullPath(f), isCustomPath: false);
                     }
                     catch { }
                 }
             }
         }
-        catch { /* 目录不可访问 */ }
+        catch { }
 
         if (extraPaths != null)
         {
@@ -605,6 +766,109 @@ public sealed class EngineManager : IDisposable
         }
 
         return list.OrderByDescending(m => m.SizeBytes).ToList();
+    }
+
+    /// <summary>只扫描视觉一体模型（vision-models 目录内 .gguf + mmproj 自动配对，以及用户手动配对的视觉模型）。</summary>
+    public List<ModelInfo> ScanVisionModels(
+        IEnumerable<VisionModelEntry>? customVisionModels = null,
+        IEnumerable<string>? hiddenNames = null)
+    {
+        var list = new List<ModelInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hidden = hiddenNames != null
+            ? new HashSet<string>(hiddenNames, StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddVision(string mainFull, string mmprojFull, string? displayOverride, bool isCustomPath)
+        {
+            if (IsMmprojOrClipFile(mainFull) || !File.Exists(mainFull) || !File.Exists(mmprojFull)) return;
+            var fiMain = new FileInfo(mainFull);
+            var fiMm = new FileInfo(mmprojFull);
+            var display = !string.IsNullOrWhiteSpace(displayOverride)
+                ? displayOverride.Trim()
+                : Path.GetFileNameWithoutExtension(fiMain.Name);
+            if (!isCustomPath && hidden.Contains(display)) return;
+            if (!seen.Add(mainFull)) return;
+            list.Add(new ModelInfo(
+                mainFull,
+                display,
+                fiMain.Length + fiMm.Length,
+                GuessQuant(fiMain.Name),
+                isCustomPath,
+                mmprojFull));
+        }
+
+        if (customVisionModels != null)
+        {
+            foreach (var v in customVisionModels)
+            {
+                try
+                {
+                    if (v == null || string.IsNullOrWhiteSpace(v.ModelPath) || string.IsNullOrWhiteSpace(v.MmprojPath))
+                        continue;
+                    var mainFull = Path.GetFullPath(v.ModelPath.Trim());
+                    var mmFull = Path.GetFullPath(v.MmprojPath.Trim());
+                    var isCustom = !IsPathInsideDirectory(mainFull, VisionModelsDir);
+                    TryAddVision(mainFull, mmFull, v.DisplayName, isCustomPath: isCustom);
+                }
+                catch { }
+            }
+        }
+
+        try
+        {
+            if (Directory.Exists(VisionModelsDir))
+            {
+                var rootGgufs = Directory.GetFiles(VisionModelsDir, "*.gguf", SearchOption.TopDirectoryOnly)
+                    .Select(Path.GetFullPath).ToList();
+                var rootMm = rootGgufs.Where(IsMmprojOrClipFile).ToList();
+                var rootMains = rootGgufs.Where(f => !IsMmprojOrClipFile(f)).ToList();
+                foreach (var main in rootMains)
+                {
+                    try
+                    {
+                        var matchedMm = FindBestMatchingMmproj(main, rootMm, allowSinglePairFallback: rootMains.Count == 1);
+                        if (matchedMm != null)
+                            TryAddVision(main, matchedMm, null, isCustomPath: false);
+                    }
+                    catch { }
+                }
+
+                foreach (var sub in Directory.GetDirectories(VisionModelsDir))
+                {
+                    try
+                    {
+                        var subGgufs = Directory.GetFiles(sub, "*.gguf", SearchOption.TopDirectoryOnly)
+                            .Select(Path.GetFullPath).ToList();
+                        if (subGgufs.Count == 0) continue;
+                        var subMm = subGgufs.Where(IsMmprojOrClipFile).ToList();
+                        var subMains = subGgufs.Where(f => !IsMmprojOrClipFile(f)).ToList();
+                        var singleFolderPair = subMains.Count == 1 && subMm.Count == 1;
+                        foreach (var m in subMains)
+                        {
+                            var matchedMm = FindBestMatchingMmproj(m, subMm, allowSinglePairFallback: singleFolderPair);
+                            if (matchedMm != null)
+                                TryAddVision(m, matchedMm, null, isCustomPath: false);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+
+        return list.OrderByDescending(m => m.SizeBytes).ToList();
+    }
+
+    /// <summary>合并返回纯文本与视觉模型（保留供兼容调用，新代码优先调用 ScanTextModels / ScanVisionModels）。</summary>
+    public List<ModelInfo> ScanModels(
+        IEnumerable<string>? extraPaths = null,
+        IEnumerable<VisionModelEntry>? customVisionModels = null)
+    {
+        var combined = new List<ModelInfo>();
+        combined.AddRange(ScanVisionModels(customVisionModels));
+        combined.AddRange(ScanTextModels(extraPaths));
+        return combined.OrderByDescending(m => m.SizeBytes).ToList();
     }
 
     /// <summary>

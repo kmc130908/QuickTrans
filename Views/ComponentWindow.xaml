@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
         xmlns:v="clr-namespace:QuickTrans.Views"
-        Title="{DynamicResource Str_CompTitle}" Width="700" Height="660"
+        Title="{DynamicResource Str_CompTitle}" Width="720" Height="680"
         WindowStartupLocation="CenterScreen"
         Background="#F5F5F7"
         FontFamily="{StaticResource UiFont}"
@@ -54,7 +54,7 @@
 
         <Style TargetType="ComboBox">
             <Setter Property="Padding" Value="10,0" />
-            <Setter Property="MinHeight" Value="32" />
+            <Setter Property="MinHeight" Value="30" />
             <Setter Property="FontSize" Value="{DynamicResource FontSizeSm}" />
             <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}" />
             <Setter Property="Background" Value="{DynamicResource BrushInputBg}" />
@@ -198,17 +198,45 @@
                        Margin="0,10,0,0" TextWrapping="Wrap" LineHeight="19"
                        Text="{DynamicResource Str_CompHint}" />
 
-            <Border x:Name="CategoryTabBar" Margin="0,12,0,0" Padding="4" CornerRadius="8"
-                    BorderThickness="1" HorizontalAlignment="Left">
-                <StackPanel Orientation="Horizontal">
-                    <Button x:Name="TabTransBtn" Tag="model" Click="OnCategoryTabClick"
-                            Style="{StaticResource PillBtn}" Padding="14,6" Margin="0,0,4,0" />
-                    <Button x:Name="TabVisionBtn" Tag="vision" Click="OnCategoryTabClick"
-                            Style="{StaticResource PillBtn}" Padding="14,6" Margin="0,0,4,0" />
-                    <Button x:Name="TabOcrBtn" Tag="ocr" Click="OnCategoryTabClick"
-                            Style="{StaticResource PillBtn}" Padding="14,6" />
+            <!-- 手机应用商店风格：正在下载 / 已暂停 / 失败任务队列（无任务时自动隐藏，关窗后后台继续） -->
+            <Border x:Name="ActiveDownloadsCard" Visibility="Collapsed"
+                    CornerRadius="10" BorderThickness="1" Padding="14,10" Margin="0,12,0,0">
+                <StackPanel>
+                    <Grid Margin="0,0,0,6">
+                        <TextBlock x:Name="ActiveDownloadsHeaderText" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        <TextBlock x:Name="ActiveDownloadsBgNote" Text="{DynamicResource Str_DlBgHint}" FontSize="11"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+                    <StackPanel x:Name="ActiveDownloadsPanel" />
                 </StackPanel>
             </Border>
+
+            <!-- 类别标签栏（纯文本翻译 + 离线 OCR 相邻，右侧放当前标签排序下拉） -->
+            <Grid Margin="0,12,0,0">
+                <Border x:Name="CategoryTabBar" Padding="4" CornerRadius="8"
+                        BorderThickness="1" HorizontalAlignment="Left">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="TabTransBtn" Tag="model" Click="OnCategoryTabClick"
+                                Style="{StaticResource PillBtn}" Padding="14,6" Margin="0,0,4,0" />
+                        <Button x:Name="TabOcrBtn" Tag="ocr" Click="OnCategoryTabClick"
+                                Style="{StaticResource PillBtn}" Padding="14,6" Margin="0,0,4,0" />
+                        <Button x:Name="TabVisionBtn" Tag="vision" Click="OnCategoryTabClick"
+                                Style="{StaticResource PillBtn}" Padding="14,6" />
+                    </StackPanel>
+                </Border>
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <TextBlock x:Name="SortLabel" Text="{DynamicResource Str_P1SortLabel}" FontSize="12"
+                               Foreground="#6B6B75" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <ComboBox x:Name="CategorySortBox" Width="158" MinHeight="30" FontSize="12"
+                              SelectionChanged="OnCategorySortChanged">
+                        <ComboBoxItem Tag="recommended" Content="{DynamicResource Str_CompSortRecommended}" />
+                        <ComboBoxItem Tag="size_asc" Content="{DynamicResource Str_SortSizeAsc}" />
+                        <ComboBoxItem Tag="size_desc" Content="{DynamicResource Str_SortSizeDesc}" />
+                        <ComboBoxItem Tag="name_asc" Content="{DynamicResource Str_SortNameAsc}" />
+                    </ComboBox>
+                </StackPanel>
+            </Grid>
         </StackPanel>
 
         <ScrollViewer x:Name="ComponentScroll" Grid.Row="1" Margin="24,12,24,0" VerticalScrollBarVisibility="Auto">

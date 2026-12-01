@@ -46,8 +46,14 @@ public sealed class AppConfig
     /// <summary>翻译通道：local = 本地模型，api = 自定义在线接口。</summary>
     public string Engine { get; set; } = "local";
 
-    /// <summary>当前选中的本地模型文件名（models 目录下的 .gguf，或自定义路径模型名）。</summary>
+    /// <summary>本地模式工作方式：text_ocr = 纯文本翻译模型 + 截图 OCR；vision = 视觉一体模型 (.gguf + mmproj)。</summary>
+    public string LocalWorkMode { get; set; } = "text_ocr";
+
+    /// <summary>当前选中的本地纯文本模型文件名（text-models 目录下的 .gguf，或自定义路径模型名）。</summary>
     public string SelectedModel { get; set; } = "";
+
+    /// <summary>当前选中的本地视觉一体模型显示名（vision-models 目录或自定义配对模型）。</summary>
+    public string SelectedVisionModel { get; set; } = "";
 
     /// <summary>用户手动添加的外部 .gguf 模型完整路径（可位于电脑任意目录）。</summary>
     public List<string> CustomModelPaths { get; set; } = new();
@@ -55,8 +61,20 @@ public sealed class AppConfig
     /// <summary>用户手动配对的本地视觉模型（主模型 .gguf + mmproj*.gguf），支持文字与截图直接识别翻译。</summary>
     public List<VisionModelEntry> CustomVisionModels { get; set; } = new();
 
+    /// <summary>从列表「移除」隐藏的目录内模型名称（不删本地文件，点「刷新」清空恢复）。</summary>
+    public List<string> HiddenTextModels { get; set; } = new();
+
+    public List<string> HiddenVisionModels { get; set; } = new();
+
+    public List<string> HiddenOcrModels { get; set; } = new();
+
     /// <summary>组件下载渠道偏好：cn = 国内源优先（魔搭 / HF 镜像 / ghfast），global = 国际源优先（HF / GitHub / modelscope.ai）。</summary>
     public string DownloadSource { get; set; } = "cn";
+
+    /// <summary>下载与管理窗口各分类排序方式：recommended / size_asc / size_desc / name_asc。</summary>
+    public string CompSortText { get; set; } = "recommended";
+    public string CompSortOcr { get; set; } = "recommended";
+    public string CompSortVision { get; set; } = "recommended";
 
     /// <summary>截图 OCR 引擎策略：system = 仅系统 OCR，smart = 系统优先+失败/手动走离线，offline = 始终离线 PP-OCR。</summary>
     public string OcrEngineMode { get; set; } = "system";
@@ -79,6 +97,9 @@ public sealed class AppConfig
     /// <summary>模型列表排序方式：size_desc / size_asc / name_asc / name_desc。</summary>
     public string ModelSortOrder { get; set; } = "size_desc";
 
+    /// <summary>视觉模型列表排序方式：size_desc / size_asc / name_asc / name_desc。</summary>
+    public string VisionModelSortOrder { get; set; } = "size_desc";
+
     /// <summary>OCR 模型列表排序方式：size_desc / size_asc / name_asc / name_desc。</summary>
     public string OcrModelSortOrder { get; set; } = "size_desc";
 
@@ -91,11 +112,29 @@ public sealed class AppConfig
     /// <summary>上下文长度。划词场景 4096 足够，开大会多吃显存。</summary>
     public int ContextSize { get; set; } = 4096;
 
-    /// <summary>模型卸载策略：never = 常驻，onPopupClose = 浮窗关闭即卸载，afterMinutes = 闲置 N 分钟后卸载。</summary>
+    /// <summary>文本模式模型卸载策略：never = 常驻，onPopupClose = 浮窗关闭即卸载，afterMinutes = 闲置 N 分钟后卸载。</summary>
     public string UnloadPolicy { get; set; } = "never";
 
-    /// <summary>闲置卸载的分钟数，0.5 为最小单位。</summary>
+    /// <summary>文本模式闲置卸载的分钟数，0.5 为最小单位。</summary>
     public double UnloadMinutes { get; set; } = 5.0;
+
+    /// <summary>视觉一体模式独立卸载策略：never / onPopupClose / afterMinutes。</summary>
+    public string VisionUnloadPolicy { get; set; } = "never";
+
+    /// <summary>视觉一体模式闲置卸载分钟数，0.5 为最小单位。</summary>
+    public double VisionUnloadMinutes { get; set; } = 5.0;
+
+    [JsonIgnore]
+    public bool IsVisionWorkMode => string.Equals(LocalWorkMode, "vision", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public string ActiveLocalModelName => IsVisionWorkMode ? SelectedVisionModel : SelectedModel;
+
+    [JsonIgnore]
+    public string ActiveUnloadPolicy => IsVisionWorkMode ? VisionUnloadPolicy : UnloadPolicy;
+
+    [JsonIgnore]
+    public double ActiveUnloadMinutes => IsVisionWorkMode ? VisionUnloadMinutes : UnloadMinutes;
 
     /// <summary>自定义接口的 Base URL，例如 https://api.deepseek.com/v1</summary>
     /// <summary>在线接口类型：openai / baidu / youdao / google。</summary>
@@ -116,7 +155,10 @@ public sealed class AppConfig
     /// <summary>默认目标语言。</summary>
     public string TargetLanguage { get; set; } = "简体中文";
 
-    /// <summary>开启后：选中中文译成英语，选中其他语言译成 TargetLanguage。</summary>
+    /// <summary>当选中内容已经是默认目标语言时，反向翻译成的目标语言；为空表示不自动反向翻译。</summary>
+    public string SecondaryTargetLanguage { get; set; } = "英语";
+
+    /// <summary>兼容旧配置标志：根据 SecondaryTargetLanguage 是否非空自动同步。</summary>
     public bool AutoDirection { get; set; } = true;
 
     /// <summary>浮窗上快速切换的语言按钮。</summary>
@@ -173,6 +215,67 @@ public sealed class AppConfig
 
     /// <summary>英文音色。</summary>
     public string TtsVoiceEn { get; set; } = "Microsoft Zira";
+
+    /// <summary>按语种保存的首选朗读音色（key 如 zh / en / ja / ko / fr / de / es / ru / pt / it / ar / th / vi）。</summary>
+    public Dictionary<string, string> TtsVoicesByLang { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public string GetTtsVoice(string? langCode)
+    {
+        var norm = NormalizeTtsLangKey(langCode);
+        if (!string.IsNullOrEmpty(norm)
+            && TtsVoicesByLang != null
+            && TtsVoicesByLang.TryGetValue(norm, out var mapped)
+            && !string.IsNullOrWhiteSpace(mapped))
+            return mapped;
+
+        return norm switch
+        {
+            "zh" => TtsVoiceZh,
+            "en" => TtsVoiceEn,
+            _ => "",
+        };
+    }
+
+    public void SetTtsVoice(string? langCode, string? voiceName)
+    {
+        var norm = NormalizeTtsLangKey(langCode);
+        if (string.IsNullOrEmpty(norm)) return;
+
+        TtsVoicesByLang ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var clean = voiceName?.Trim() ?? "";
+        if (string.IsNullOrEmpty(clean))
+            TtsVoicesByLang.Remove(norm);
+        else
+            TtsVoicesByLang[norm] = clean;
+
+        if (norm == "zh") TtsVoiceZh = clean;
+        else if (norm == "en") TtsVoiceEn = clean;
+    }
+
+    public void SyncTtsVoices()
+    {
+        if (TtsVoicesByLang == null)
+            TtsVoicesByLang = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        else if (TtsVoicesByLang.Comparer != StringComparer.OrdinalIgnoreCase)
+            TtsVoicesByLang = new Dictionary<string, string>(TtsVoicesByLang, StringComparer.OrdinalIgnoreCase);
+
+        if (!TtsVoicesByLang.ContainsKey("zh") && !string.IsNullOrWhiteSpace(TtsVoiceZh))
+            TtsVoicesByLang["zh"] = TtsVoiceZh;
+        if (!TtsVoicesByLang.ContainsKey("en") && !string.IsNullOrWhiteSpace(TtsVoiceEn))
+            TtsVoicesByLang["en"] = TtsVoiceEn;
+
+        if (TtsVoicesByLang.TryGetValue("zh", out var zh) && !string.IsNullOrWhiteSpace(zh))
+            TtsVoiceZh = zh;
+        if (TtsVoicesByLang.TryGetValue("en", out var en) && !string.IsNullOrWhiteSpace(en))
+            TtsVoiceEn = en;
+    }
+
+    private static string NormalizeTtsLangKey(string? code)
+    {
+        if (string.IsNullOrWhiteSpace(code)) return "";
+        var dash = code.IndexOfAny(new[] { '-', '_' });
+        return (dash > 0 ? code[..dash] : code).Trim().ToLowerInvariant();
+    }
 
     /// <summary>语速百分比，-50 到 100，0 为常速。</summary>
     public int TtsRatePercent { get; set; }
@@ -251,7 +354,22 @@ public sealed class AppConfig
         cfg.CustomModelPaths ??= new List<string>();
         cfg.CustomVisionModels ??= new List<VisionModelEntry>();
         cfg.CustomOcrModelDirs ??= new List<string>();
+        cfg.HiddenTextModels ??= new List<string>();
+        cfg.HiddenVisionModels ??= new List<string>();
+        cfg.HiddenOcrModels ??= new List<string>();
+        cfg.LocalWorkMode = string.Equals(cfg.LocalWorkMode, "vision", StringComparison.OrdinalIgnoreCase)
+            ? "vision" : "text_ocr";
         cfg.DownloadSource = string.Equals(cfg.DownloadSource, "global", StringComparison.OrdinalIgnoreCase) ? "global" : "cn";
+        static string NormCompSort(string? s) => s?.ToLowerInvariant() switch
+        {
+            "size_asc" => "size_asc",
+            "size_desc" => "size_desc",
+            "name_asc" => "name_asc",
+            _ => "recommended",
+        };
+        cfg.CompSortText = NormCompSort(cfg.CompSortText);
+        cfg.CompSortOcr = NormCompSort(cfg.CompSortOcr);
+        cfg.CompSortVision = NormCompSort(cfg.CompSortVision);
         cfg.OcrEngineMode = cfg.OcrEngineMode?.ToLowerInvariant() switch
         {
             "smart" => "smart",
@@ -261,6 +379,8 @@ public sealed class AppConfig
         cfg.OcrIdleUnloadSeconds = cfg.OcrIdleUnloadSeconds < 0 ? -1 : Math.Clamp(cfg.OcrIdleUnloadSeconds, 0, 600);
         if (string.Equals(cfg.UnloadPolicy, "afterMinutes", StringComparison.OrdinalIgnoreCase))
             cfg.UnloadMinutes = Math.Clamp(cfg.UnloadMinutes <= 0 ? 5.0 : cfg.UnloadMinutes, 0.5, 10.0);
+        if (string.Equals(cfg.VisionUnloadPolicy, "afterMinutes", StringComparison.OrdinalIgnoreCase))
+            cfg.VisionUnloadMinutes = Math.Clamp(cfg.VisionUnloadMinutes <= 0 ? 5.0 : cfg.VisionUnloadMinutes, 0.5, 10.0);
         cfg.UiLanguage = cfg.UiLanguage?.ToLowerInvariant() switch
         {
             "zh-cn" or "zh_cn" or "zh-hans" or "chinesesimplified" => "zh-CN",
@@ -270,26 +390,29 @@ public sealed class AppConfig
             "ko" or "ko-kr" or "korean" => "ko",
             _ => "auto",
         };
-        cfg.ModelSortOrder = cfg.ModelSortOrder?.ToLowerInvariant() switch
+        static string NormSort(string? s) => s?.ToLowerInvariant() switch
         {
             "size_asc" => "size_asc",
             "name_asc" => "name_asc",
             "name_desc" => "name_desc",
             _ => "size_desc",
         };
-        cfg.OcrModelSortOrder = cfg.OcrModelSortOrder?.ToLowerInvariant() switch
-        {
-            "size_asc" => "size_asc",
-            "name_asc" => "name_asc",
-            "name_desc" => "name_desc",
-            _ => "size_desc",
-        };
+        cfg.ModelSortOrder = NormSort(cfg.ModelSortOrder);
+        cfg.VisionModelSortOrder = NormSort(cfg.VisionModelSortOrder);
+        cfg.OcrModelSortOrder = NormSort(cfg.OcrModelSortOrder);
         cfg.ApiProfiles ??= new List<ApiProfile>();
         // 历史版本遗留的默认 PopupWidth=440 并未启用，迁移为 580
         cfg.PopupWidth = cfg.PopupWidth < 460 ? 580 : Math.Clamp(cfg.PopupWidth, 460, 840);
-        cfg.PopupSourceMaxHeight = cfg.PopupSourceMaxHeight <= 0 ? 96 : Math.Clamp(cfg.PopupSourceMaxHeight, 60, 240);
+        cfg.PopupSourceMaxHeight = cfg.PopupSourceMaxHeight <= 0 ? 96 : Math.Clamp(cfg.PopupSourceMaxHeight, 60, 420);
         cfg.PopupResultMaxHeight = cfg.PopupResultMaxHeight <= 0 ? 400 : Math.Clamp(cfg.PopupResultMaxHeight, 220, 680);
         cfg.UiFontScale = cfg.UiFontScale <= 0 ? 1.0 : Math.Clamp(cfg.UiFontScale, 0.85, 1.35);
+        if (!cfg.AutoDirection && (string.IsNullOrWhiteSpace(cfg.SecondaryTargetLanguage) || cfg.SecondaryTargetLanguage == "英语"))
+            cfg.SecondaryTargetLanguage = "";
+        cfg.SecondaryTargetLanguage = (cfg.SecondaryTargetLanguage ?? "").Trim();
+        if (string.Equals(cfg.SecondaryTargetLanguage, cfg.TargetLanguage, StringComparison.Ordinal))
+            cfg.SecondaryTargetLanguage = "";
+        cfg.AutoDirection = !string.IsNullOrWhiteSpace(cfg.SecondaryTargetLanguage);
+        cfg.SyncTtsVoices();
         cfg.SyncActiveProfileToTopLevel();
     }
 
@@ -327,6 +450,7 @@ public sealed class AppConfig
 
     public void Save()
     {
+        SyncTtsVoices();
         SyncActiveProfileToTopLevel();
         var json = JsonSerializer.Serialize(this, JsonOpts);
 
@@ -398,7 +522,9 @@ public sealed class AppConfig
     public AppConfig Clone()
     {
         var json = JsonSerializer.Serialize(this, JsonOpts);
-        return JsonSerializer.Deserialize<AppConfig>(json, JsonOpts) ?? new AppConfig();
+        var copy = JsonSerializer.Deserialize<AppConfig>(json, JsonOpts) ?? new AppConfig();
+        copy.SyncTtsVoices();
+        return copy;
     }
 
     /// <summary>把另一份配置的字段值全部覆盖到当前实例上（保持引用不变）。</summary>
@@ -416,6 +542,7 @@ public sealed class AppConfig
                 value = value switch
                 {
                     List<string> list => new List<string>(list),
+                    Dictionary<string, string> dict => new Dictionary<string, string>(dict, StringComparer.OrdinalIgnoreCase),
                     List<ApiProfile> profiles => profiles.Select(p => p.Clone()).ToList(),
                     List<VisionModelEntry> visions => visions.Select(v => v.Clone()).ToList(),
                     _ => value,

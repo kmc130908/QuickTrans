@@ -61,7 +61,7 @@ public static class OfflineOcrClient
 
     public static OcrModelSetInfo? ResolveSelectedModel(string baseDir, AppConfig cfg)
     {
-        var list = ScanOcrModels(baseDir, cfg.CustomOcrModelDirs);
+        var list = ScanOcrModels(baseDir, cfg.CustomOcrModelDirs, cfg.HiddenOcrModels);
         if (list.Count == 0) return null;
 
         if (!string.IsNullOrWhiteSpace(cfg.SelectedOcrModel))
@@ -75,10 +75,14 @@ public static class OfflineOcrClient
         return list[0];
     }
 
-    public static List<OcrModelSetInfo> ScanOcrModels(string baseDir, IEnumerable<string>? customDirs)
+    public static List<OcrModelSetInfo> ScanOcrModels(
+        string baseDir, IEnumerable<string>? customDirs, IEnumerable<string>? hiddenNames = null)
     {
         var result = new List<OcrModelSetInfo>();
         var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hidden = hiddenNames != null
+            ? new HashSet<string>(hiddenNames, StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void TryAddDir(string dir, bool isExternal)
         {
@@ -89,7 +93,9 @@ public static class OfflineOcrClient
                 if (!seenDirs.Add(full)) return;
 
                 var info = InspectOcrModelDir(full, isExternal);
-                if (info != null) result.Add(info);
+                if (info == null) return;
+                if (!isExternal && hidden.Contains(info.DisplayName)) return;
+                result.Add(info);
             }
             catch { }
         }

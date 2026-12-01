@@ -696,7 +696,7 @@
                                              ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                              ToolTip="{DynamicResource Str_Tip_Hotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              PreviewKeyDown="OnHotkeyKeyDown" />
-                                    <TextBox Grid.Row="0" Grid.Column="2" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center" Margin="0,0,0,10"
+                                    <TextBox Grid.Row="0" Grid.Column="2" x:Name="HotkeyHint" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center" Margin="0,0,0,10"
                                              Text="{DynamicResource Str_P0HintHotkey}" />
 
                                     <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P0LblOcrHotkey}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
@@ -706,7 +706,7 @@
                                              ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                              ToolTip="{DynamicResource Str_Tip_OcrHotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              PreviewKeyDown="OnHotkeyKeyDown" />
-                                    <TextBox Grid.Row="1" Grid.Column="2" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center" Margin="0,0,0,10"
+                                    <TextBox Grid.Row="1" Grid.Column="2" x:Name="OcrHotkeyHint" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center" Margin="0,0,0,10"
                                              Text="{DynamicResource Str_P0HintOcr}" />
 
                                     <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P0LblReplaceHotkey}" Style="{StaticResource SelectableFieldLabel}"
@@ -716,7 +716,7 @@
                                              ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                              ToolTip="{DynamicResource Str_Tip_ReplaceHotkey}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
                                              PreviewKeyDown="OnHotkeyKeyDown" />
-                                    <TextBox Grid.Row="2" Grid.Column="2" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center"
+                                    <TextBox Grid.Row="2" Grid.Column="2" x:Name="ReplaceHotkeyHint" Style="{StaticResource SelectableHintText}" VerticalAlignment="Center"
                                              Text="{DynamicResource Str_P0HintReplace}" />
                                 </Grid>
 
@@ -740,6 +740,7 @@
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
                                     <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P0LblUiLang}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
@@ -755,17 +756,26 @@
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="1" Grid.Column="1"
                                               x:Name="LanguageBox" Width="286" HorizontalAlignment="Left" Margin="0,0,0,10"
                                               MaxDropDownHeight="206"
-                                              ToolTip="{DynamicResource Str_Tip_TargetLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                              ToolTip="{DynamicResource Str_Tip_TargetLang}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
+                                              SelectionChanged="OnTargetLanguageChanged" />
 
-                                    <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P0LblGrabMode}" Style="{StaticResource SelectableFieldLabel}"
-                                             ToolTip="{DynamicResource Str_Tip_GrabMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P0LblSecondaryTarget}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10"
+                                             ToolTip="{DynamicResource Str_Tip_SecondaryTarget}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="2" Grid.Column="1"
+                                              x:Name="SecondaryTargetBox" Width="286" HorizontalAlignment="Left" Margin="0,0,0,10"
+                                              MaxDropDownHeight="206"
+                                              ToolTip="{DynamicResource Str_Tip_SecondaryTarget}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
+                                              SelectionChanged="OnSecondaryTargetChanged" />
+
+                                    <TextBox Grid.Row="3" Grid.Column="0" Text="{DynamicResource Str_P0LblGrabMode}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_GrabMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="3" Grid.Column="1"
                                               x:Name="GrabModeBox" Width="286" HorizontalAlignment="Left"
                                               ToolTip="{DynamicResource Str_Tip_GrabMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                 </Grid>
 
-                                <CheckBox x:Name="AutoDirectionBox" Margin="0,0,0,10"
-                                          Content="{DynamicResource Str_P0AutoDir}" />
+                                <TextBox x:Name="SecondaryTargetHint" Style="{StaticResource SelectableHintText}"
+                                         Margin="134,-6,0,12" Visibility="Collapsed" Text="" />
 
                                 <CheckBox x:Name="SmartJoinLinesBox" Margin="0,0,0,10"
                                           Content="{DynamicResource Str_P0SmartJoin}"
@@ -793,12 +803,16 @@
                     <StackPanel x:Name="PageModel" Visibility="Collapsed">
                         <TextBox Text="{DynamicResource Str_P1Header}" Style="{StaticResource SelectablePageHeader}" />
 
-                        <!-- 模块 1：推理设备与卸载策略（统一管理翻译模型与 OCR 引擎） -->
+                        <!-- 模块 1：推理设备与模型下载管理（全局预加载 + 打开非模态组件中心） -->
                         <Border Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBox Text="{DynamicResource Str_P1SecPolicy}" Style="{StaticResource SelectableSectionTitle}" />
+                                <Grid Margin="0,0,0,10">
+                                    <TextBox Text="{DynamicResource Str_P1SecDeviceAndDl}" Style="{StaticResource SelectableSectionTitle}" Margin="0" VerticalAlignment="Center" />
+                                    <Button x:Name="OpenComponentsButton" Content="{DynamicResource Str_P1OpenCompManager}"
+                                            HorizontalAlignment="Right" Style="{StaticResource PrimaryButton}" Padding="14,6.5"
+                                            Click="OnOpenComponentsClick" ToolTip="{DynamicResource Str_P1DownloadModelsTip}" />
+                                </Grid>
 
-                                <TextBox Text="{DynamicResource Str_P1SubDevice}" Style="{StaticResource SelectableSubGroupTitle}" />
                                 <StackPanel x:Name="DevicePanel" Orientation="Horizontal" Margin="0,0,0,10">
                                     <TextBox Text="{DynamicResource Str_P1LblDevice}" Style="{StaticResource SelectableFieldLabel}" Width="134"
                                              ToolTip="{DynamicResource Str_Tip_TranslateDevice}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
@@ -819,11 +833,54 @@
                                               SelectionChanged="OnEngineVariantChanged" />
                                 </StackPanel>
 
+                                <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,12" />
+
+                                <TextBox Text="{DynamicResource Str_P1SubPrewarm}" Style="{StaticResource SelectableSubGroupTitle}"
+                                         ToolTip="{DynamicResource Str_Tip_Prewarm}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                <CheckBox x:Name="PrewarmModelBox"
+                                          Content="{DynamicResource Str_P1Prewarm}"
+                                          ToolTip="{DynamicResource Str_Tip_Prewarm}"
+                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
+                                          Checked="OnPrewarmChanged" Unchecked="OnPrewarmChanged" />
+
+                                <TextBox x:Name="EngineStatus" Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
+                                         Text="{DynamicResource Str_EngineChecking}" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 下载中内容列表（无活动/暂停/失败任务时自动折叠，与下载页实时同步） -->
+                        <Border x:Name="SettingsDownloadsCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,10">
+                                    <TextBox x:Name="SettingsDownloadsTitle" Text="{DynamicResource Str_DlQueueCardTitle}" Style="{StaticResource SelectableSectionTitle}" Margin="0" VerticalAlignment="Center" />
+                                    <TextBlock Text="{DynamicResource Str_DlBgHint}" FontSize="{DynamicResource FontSizeXs}"
+                                               Foreground="{DynamicResource BrushTextMuted}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                </Grid>
+                                <StackPanel x:Name="SettingsDownloadsPanel" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 模块 2：本地翻译方式与独立卸载策略 -->
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBox Text="{DynamicResource Str_P1SecWorkMode}" Style="{StaticResource SelectableSectionTitle}" />
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4"
+                                            ToolTip="{DynamicResource Str_Tip_WorkMode}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000">
+                                    <RadioButton x:Name="WorkModeTextOcrRadio" Content="{DynamicResource Str_P1ModeTextOcr}" GroupName="localWorkMode"
+                                                 IsChecked="True" VerticalAlignment="Center"
+                                                 Checked="OnLocalWorkModeChanged" />
+                                    <RadioButton x:Name="WorkModeVisionRadio" Content="{DynamicResource Str_P1ModeVision}" GroupName="localWorkMode"
+                                                 Margin="22,0,0,0" VerticalAlignment="Center"
+                                                 Checked="OnLocalWorkModeChanged" />
+                                </StackPanel>
+
                                 <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,14" />
 
                                 <TextBox Text="{DynamicResource Str_P1SubUnload}" Style="{StaticResource SelectableSubGroupTitle}"
                                          ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
-                                <Grid>
+
+                                <Grid x:Name="TextOcrUnloadPanel">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
@@ -850,20 +907,24 @@
                                               ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                 </Grid>
 
-                                <Border Height="1" Background="{DynamicResource BrushDivider}" Margin="0,14" />
-
-                                <TextBox Text="{DynamicResource Str_P1SubPrewarm}" Style="{StaticResource SelectableSubGroupTitle}"
-                                         ToolTip="{DynamicResource Str_Tip_Prewarm}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
-                                <CheckBox x:Name="PrewarmModelBox"
-                                          Content="{DynamicResource Str_P1Prewarm}"
-                                          ToolTip="{DynamicResource Str_Tip_Prewarm}"
-                                          ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000"
-                                          Checked="OnPrewarmChanged" Unchecked="OnPrewarmChanged" />
+                                <Grid x:Name="VisionUnloadPanel" Visibility="Collapsed">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="134" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox Grid.Column="0" x:Name="VisionUnloadLabel" Text="{DynamicResource Str_P1LblVisionUnload}" Style="{StaticResource SelectableFieldLabel}"
+                                             ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Column="1"
+                                              x:Name="VisionUnloadBox" Width="286" HorizontalAlignment="Left"
+                                              MaxDropDownHeight="206"
+                                              ToolTipService.ShowOnDisabled="True"
+                                              ToolTip="{DynamicResource Str_Tip_Unload}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                </Grid>
                             </StackPanel>
                         </Border>
 
-                        <!-- 模块 2：本地翻译模型 -->
-                        <Border Style="{StaticResource Card}">
+                        <!-- 模块 3a：本地翻译模型（纯文本模式，扫描 text-models\） -->
+                        <Border x:Name="TextModelCard" Style="{StaticResource Card}">
                             <StackPanel>
                                 <Grid Margin="0,0,0,10">
                                     <TextBox x:Name="LocalModelsTitle" Text="{DynamicResource Str_P1SecModels}" Style="{StaticResource SelectableSectionTitle}"
@@ -871,11 +932,9 @@
                                              ToolTip="{DynamicResource Str_Tip_LocalModelsSec}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                         <Button x:Name="AddModelButton" Content="{DynamicResource Str_P1AddModel}" Style="{StaticResource FlatButton}"
-                                                Click="OnAddModelMenuClick" ToolTip="{DynamicResource Str_P1AddModelTip}" />
+                                                Click="OnAddCustomModelClick" ToolTip="{DynamicResource Str_P1AddModelTip}" />
                                         <Button x:Name="AutoScanModelsButton" Content="{DynamicResource Str_P1AutoScan}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnAutoScanModelsClick" ToolTip="{DynamicResource Str_P1AutoScanModelsTip}" />
-                                        <Button Content="{DynamicResource Str_P1DownloadModels}" Tag="model" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
-                                                Click="OnOpenComponentsClick" ToolTip="{DynamicResource Str_P1DownloadModelsTip}" />
                                         <Button Content="{DynamicResource Str_P1ModelsFolder}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnOpenModelsFolder" />
                                         <Button x:Name="RefreshButton" Content="{DynamicResource Str_Refresh}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
@@ -883,7 +942,6 @@
                                     </StackPanel>
                                 </Grid>
 
-                                <!-- 按 74:26 比例收窄模型列表，窗口缩放时同步缩放并保留右侧整页滚动通道 -->
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="74*" />
@@ -898,65 +956,62 @@
                                         </StackPanel>
                                         <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource BrushSubPanelBg}"
                                                 MinHeight="110" MaxHeight="220">
-                                        <ListBox x:Name="ModelList" BorderThickness="0" Background="Transparent"
-                                                 ItemContainerStyle="{StaticResource ModelListItemStyle}"
-                                                 ScrollViewer.CanContentScroll="False"
-                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                                 HorizontalContentAlignment="Stretch">
-                                            <ListBox.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Grid Margin="6,6">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
+                                            <ListBox x:Name="ModelList" BorderThickness="0" Background="Transparent"
+                                                     ItemContainerStyle="{StaticResource ModelListItemStyle}"
+                                                     ScrollViewer.CanContentScroll="False"
+                                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                     HorizontalContentAlignment="Stretch">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="6,6">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
 
-                                                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding DisplayName}" FontSize="{DynamicResource FontSizeBase}" FontWeight="Medium"
-                                                                       Foreground="{DynamicResource BrushTextPrimary}" TextTrimming="CharacterEllipsis" />
-                                                            <TextBlock Text="{Binding Subtitle}" FontSize="{DynamicResource FontSizeXs}"
-                                                                       Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0"
-                                                                       TextTrimming="CharacterEllipsis" />
-                                                        </StackPanel>
+                                                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding DisplayName}" FontSize="{DynamicResource FontSizeBase}" FontWeight="Medium"
+                                                                           Foreground="{DynamicResource BrushTextPrimary}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Text="{Binding Subtitle}" FontSize="{DynamicResource FontSizeXs}"
+                                                                           Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0"
+                                                                           TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
 
-                                                        <Border Grid.Column="1" Background="{DynamicResource BrushAccentSoft}" CornerRadius="4"
-                                                                Padding="7,2" Margin="8,0" VerticalAlignment="Center"
-                                                                Visibility="{Binding BadgeVisibility}">
-                                                            <TextBlock Text="{Binding Badge}" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
-                                                        </Border>
+                                                            <Border Grid.Column="1" Background="{DynamicResource BrushAccentSoft}" CornerRadius="4"
+                                                                    Padding="7,2" Margin="8,0" VerticalAlignment="Center"
+                                                                    Visibility="{Binding BadgeVisibility}">
+                                                                <TextBlock Text="{Binding Badge}" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
+                                                            </Border>
 
-                                                        <Button Grid.Column="2" Content="{DynamicResource Str_Remove}"
-                                                                Style="{StaticResource FlatButton}"
-                                                                VerticalAlignment="Center"
-                                                                Margin="0,0,6,0"
-                                                                Visibility="{Binding RemoveVisibility}"
-                                                                Tag="{Binding}"
-                                                                Click="OnRemoveCustomModelClick" />
+                                                            <Button Grid.Column="2" Content="{DynamicResource Str_Remove}"
+                                                                    Style="{StaticResource FlatButton}"
+                                                                    VerticalAlignment="Center"
+                                                                    Margin="0,0,6,0"
+                                                                    Visibility="{Binding RemoveVisibility}"
+                                                                    Tag="{Binding}"
+                                                                    Click="OnRemoveTextModelClick" />
 
-                                                        <Button Grid.Column="3" Content="{Binding UseText}"
-                                                                IsEnabled="{Binding UseEnabled}"
-                                                                Style="{StaticResource FlatButton}"
-                                                                VerticalAlignment="Center"
-                                                                Visibility="{Binding UseVisibility}"
-                                                                Tag="{Binding}"
-                                                                Click="OnUseModelClick" />
-                                                    </Grid>
-                                                </DataTemplate>
-                                            </ListBox.ItemTemplate>
-                                        </ListBox>
-                                    </Border>
+                                                            <Button Grid.Column="3" Content="{Binding UseText}"
+                                                                    IsEnabled="{Binding UseEnabled}"
+                                                                    Style="{StaticResource FlatButton}"
+                                                                    VerticalAlignment="Center"
+                                                                    Visibility="{Binding UseVisibility}"
+                                                                    Tag="{Binding}"
+                                                                    Click="OnUseModelClick" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                        </Border>
                                     </StackPanel>
                                 </Grid>
-
-                                <TextBox x:Name="EngineStatus" Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
-                                         Text="{DynamicResource Str_EngineChecking}" />
                             </StackPanel>
                         </Border>
 
-                        <!-- 模块 3：截图 OCR 识别模型（外置 PP-OCR ONNX 纯 CPU 子进程；启用视觉翻译模型时自动停用） -->
-                        <Border Style="{StaticResource Card}">
+                        <!-- 模块 3b：截图 OCR 识别模型（外置 PP-OCR ONNX 纯 CPU 子进程，扫描 ocr-models\） -->
+                        <Border x:Name="OcrModelCard" Style="{StaticResource Card}">
                             <StackPanel>
                                 <Grid Margin="0,0,0,8">
                                     <TextBox x:Name="OcrModelsTitle" Text="{DynamicResource Str_P1SecOcr}" Style="{StaticResource SelectableSectionTitle}"
@@ -967,22 +1022,12 @@
                                                 Click="OnAddCustomOcrDirClick" ToolTip="{DynamicResource Str_P1AddOcrDirTip}" />
                                         <Button x:Name="AutoScanOcrButton" Content="{DynamicResource Str_P1AutoScan}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnAutoScanOcrDirsClick" ToolTip="{DynamicResource Str_P1AutoScanOcrTip}" />
-                                        <Button Content="{DynamicResource Str_P1DownloadComp}" Tag="ocr" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
-                                                Click="OnOpenComponentsClick" ToolTip="{DynamicResource Str_P1DownloadCompTip}" />
                                         <Button Content="{DynamicResource Str_P1OcrFolder}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnOpenOcrModelsFolder" />
                                         <Button Content="{DynamicResource Str_Refresh}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
                                                 Click="OnRefreshOcrClick" />
                                     </StackPanel>
                                 </Grid>
-
-                                <Border x:Name="OcrVisionOverrideNotice" Visibility="Collapsed"
-                                        Background="{DynamicResource BrushAccentSoft}" BorderBrush="{DynamicResource BrushAccent}"
-                                        BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="0,0,0,10">
-                                    <TextBox Text="{DynamicResource Str_OcrVisionOverrideNotice}"
-                                             Style="{StaticResource SelectableHintText}"
-                                             Foreground="{DynamicResource BrushAccent}" FontWeight="SemiBold" />
-                                </Border>
 
                                 <StackPanel x:Name="OcrCardBody">
                                     <Grid Margin="0,2,0,10">
@@ -1014,7 +1059,93 @@
                                             </StackPanel>
                                             <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource BrushSubPanelBg}"
                                                     MinHeight="110" MaxHeight="185">
-                                            <ListBox x:Name="OcrModelList" BorderThickness="0" Background="Transparent"
+                                                <ListBox x:Name="OcrModelList" BorderThickness="0" Background="Transparent"
+                                                         ItemContainerStyle="{StaticResource ModelListItemStyle}"
+                                                         ScrollViewer.CanContentScroll="False"
+                                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                         HorizontalContentAlignment="Stretch">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Grid Margin="6,6">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                </Grid.ColumnDefinitions>
+
+                                                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding DisplayName}" FontSize="{DynamicResource FontSizeBase}" FontWeight="Medium"
+                                                                               Foreground="{DynamicResource BrushTextPrimary}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Text="{Binding Subtitle}" FontSize="{DynamicResource FontSizeXs}"
+                                                                               Foreground="{DynamicResource BrushTextMuted}" Margin="0,2,0,0"
+                                                                               TextTrimming="CharacterEllipsis" />
+                                                                </StackPanel>
+
+                                                                <Border Grid.Column="1" Background="{DynamicResource BrushAccentSoft}" CornerRadius="4"
+                                                                        Padding="7,2" Margin="8,0" VerticalAlignment="Center"
+                                                                        Visibility="{Binding BadgeVisibility}">
+                                                                    <TextBlock Text="{Binding Badge}" FontSize="{DynamicResource FontSizeXs}" FontWeight="SemiBold" Foreground="{DynamicResource BrushAccent}" />
+                                                                </Border>
+
+                                                                <Button Grid.Column="2" Content="{DynamicResource Str_Remove}"
+                                                                        Style="{StaticResource FlatButton}"
+                                                                        VerticalAlignment="Center" Margin="0,0,6,0"
+                                                                        Visibility="{Binding RemoveVisibility}"
+                                                                        Tag="{Binding}" Click="OnRemoveOcrModelClick" />
+
+                                                                <Button Grid.Column="3" Content="{Binding UseText}"
+                                                                        IsEnabled="{Binding UseEnabled}"
+                                                                        Style="{StaticResource FlatButton}"
+                                                                        VerticalAlignment="Center"
+                                                                        Visibility="{Binding UseVisibility}"
+                                                                        Tag="{Binding}" Click="OnUseOcrModelClick" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+                                            </Border>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <TextBox x:Name="OcrEngineStatus" Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
+                                             Text="" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 模块 3c：视觉一体模型（扫描 vision-models\，同时承担划词与 Alt+S 看图直译） -->
+                        <Border x:Name="VisionModelCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,10">
+                                    <TextBox x:Name="VisionModelsTitle" Text="{DynamicResource Str_P1SecVision}" Style="{StaticResource SelectableSectionTitle}"
+                                             Margin="0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                             ToolTip="{DynamicResource Str_Tip_VisionModelsSec}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button x:Name="AddVisionModelButton" Content="{DynamicResource Str_P1AddVisionPair}" Style="{StaticResource FlatButton}"
+                                                Click="OnAddCustomVisionModelClick" ToolTip="{DynamicResource Str_P1AddVisionTip}" />
+                                        <Button Content="{DynamicResource Str_P1VisionFolder}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnOpenVisionModelsFolder" />
+                                        <Button x:Name="RefreshVisionButton" Content="{DynamicResource Str_Refresh}" Style="{StaticResource FlatButton}" Margin="6,0,0,0"
+                                                Click="OnRefreshVisionClick" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="74*" />
+                                        <ColumnDefinition Width="26*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,6">
+                                            <TextBox Text="{DynamicResource Str_P1SortLabel}" Style="{StaticResource SelectableHintText}"
+                                                     FontSize="{DynamicResource FontSizeXs}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                            <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="VisionModelSortBox" Style="{StaticResource CompactSortComboBox}"
+                                                      SelectionChanged="OnVisionModelSortChanged" />
+                                        </StackPanel>
+                                        <Border BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Background="{DynamicResource BrushSubPanelBg}"
+                                                MinHeight="110" MaxHeight="220">
+                                            <ListBox x:Name="VisionModelList" BorderThickness="0" Background="Transparent"
                                                      ItemContainerStyle="{StaticResource ModelListItemStyle}"
                                                      ScrollViewer.CanContentScroll="False"
                                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -1045,27 +1176,29 @@
 
                                                             <Button Grid.Column="2" Content="{DynamicResource Str_Remove}"
                                                                     Style="{StaticResource FlatButton}"
-                                                                    VerticalAlignment="Center" Margin="0,0,6,0"
+                                                                    VerticalAlignment="Center"
+                                                                    Margin="0,0,6,0"
                                                                     Visibility="{Binding RemoveVisibility}"
-                                                                    Tag="{Binding}" Click="OnRemoveCustomOcrDirClick" />
+                                                                    Tag="{Binding}"
+                                                                    Click="OnRemoveVisionModelClick" />
 
                                                             <Button Grid.Column="3" Content="{Binding UseText}"
                                                                     IsEnabled="{Binding UseEnabled}"
                                                                     Style="{StaticResource FlatButton}"
                                                                     VerticalAlignment="Center"
                                                                     Visibility="{Binding UseVisibility}"
-                                                                    Tag="{Binding}" Click="OnUseOcrModelClick" />
+                                                                    Tag="{Binding}"
+                                                                    Click="OnUseVisionModelClick" />
                                                         </Grid>
                                                     </DataTemplate>
                                                 </ListBox.ItemTemplate>
                                             </ListBox>
-                                            </Border>
-                                        </StackPanel>
-                                    </Grid>
+                                        </Border>
+                                    </StackPanel>
+                                </Grid>
 
-                                    <TextBox x:Name="OcrEngineStatus" Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
-                                             Text="" />
-                                </StackPanel>
+                                <TextBox Style="{StaticResource SelectableHintText}" Margin="0,10,0,0"
+                                         Text="{DynamicResource Str_P1VisionModeHint}" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -1225,7 +1358,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="168" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblFont}" Style="{StaticResource SelectableFieldLabel}" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="FontScaleSlider"
@@ -1242,7 +1375,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="168" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblOpacity}" Style="{StaticResource SelectableFieldLabel}"
                                              ToolTip="{DynamicResource Str_Tip_Opacity}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
@@ -1279,7 +1412,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="168" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblWidth}" Style="{StaticResource SelectableFieldLabel}"
                                              ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
@@ -1297,12 +1430,12 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="168" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblSrcHeight}" Style="{StaticResource SelectableFieldLabel}"
                                              ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
                                     <Slider PreviewMouseWheel="OnComboWheel" Grid.Column="1" x:Name="PopupSourceHeightSlider"
-                                            Minimum="60" Maximum="240" Value="96"
+                                            Minimum="60" Maximum="420" Value="96"
                                             TickFrequency="12" IsSnapToTickEnabled="True"
                                             VerticalAlignment="Center" Margin="0,0,10,0"
                                             ValueChanged="OnPopupSourceHeightChanged" />
@@ -1315,7 +1448,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="134" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="168" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox Grid.Column="0" Text="{DynamicResource Str_P3LblResHeight}" Style="{StaticResource SelectableFieldLabel}"
                                              ToolTip="{DynamicResource Str_Tip_PopupSize}" ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="20000" />
@@ -1496,13 +1629,22 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P5LblVoiceZh}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10" />
-                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="0" Grid.Column="1" x:Name="TtsVoiceZhBox"
-                                              Width="286" MaxDropDownHeight="206" HorizontalAlignment="Left" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="0" Grid.Column="0" Text="{DynamicResource Str_P5LblTtsLang}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10" />
+                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="0" Grid.Column="1" x:Name="TtsLangBox"
+                                              Width="286" MaxDropDownHeight="206" HorizontalAlignment="Left" Margin="0,0,0,10"
+                                              SelectionChanged="OnTtsLangChanged" />
 
-                                    <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P5LblVoiceEn}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10" />
-                                    <ComboBox PreviewMouseWheel="OnComboWheel" Grid.Row="1" Grid.Column="1" x:Name="TtsVoiceEnBox"
-                                              Width="286" MaxDropDownHeight="206" HorizontalAlignment="Left" Margin="0,0,0,10" />
+                                    <TextBox Grid.Row="1" Grid.Column="0" Text="{DynamicResource Str_P5LblTtsVoice}" Style="{StaticResource SelectableFieldLabel}" Margin="0,0,0,10" />
+                                    <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Margin="0,0,0,10">
+                                        <ComboBox PreviewMouseWheel="OnComboWheel" x:Name="TtsVoiceBox"
+                                                  Width="286" MaxDropDownHeight="206" HorizontalAlignment="Left"
+                                                  ToolTip="{Binding SelectedItem, RelativeSource={RelativeSource Self}}"
+                                                  ToolTipService.InitialShowDelay="250"
+                                                  SelectionChanged="OnTtsVoiceChanged" />
+                                        <Button x:Name="TtsPreviewButton" Content="{DynamicResource Str_P5BtnPreview}"
+                                                Style="{StaticResource FlatButton}" Margin="10,0,0,0" Padding="12,5"
+                                                Click="OnTtsPreviewClick" />
+                                    </StackPanel>
 
                                     <TextBox Grid.Row="2" Grid.Column="0" Text="{DynamicResource Str_P5LblRate}" Style="{StaticResource SelectableFieldLabel}" />
                                     <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
@@ -1515,7 +1657,23 @@
                                     </StackPanel>
                                 </Grid>
 
-                                <TextBox x:Name="TtsHint" Style="{StaticResource SelectableHintText}" Margin="134,8,0,0" Visibility="Collapsed" Text="" />
+                                <StackPanel x:Name="TtsMissingPanel" Margin="134,8,0,0" Visibility="Collapsed">
+                                    <TextBox x:Name="TtsHint" Style="{StaticResource SelectableHintText}" Text="" />
+                                    <Button x:Name="OpenWinSpeechButton" Content="{DynamicResource Str_P5BtnWinSpeech}"
+                                            Style="{StaticResource FlatButton}" HorizontalAlignment="Left" Margin="0,6,0,0" Padding="10,4.5"
+                                            Click="OnOpenWinSpeechClick" />
+                                </StackPanel>
+
+                                <TextBlock Margin="134,10,0,0" TextWrapping="Wrap"
+                                           FontSize="{DynamicResource FontSizeHint}"
+                                           Foreground="{DynamicResource BrushTextMuted}">
+                                    <Run Text="{DynamicResource Str_P5NaturalVoiceGuide}" />
+                                    <Hyperlink NavigateUri="https://github.com/gexgd0419/NaturalVoiceSAPIAdapter"
+                                               Foreground="{DynamicResource BrushAccent}"
+                                               RequestNavigate="OnHyperlinkNavigate">
+                                        <Run Text="GitHub: NaturalVoiceSAPIAdapter" />
+                                    </Hyperlink>
+                                </TextBlock>
                             </StackPanel>
                         </Border>
 

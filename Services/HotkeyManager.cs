@@ -154,6 +154,124 @@ public sealed class HotkeyManager : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// 使用一次性 message-only 句柄即时探测系统热键是否可用（注册后立刻注销，不常驻任何内存）。
+    /// </summary>
+    public static bool TryProbeSystemAvailable(string spec, out string error)
+    {
+        if (!TryParse(spec, out var modifiers, out var vk, out error))
+            return false;
+
+        var sink = new MessageSink(_ => { });
+        try
+        {
+            if (sink.Handle == IntPtr.Zero)
+            {
+                error = "";
+                return true;
+            }
+
+            const int probeId = 0x7E01;
+            if (!RegisterHotKey(sink.Handle, probeId, modifiers | MOD_NOREPEAT, vk))
+            {
+                error = "system_occupied";
+                return false;
+            }
+            UnregisterHotKey(sink.Handle, probeId);
+            error = "";
+            return true;
+        }
+        finally
+        {
+            if (sink.Handle != IntPtr.Zero) sink.DestroyHandle();
+        }
+    }
+
+    /// <summary>返回常见 Windows / 办公 / 截图热键冲突提示；无已知高频冲突则返回 null。</summary>
+    public static string? GetCommonConflictLabel(string? spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec) || !TryParse(spec, out var mod, out var vk, out _))
+            return null;
+
+        var key = (WinForms.Keys)vk;
+        var hasCtrl = (mod & MOD_CONTROL) != 0;
+        var hasAlt = (mod & MOD_ALT) != 0;
+        var hasShift = (mod & MOD_SHIFT) != 0;
+        var hasWin = (mod & MOD_WIN) != 0;
+
+        if (hasWin)
+        {
+            return (hasShift, key) switch
+            {
+                (true, WinForms.Keys.S) => "Windows 截图",
+                (false, WinForms.Keys.V) => "Windows 剪贴板",
+                (false, WinForms.Keys.L) => "Windows 锁屏",
+                (false, WinForms.Keys.D) => "Windows 桌面",
+                (false, WinForms.Keys.E) => "文件资源管理器",
+                (false, WinForms.Keys.R) => "Windows 运行",
+                (false, WinForms.Keys.S) => "Windows 搜索",
+                _ => "Windows 系统键",
+            };
+        }
+
+        if (hasCtrl && !hasAlt && !hasShift)
+        {
+            return key switch
+            {
+                WinForms.Keys.C => "系统复制 (Ctrl+C)",
+                WinForms.Keys.V => "系统粘贴 (Ctrl+V)",
+                WinForms.Keys.X => "系统剪切 (Ctrl+X)",
+                WinForms.Keys.Z => "系统撤销 (Ctrl+Z)",
+                WinForms.Keys.Y => "系统重做 (Ctrl+Y)",
+                WinForms.Keys.A => "全选 (Ctrl+A)",
+                WinForms.Keys.S => "保存 (Ctrl+S)",
+                WinForms.Keys.F => "查找 (Ctrl+F)",
+                WinForms.Keys.P => "打印 (Ctrl+P)",
+                WinForms.Keys.W => "关闭标签/窗口 (Ctrl+W)",
+                WinForms.Keys.T => "新建标签 (Ctrl+T)",
+                WinForms.Keys.N => "新建窗口 (Ctrl+N)",
+                _ => null,
+            };
+        }
+
+        if (hasCtrl && hasAlt && !hasShift)
+        {
+            return key switch
+            {
+                WinForms.Keys.A => "QQ/微信截图",
+                WinForms.Keys.W => "微信唤醒",
+                WinForms.Keys.Z => "QQ 提取消息",
+                WinForms.Keys.Delete => "Windows 安全选项",
+                _ => null,
+            };
+        }
+
+        if (!hasCtrl && hasAlt && !hasShift)
+        {
+            return key switch
+            {
+                WinForms.Keys.A => "微信截图",
+                WinForms.Keys.F4 => "关闭窗口 (Alt+F4)",
+                WinForms.Keys.Tab => "切换窗口 (Alt+Tab)",
+                WinForms.Keys.Space => "窗口菜单 (Alt+Space)",
+                _ => null,
+            };
+        }
+
+        if (hasCtrl && !hasAlt && hasShift)
+        {
+            return key switch
+            {
+                WinForms.Keys.Escape => "任务管理器",
+                WinForms.Keys.S => "浏览器网页截图 / 另存为",
+                WinForms.Keys.A => "浏览器标签搜索 / 截图",
+                _ => null,
+            };
+        }
+
+        return null;
+    }
+
     public void Dispose()
     {
         Unregister();

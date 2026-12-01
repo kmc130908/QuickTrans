@@ -11,9 +11,12 @@ namespace QuickTrans.Views;
 
 public partial class PopupWindow : Window
 {
+    private const int GWL_STYLE = -16;
     private const int GWL_EXSTYLE = -20;
+    private const int WS_POPUP = unchecked((int)0x80000000);
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const uint GA_ROOTOWNER = 3;
 
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const uint SWP_NOSIZE = 0x0001;
@@ -51,6 +54,11 @@ public partial class PopupWindow : Window
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    private const int ASFW_ANY = -1;
+
+    [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     [DllImport("user32.dll")]
@@ -58,6 +66,12 @@ public partial class PopupWindow : Window
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
@@ -268,6 +282,7 @@ public partial class PopupWindow : Window
             _timedCloseTimer.Stop();
             if (!TimedCloseEnabled || _pinned || _isInferring || _isSpeaking) return;
             if (_inputMode || _editingSource) return;
+            QuickTrans.App.Log("close: timed");
             Close();
         };
 
@@ -330,6 +345,8 @@ public partial class PopupWindow : Window
     private void OnAnyMouseDownRaise(object sender, MouseButtonEventArgs e)
     {
         if (Topmost) return;
+        // 点到按钮/滚动条/输入框时让控件自身正常完成单击事件，不在 PreviewMouseDown 改窗口样式抢打断鼠标状态
+        if (IsInteractive(e.OriginalSource as DependencyObject)) return;
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
 
@@ -510,6 +527,7 @@ public partial class PopupWindow : Window
             {
                 var cfg = QuickTrans.Models.AppConfig.Load();
                 QuickTrans.Services.I18n.Apply(cfg.UiLanguage, Resources);
+                QuickTrans.Services.UiQualityHelper.ApplyWindowIcon(this, cfg.TrayIconStyle);
                 AutoCloseEnabled = cfg.PopupAutoClose;
                 AutoCloseSeconds = cfg.PopupAutoCloseSeconds;
                 AutoClosePauseOnHover = cfg.PopupAutoClosePauseOnHover;
@@ -517,6 +535,8 @@ public partial class PopupWindow : Window
                 TimedCloseSeconds = cfg.PopupTimedCloseSeconds;
                 ApplyTheme(cfg.Theme, cfg.PopupOpacity);
                 ApplyLayoutAndFont(cfg);
+                if (cfg.QuickLanguages is { Count: > 0 })
+                    ConfigureLanguages(cfg.QuickLanguages, _currentTarget);
                 ApplyTtsVisibility(cfg.TtsEnabled);
                 ApplyHotkeyHints(cfg.OcrHotkey, cfg.ReplaceHotkey);
             }
@@ -559,6 +579,8 @@ public partial class PopupWindow : Window
         _lostFocusOnce = false;
         Topmost = false;
         SetNoActivate(false);
+        // 放行任意子进程（设置页/历史窗）在单击后直接抢占前台并前置显示
+        try { AllowSetForegroundWindow(ASFW_ANY); } catch { }
         SlowStreaming();
     }
 
@@ -576,16 +598,73 @@ public partial class PopupWindow : Window
         SyncAuxWindowState(historyHwnd != IntPtr.Zero);
     }
 
+    private static bool IsSameWindowFamily(IntPtr fg, IntPtr sourceHwnd)
+    {
+        if (fg == IntPtr.Zero || sourceHwnd == IntPtr.Zero) return true;
+        if (fg == sourceHwnd) return true;
+
+        // 来源窗弹出子菜单、下拉框、对话框或 IME 窗口时，GetAncestor(GA_ROOTOWNER) 通常一致
+        var fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+        var srcRoot = GetAncestor(sourceHwnd, GA_ROOTOWNER);
+        if (fgRoot != IntPtr.Zero && fgRoot == srcRoot) return true;
+
+        // Electron / Chrome / Office 中的无 Owner 弹出菜单与悬浮气泡往往同属源进程且带 WS_POPUP
+        _ = GetWindowThreadProcessId(fg, out var fgPid);
+        _ = GetWindowThreadProcessId(sourceHwnd, out var srcPid);
+        if (fgPid != 0 && fgPid == srcPid)
+        {
+            var style = GetWindowLong(fg, GWL_STYLE);
+            if ((style & WS_POPUP) != 0) return true;
+        }
+
+        return false;
+    }
+
+    private bool IsQuickTransAuxWindow(IntPtr fg)
+    {
+        if (fg == IntPtr.Zero) return false;
+        if (_settingsHwnd != IntPtr.Zero)
+        {
+            if (fg == _settingsHwnd) return true;
+            var fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+            var setRoot = GetAncestor(_settingsHwnd, GA_ROOTOWNER);
+            if (fgRoot != IntPtr.Zero && fgRoot == setRoot) return true;
+        }
+        if (_historyHwnd != IntPtr.Zero)
+        {
+            if (fg == _historyHwnd) return true;
+            var fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+            var histRoot = GetAncestor(_historyHwnd, GA_ROOTOWNER);
+            if (fgRoot != IntPtr.Zero && fgRoot == histRoot) return true;
+        }
+
+        _ = GetWindowThreadProcessId(fg, out var pid);
+        if (pid != 0)
+        {
+            try
+            {
+                using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+                if (string.Equals(proc.ProcessName, "QuickTrans", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
     private void SyncAuxWindowState(bool openedNow)
     {
         if (openedNow)
         {
-            _auxOpeningUntilTick = 0;
             _autoCloseTimer.Stop();
             _lostFocusOnce = false;
-            Topmost = false;
-            SetNoActivate(false);
-            SlowStreaming();
+            var fg = GetForegroundWindow();
+            if (IsQuickTransAuxWindow(fg) || Environment.TickCount64 < _auxOpeningUntilTick)
+            {
+                Topmost = false;
+                SetNoActivate(false);
+                SlowStreaming();
+            }
         }
         else if (_settingsHwnd == IntPtr.Zero && _historyHwnd == IntPtr.Zero)
         {
@@ -602,7 +681,7 @@ public partial class PopupWindow : Window
     /// </summary>
     public void StartTimedClose()
     {
-        if (!TimedCloseEnabled || _isInferring || _isSpeaking) return;
+        if (!TimedCloseEnabled || _pinned || _isInferring || _isSpeaking) return;
 
         _timedCloseTimer.Interval = TimeSpan.FromSeconds(Math.Max(1, TimedCloseSeconds));
         _timedCloseTimer.Stop();
@@ -619,6 +698,28 @@ public partial class PopupWindow : Window
 
     private void CheckForeground()
     {
+        var fg = GetForegroundWindow();
+        var auxActive = IsQuickTransAuxWindow(fg) || Environment.TickCount64 < _auxOpeningUntilTick;
+        if (auxActive)
+        {
+            if (Topmost)
+            {
+                Topmost = false;
+                SetNoActivate(false);
+                SlowStreaming();
+            }
+            _autoCloseTimer.Stop();
+            _lostFocusOnce = false;
+            return;
+        }
+
+        if (!Topmost)
+        {
+            Topmost = true;
+            if (!_inputMode && !_editingSource) SetNoActivate(true);
+            ResumeStreaming();
+        }
+
         // 手动输入、原文编辑、已钉住或正在朗读时浮窗不自动关闭
         if (_inputMode || _editingSource || _pinned || _isSpeaking)
         {
@@ -646,20 +747,8 @@ public partial class PopupWindow : Window
             return;
         }
 
-        var fg = GetForegroundWindow();
-
-        // 前台还是来源窗口 → 没失焦
-        if (fg == _sourceHwnd)
-        {
-            _autoCloseTimer.Stop();
-            _lostFocusOnce = false;
-            return;
-        }
-
-        // 前台是设置页 / 历史窗 / 刚发起打开附属窗 → 不算失焦
-        if ((_settingsHwnd != IntPtr.Zero && fg == _settingsHwnd)
-            || (_historyHwnd != IntPtr.Zero && fg == _historyHwnd)
-            || Environment.TickCount64 < _auxOpeningUntilTick)
+        // 前台还是来源窗口或其子弹窗/菜单 → 没失焦
+        if (IsSameWindowFamily(fg, _sourceHwnd))
         {
             _autoCloseTimer.Stop();
             _lostFocusOnce = false;
@@ -764,8 +853,7 @@ public partial class PopupWindow : Window
         InputSubmitButton.Background = QuickTrans.Services.ThemeManager.Brush(t.Accent);
 
         ModePanel.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
-        SpeakButton.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
-        SpeakButton.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextPrimary);
+        ApplySpeakButtonStyle();
         CopyButton.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
         CopyButton.Foreground = QuickTrans.Services.ThemeManager.Brush(t.TextPrimary);
         SettingsButton.Background = QuickTrans.Services.ThemeManager.Brush(t.PillBg);
@@ -790,7 +878,7 @@ public partial class PopupWindow : Window
     public void ApplyLayoutAndFont(QuickTrans.Models.AppConfig cfg)
     {
         var width = cfg.PopupWidth < 460 ? 580 : Math.Clamp(cfg.PopupWidth, 460, 840);
-        var srcH = cfg.PopupSourceMaxHeight <= 0 ? 96 : Math.Clamp(cfg.PopupSourceMaxHeight, 60, 240);
+        var srcH = cfg.PopupSourceMaxHeight <= 0 ? 96 : Math.Clamp(cfg.PopupSourceMaxHeight, 60, 420);
         var resH = cfg.PopupResultMaxHeight <= 0 ? 400 : Math.Clamp(cfg.PopupResultMaxHeight, 220, 680);
         _fontScale = Math.Clamp(cfg.UiFontScale <= 0 ? 1.0 : cfg.UiFontScale, 0.85, 1.35);
 
@@ -798,7 +886,7 @@ public partial class PopupWindow : Window
         SourceScroll.MaxHeight = srcH;
         InputBox.MaxHeight = Math.Max(96, srcH);
         ResultScroll.MaxHeight = resH;
-        MaxHeight = Math.Min(920, srcH + resH + 240);
+        MaxHeight = Math.Min(960, srcH + resH + 240);
 
         var s = _fontScale;
         EngineText.FontSize = Math.Round(12.0 * s, 1);
@@ -1530,11 +1618,15 @@ public partial class PopupWindow : Window
         {
             _autoCloseTimer.Stop();
             _timedCloseTimer.Stop();
+            _lostFocusOnce = false;
+            if (!Topmost) Topmost = true;
+            if (!_inputMode && !_editingSource) SetNoActivate(true);
         }
         else if (_hasResult && TimedCloseEnabled && !_inputMode)
         {
             StartTimedClose();
         }
+        App.Log($"pin toggled: {_pinned}");
     }
 
     /// <summary>把快捷键提示同步到浮窗顶部按钮下方（例如 Alt+S / Alt+R）。</summary>
@@ -1572,14 +1664,46 @@ public partial class PopupWindow : Window
             StartTimedClose();
         }
 
-        // 朗读中高亮，提示用户再点一下停止
-        SpeakButton.Opacity = speaking ? 1.0 : 0.85;
-        SpeakButton.Foreground = speaking
+        // 朗读中使用高对比 Accent 底色 + 白色图标，停止后恢复普通 pill 按钮
+        ApplySpeakButtonStyle();
+    }
+
+    private void ApplySpeakButtonStyle()
+    {
+        SpeakButton.Opacity = _isSpeaking ? 1.0 : 0.85;
+        SpeakButton.Background = _isSpeaking
             ? QuickTrans.Services.ThemeManager.Brush(_theme.Accent)
+            : QuickTrans.Services.ThemeManager.Brush(_theme.PillBg);
+        SpeakButton.Foreground = _isSpeaking
+            ? Brushes.White
             : QuickTrans.Services.ThemeManager.Brush(_theme.TextPrimary);
-        SpeakButton.ToolTip = speaking
+        SpeakButton.ToolTip = _isSpeaking
             ? QuickTrans.Services.I18n.T("Str_PopupSpeakStopTip")
             : QuickTrans.Services.I18n.T("Str_PopupSpeakStartTip");
+    }
+
+    public void ShowTransientNotice(string message, int durationMs = 4500)
+    {
+        var prevText = StatusText.Text;
+        StatusText.Foreground = _theme.IsDark
+            ? QuickTrans.Services.ThemeManager.Brush(Color.FromRgb(0xF0, 0x71, 0x67))
+            : Brushes.Firebrick;
+        StatusText.Text = message;
+
+        var timer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(Math.Max(1500, durationMs)),
+        };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (string.Equals(StatusText.Text, message, StringComparison.Ordinal))
+            {
+                StatusText.Foreground = QuickTrans.Services.ThemeManager.Brush(_theme.TextMuted);
+                StatusText.Text = prevText;
+            }
+        };
+        timer.Start();
     }
 
     /// <summary>根据配置决定是否显示喇叭按钮。</summary>
@@ -1617,6 +1741,7 @@ public partial class PopupWindow : Window
                 && Marshal.ReadInt32(lParam) == VK_ESCAPE
                 && IsVisible
                 && !_closed
+                && !_pinned
                 && !_editingSource)
             {
                 var fg = GetForegroundWindow();
@@ -1624,7 +1749,14 @@ public partial class PopupWindow : Window
                 if (fg != _settingsHwnd && fg != _historyHwnd)
                 {
                     Dispatcher.BeginInvoke(
-                        new Action(() => { if (IsVisible && !_closed && !_editingSource) Close(); }),
+                        new Action(() =>
+                        {
+                            if (IsVisible && !_closed && !_pinned && !_editingSource)
+                            {
+                                App.Log("close: escape");
+                                Close();
+                            }
+                        }),
                         DispatcherPriority.Input);
                 }
             }

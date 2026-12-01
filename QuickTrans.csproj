@@ -14,13 +14,14 @@
     <ApplicationIcon>assets\tray1.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>2.4.0</Version>
+    <Version>2.5.0</Version>
     <Product>QuickTrans</Product>
     <Description>选中即译的桌面划词翻译工具</Description>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
+    <PublishReadyToRun>true</PublishReadyToRun>
     <IncludeNativeLibrariesForSelfExtract Condition="'$(SelfContained)' != 'false'">true</IncludeNativeLibrariesForSelfExtract>
     <!-- 轻量版（框架依赖）标记：用于区分自更新通道与关于页显示 -->
     <DefineConstants Condition="'$(SelfContained)' == 'false'">$(DefineConstants);FRAMEWORK_DEPENDENT</DefineConstants>

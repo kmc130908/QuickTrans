@@ -201,6 +201,22 @@ public static class WindowPlacer
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    private const int SW_RESTORE = 9;
+
+    /// <summary>将已有外部或子进程窗口可靠恢复并提到前台（非置顶），确保单击即可覆盖弹出。</summary>
+    public static void BringHwndToFront(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return;
+        if (IsIconic(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd);
+    }
+
     /// <summary>
     /// 可靠将新启动的子进程窗口展示到前台且严格保持非置顶状态（WS_EX_TOPMOST=false），
     /// 避免在无焦点浮窗触发时闪烁掉到后方，也不会出现意外残留置顶压住浮窗的问题。

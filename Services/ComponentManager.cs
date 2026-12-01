@@ -30,7 +30,9 @@ public sealed class ComponentManager
             "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
     }
 
-    public string ModelsDir => Path.Combine(_baseDir, "models");
+    public string TextModelsDir => Path.Combine(_baseDir, "text-models");
+    public string VisionModelsDir => Path.Combine(_baseDir, "vision-models");
+    public string ModelsDir => TextModelsDir;
     public string EngineDir => Path.Combine(_baseDir, "engine");
     public string EngineCpuDir => Path.Combine(_baseDir, "engine-cpu");
     public string OcrEngineDir => Path.Combine(_baseDir, "ocr-engine");
@@ -70,12 +72,12 @@ public sealed class ComponentManager
             if (IsVisionModelDirReady(target, item.CheckFile))
                 return exact;
 
-            // 检查用户是否已把主模型 + 匹配 mmproj 直接放进了 models\ 根目录
+            // 检查用户是否已把主模型 + 匹配 mmproj 直接放进了 vision-models\ 根目录
             try
             {
-                if (Directory.Exists(ModelsDir))
+                if (Directory.Exists(VisionModelsDir))
                 {
-                    var rootGgufs = Directory.GetFiles(ModelsDir, "*.gguf", SearchOption.TopDirectoryOnly)
+                    var rootGgufs = Directory.GetFiles(VisionModelsDir, "*.gguf", SearchOption.TopDirectoryOnly)
                         .Select(Path.GetFullPath).ToList();
                     var rootMm = rootGgufs.Where(EngineManager.IsMmprojFile).ToList();
                     foreach (var f in rootGgufs.Where(p => !EngineManager.IsMmprojFile(p)))
@@ -190,13 +192,13 @@ public sealed class ComponentManager
     public bool IsInstalled(ComponentItem item, IEnumerable<string>? extraPaths = null) =>
         FindInstalledFile(item, extraPaths) != null;
 
-    /// <summary>判断给定路径是否位于安装目录内部托管目录（models / ocr-engine / ocr-models）。</summary>
+    /// <summary>判断给定路径是否位于安装目录内部托管目录（text-models / vision-models / ocr-engine / ocr-models）。</summary>
     public bool IsInsideManagedDir(string filePath)
     {
         try
         {
             var full = Path.GetFullPath(filePath);
-            foreach (var root in new[] { ModelsDir, OcrEngineDir, OcrModelsDir })
+            foreach (var root in new[] { TextModelsDir, VisionModelsDir, OcrEngineDir, OcrModelsDir })
             {
                 var dir = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 if (full.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
@@ -306,7 +308,7 @@ public sealed class ComponentManager
         progress?.Report(new DownloadProgress(1, 1, "正在安装"));
         if (isArchive)
         {
-            ZipFile.ExtractToDirectory(temp, targetDir, overwriteFiles: true);
+            ExtractZipSafely(temp, targetDir);
             try { File.Delete(temp); } catch { }
         }
         else
@@ -739,5 +741,95 @@ public sealed class ComponentManager
         var matched = FindInstalledFile(item);
         if (matched != null && IsInsideManagedDir(matched) && File.Exists(matched))
             File.Delete(matched);
+    }
+
+    /// <summary>取消下载时清理 .part/.chunks 临时文件与未完成的散落子文件（暂停时不调用）。</summary>
+    public void CleanupPartFiles(ComponentItem item)
+    {
+        try
+        {
+            foreach (var f in Directory.GetFiles(_baseDir, $".download-{item.Id}*", SearchOption.TopDirectoryOnly))
+            {
+                try { File.Delete(f); } catch { }
+            }
+        }
+        catch { }
+
+        if (string.Equals(item.ArchiveKind, "multi", StringComparison.OrdinalIgnoreCase)
+            && item.Files is { Count: > 0 }
+            && FindInstalledFile(item) == null)
+        {
+            var targetDir = Path.Combine(_baseDir, item.Target);
+            if (Directory.Exists(targetDir))
+            {
+                foreach (var cf in item.Files)
+                {
+                    var p = Path.Combine(targetDir, cf.FileName);
+                    try { if (File.Exists(p)) File.Delete(p); } catch { }
+                }
+                try
+                {
+                    var fullTarget = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar);
+                    var managedRoots = new[] { TextModelsDir, VisionModelsDir, OcrModelsDir }
+                        .Select(r => Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar));
+                    if (!managedRoots.Any(r => string.Equals(r, fullTarget, StringComparison.OrdinalIgnoreCase))
+                        && Directory.GetFileSystemEntries(targetDir).Length == 0)
+                    {
+                        Directory.Delete(targetDir, false);
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
+    /// <summary>估算当前已落盘的断点续传字节数（用于在暂停态展示真实进度）。</summary>
+    public long GetPartialBytes(ComponentItem item)
+    {
+        long sum = 0;
+        if (string.Equals(item.ArchiveKind, "multi", StringComparison.OrdinalIgnoreCase)
+            && item.Files is { Count: > 0 })
+        {
+            var targetDir = Path.Combine(_baseDir, item.Target);
+            for (var i = 0; i < item.Files.Count; i++)
+            {
+                var dest = Path.Combine(targetDir, item.Files[i].FileName);
+                try { if (File.Exists(dest)) sum += new FileInfo(dest).Length; } catch { }
+                var part = Path.Combine(_baseDir, $".download-{item.Id}-{i}.part");
+                try { if (File.Exists(part)) sum += new FileInfo(part).Length; } catch { }
+            }
+            return sum;
+        }
+
+        var singlePart = Path.Combine(_baseDir, $".download-{item.Id}.part");
+        try { if (File.Exists(singlePart)) sum += new FileInfo(singlePart).Length; } catch { }
+        return sum;
+    }
+
+    /// <summary>安全解压 zip，拦截任意包含 .. 或越界绝对路径的 Zip Slip 恶意条目。</summary>
+    public static void ExtractZipSafely(string zipPath, string targetDir)
+    {
+        var rootFull = Path.GetFullPath(targetDir);
+        if (!rootFull.EndsWith(Path.DirectorySeparatorChar))
+            rootFull += Path.DirectorySeparatorChar;
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries)
+        {
+            var destPath = Path.GetFullPath(Path.Combine(rootFull, entry.FullName));
+            if (!destPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"压缩包内存在越界路径，已阻止解压：{entry.FullName}");
+
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                Directory.CreateDirectory(destPath);
+                continue;
+            }
+
+            var parent = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+            entry.ExtractToFile(destPath, overwrite: true);
+        }
     }
 }
