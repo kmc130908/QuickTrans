@@ -733,5 +733,14 @@
   "Str_OcrHistoryEmpty": "还没有纯 OCR 复制历史记录",
   "Str_OcrHistoryCountFmt": "共 {0} 条 OCR 记录（最多保留 100 条）",
   "Str_OcrHistoryMatchFmt": "匹配 {0} / {1} 条 OCR 记录",
-  "Str_OcrHistoryClearConfirm": "确定清空全部 OCR 复制历史记录？"
+  "Str_OcrHistoryClearConfirm": "确定清空全部 OCR 复制历史记录？",
+  "Str_CompVar_ocr-ppocrv6-manga": "日漫专精 · Small det + Manga rec（31MB）",
+  "Str_CompName_ocr-ppocrv6-manga": "PP-OCRv6 日漫专精版（Small det + Manga rec + cls，31MB）",
+  "Str_CompDesc_ocr-ppocrv6-manga": "基于 PP-OCRv6 Small 针对日漫/轻小说/竖排气泡与手写拟声词微调的识别模型，搭配 Small 检测与方向分类，生肉漫画与竖排日文识别大幅提升。",
+  "Str_CompVar_ocr-ppocrv5-korean": "韩语专精 · mobile det + korean rec（18MB）",
+  "Str_CompName_ocr-ppocrv5-korean": "PP-OCRv5 韩语专精版（mobile det + korean rec + cls，18MB）",
+  "Str_CompDesc_ocr-ppocrv5-korean": "阿里魔搭 RapidOCR 直连。专为韩语（Hangul）及韩英混排优化的轻量识别网络，韩漫、韩游与韩文界面截图精度优于通用中文模型。",
+  "Str_CompVar_ocr-ppocrv5-eslav": "俄语/东斯拉夫语专精 · mobile det + eslav rec（13MB）",
+  "Str_CompName_ocr-ppocrv5-eslav": "PP-OCRv5 俄语/东斯拉夫语专精版（mobile det + eslav rec + cls，13MB）",
+  "Str_CompDesc_ocr-ppocrv5-eslav": "阿里魔搭 RapidOCR 直连。专为俄语、乌克兰语、白俄罗斯语等西里尔字母及俄英混排优化的轻量识别网络，体积小巧、识别精准。"
 }

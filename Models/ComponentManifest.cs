@@ -82,7 +82,7 @@ public static class DefaultManifest
     private const string EngineRepoBase =
         "https://github.com/kmc130908/QuickTrans/releases/download/v2.0.0";
     private const string OcrEngineRepoBase =
-        "https://github.com/kmc130908/QuickTrans/releases/download/v2.5.0";
+        "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.1";
 
     private const string MsOcrBase =
         "https://modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx";
@@ -99,7 +99,7 @@ public static class DefaultManifest
 
     public static ComponentManifest Create() => new()
     {
-        Version = "4",
+        Version = "5",
         Components = new List<ComponentItem>
         {
             new()
@@ -271,10 +271,10 @@ public static class DefaultManifest
                 Name = "离线 OCR 推理子进程（ONNX Runtime CPU）",
                 Description = "独立外置进程（约 4.7MB 压缩包），纯 CPU 运行零显存占用，关闭内存池累积，用完自动退出不占日常内存。",
                 Kind = "ocr-engine",
-                SizeBytes = 4_939_973L,
+                SizeBytes = 4_940_252L,
                 Url = $"{OcrEngineRepoBase}/ocr-engine.zip",
                 MirrorUrl = $"https://ghfast.top/{OcrEngineRepoBase}/ocr-engine.zip",
-                Sha256 = "7C286A4A2A2B14D1D2C65856524C431B1B5D85D55B906BCD4100593275FB4E38",
+                Sha256 = "68DDC5EAB3F5EBBE9787D7E1C040FC4773FF40EB5908C04EADCA51BAC14F6F33",
                 Target = "ocr-engine",
                 ArchiveKind = "zip",
                 CheckFile = "QuickTrans.OcrWorker.exe",
@@ -357,6 +357,39 @@ public static class DefaultManifest
             },
             new()
             {
+                Id = "ocr-ppocrv6-manga",
+                GroupId = "group-ppocrv6",
+                VariantLabel = "日漫专精 · Small det + Manga rec（31MB）",
+                Name = "PP-OCRv6 日漫专精版（Small det + Manga rec + cls，31MB）",
+                Description = "基于 PP-OCRv6 Small 针对日漫/轻小说/竖排气泡与手写拟声词微调的识别模型，搭配 Small 检测与方向分类，生肉漫画与竖排日文识别大幅提升。",
+                Kind = "ocr-model",
+                SizeBytes = 9_929_594L + 21_143_614L + 1_018_508L + 74_947L,
+                Target = @"ocr-models\ppocr-v6-manga",
+                ArchiveKind = "multi",
+                CheckFile = "ppocr-rec-v6-small-manga.onnx",
+                Files = new List<ComponentFile>
+                {
+                    OcrFile("PP-OCRv6/det/PP-OCRv6_det_small.onnx", 9_929_594L),
+                    new()
+                    {
+                        FileName = "ppocr-rec-v6-small-manga.onnx",
+                        SizeBytes = 21_143_614L,
+                        Url = "https://huggingface.co/fumetodev/PP-OCRv6_small_rec_manga_ONNX/resolve/main/ppocr-rec-v6-small-manga.onnx",
+                        MirrorUrl = "https://hf-mirror.com/fumetodev/PP-OCRv6_small_rec_manga_ONNX/resolve/main/ppocr-rec-v6-small-manga.onnx",
+                        Sha256 = "C5CC5038A98C3DF3E2D37DE5716F603E2B0BCD3536C74078FDD91876A48A25EF",
+                    },
+                    OcrFile("PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", 1_018_508L),
+                    new()
+                    {
+                        FileName = "ppocrv6_dict.txt",
+                        SizeBytes = 74_947L,
+                        Url = "https://modelscope.ai/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt",
+                        MirrorUrl = "https://modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt",
+                    },
+                },
+            },
+            new()
+            {
                 Id = "ocr-ppocrv5-mobile",
                 GroupId = "group-ppocrv5",
                 VariantLabel = "Mobile · 均衡经典（21MB）",
@@ -390,6 +423,58 @@ public static class DefaultManifest
                 {
                     OcrFile("PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx", 4_819_576L),
                     OcrFile("PP-OCRv5/rec/ch_PP-OCRv5_rec_server.onnx", 84_577_022L),
+                    OcrFile("PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", 1_018_508L),
+                },
+            },
+            new()
+            {
+                Id = "ocr-ppocrv5-korean",
+                GroupId = "group-ppocrv5",
+                VariantLabel = "韩语专精 · mobile det + korean rec（18MB）",
+                Name = "PP-OCRv5 韩语专精版（mobile det + korean rec + cls，18MB）",
+                Description = "阿里魔搭 RapidOCR 直连。专为韩语（Hangul）及韩英混排优化的轻量识别网络，韩漫、韩游与韩文界面截图精度优于通用中文模型。",
+                Kind = "ocr-model",
+                SizeBytes = 4_819_576L + 13_488_748L + 1_018_508L,
+                Target = @"ocr-models\ppocr-v5-korean",
+                ArchiveKind = "multi",
+                CheckFile = "korean_PP-OCRv5_rec_mobile.onnx",
+                Files = new List<ComponentFile>
+                {
+                    OcrFile("PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx", 4_819_576L),
+                    new()
+                    {
+                        FileName = "korean_PP-OCRv5_rec_mobile.onnx",
+                        SizeBytes = 13_488_748L,
+                        Url = $"{GlobalOcrBase}/PP-OCRv5/rec/korean_PP-OCRv5_rec_mobile.onnx",
+                        MirrorUrl = $"{MsOcrBase}/PP-OCRv5/rec/korean_PP-OCRv5_rec_mobile.onnx",
+                        Sha256 = "CD6E2EA50F6943CA7271EB8C56A877A5A90720B7047FE9C41A2E541A25773C9B",
+                    },
+                    OcrFile("PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", 1_018_508L),
+                },
+            },
+            new()
+            {
+                Id = "ocr-ppocrv5-eslav",
+                GroupId = "group-ppocrv5",
+                VariantLabel = "俄语/东斯拉夫语专精 · mobile det + eslav rec（13MB）",
+                Name = "PP-OCRv5 俄语/东斯拉夫语专精版（mobile det + eslav rec + cls，13MB）",
+                Description = "阿里魔搭 RapidOCR 直连。专为俄语、乌克兰语、白俄罗斯语等西里尔字母及俄英混排优化的轻量识别网络，体积小巧、识别精准。",
+                Kind = "ocr-model",
+                SizeBytes = 4_819_576L + 7_911_802L + 1_018_508L,
+                Target = @"ocr-models\ppocr-v5-eslav",
+                ArchiveKind = "multi",
+                CheckFile = "eslav_PP-OCRv5_rec_mobile.onnx",
+                Files = new List<ComponentFile>
+                {
+                    OcrFile("PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx", 4_819_576L),
+                    new()
+                    {
+                        FileName = "eslav_PP-OCRv5_rec_mobile.onnx",
+                        SizeBytes = 7_911_802L,
+                        Url = $"{GlobalOcrBase}/PP-OCRv5/rec/eslav_PP-OCRv5_rec_mobile.onnx",
+                        MirrorUrl = $"{MsOcrBase}/PP-OCRv5/rec/eslav_PP-OCRv5_rec_mobile.onnx",
+                        Sha256 = "08705D6721849B1347D26187F15A5E362C431963A2A62BFFF4FEAC578C489AAB",
+                    },
                     OcrFile("PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", 1_018_508L),
                 },
             },

@@ -733,5 +733,14 @@
   "Str_OcrHistoryEmpty": "No OCR copy history yet",
   "Str_OcrHistoryCountFmt": "{0} OCR records (max 100)",
   "Str_OcrHistoryMatchFmt": "Matched {0} / {1} OCR records",
-  "Str_OcrHistoryClearConfirm": "Clear all OCR copy history records?"
+  "Str_OcrHistoryClearConfirm": "Clear all OCR copy history records?",
+  "Str_CompVar_ocr-ppocrv6-manga": "Manga · Small det + Manga rec (31 MB)",
+  "Str_CompName_ocr-ppocrv6-manga": "PP-OCRv6 Japanese Manga Specialist (Small det + Manga rec + cls, 31 MB)",
+  "Str_CompDesc_ocr-ppocrv6-manga": "Fine-tuned on PP-OCRv6 Small for Japanese manga, light novels, vertical speech bubbles, and stylized SFX, paired with Small detection and orientation classification.",
+  "Str_CompVar_ocr-ppocrv5-korean": "Korean · mobile det + korean rec (18 MB)",
+  "Str_CompName_ocr-ppocrv5-korean": "PP-OCRv5 Korean Specialist (mobile det + korean rec + cls, 18 MB)",
+  "Str_CompDesc_ocr-ppocrv5-korean": "Direct from RapidOCR. Lightweight recognizer specialized for Korean (Hangul) and mixed Korean-English text in manhwa, games, and UI screenshots.",
+  "Str_CompVar_ocr-ppocrv5-eslav": "Russian / E. Slavic · mobile det + eslav rec (13 MB)",
+  "Str_CompName_ocr-ppocrv5-eslav": "PP-OCRv5 Russian / East Slavic Specialist (mobile det + eslav rec + cls, 13 MB)",
+  "Str_CompDesc_ocr-ppocrv5-eslav": "Direct from RapidOCR. Compact, accurate recognizer tailored for Cyrillic scripts (Russian, Ukrainian, Belarusian) and mixed Cyrillic-English text."
 }

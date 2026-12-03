@@ -733,5 +733,14 @@
   "Str_OcrHistoryEmpty": "OCR 복사 기록이 없습니다",
   "Str_OcrHistoryCountFmt": "총 {0}개의 OCR 기록 (최대 100개)",
   "Str_OcrHistoryMatchFmt": "{0} / {1}개 OCR 기록 일치",
-  "Str_OcrHistoryClearConfirm": "모든 OCR 복사 기록을 지우시겠습니까?"
+  "Str_OcrHistoryClearConfirm": "모든 OCR 복사 기록을 지우시겠습니까?",
+  "Str_CompVar_ocr-ppocrv6-manga": "일본 만화 특화 · Small det + Manga rec(31MB)",
+  "Str_CompName_ocr-ppocrv6-manga": "PP-OCRv6 일본 만화 특화판(Small det + Manga rec + cls, 31MB)",
+  "Str_CompDesc_ocr-ppocrv6-manga": "PP-OCRv6 Small 기반으로 일본 만화·라이트노벨 세로 말풍선과 손글씨 효과음에 미세조정한 인식 모델로, Small 검출 및 방향 분류와 함께 세로 일본어 인식률을 크게 높입니다.",
+  "Str_CompVar_ocr-ppocrv5-korean": "한국어 특화 · mobile det + korean rec(18MB)",
+  "Str_CompName_ocr-ppocrv5-korean": "PP-OCRv5 한국어 특화판(mobile det + korean rec + cls, 18MB)",
+  "Str_CompDesc_ocr-ppocrv5-korean": "RapidOCR 직연결. 한글 및 한영 혼용에 최적화된 경량 인식 네트워크로 웹툰·게임·한국어 UI 스크린샷에서 범용 중문 모델보다 정확합니다.",
+  "Str_CompVar_ocr-ppocrv5-eslav": "러시아어/동슬라브어 특화 · mobile det + eslav rec(13MB)",
+  "Str_CompName_ocr-ppocrv5-eslav": "PP-OCRv5 러시아어/동슬라브어 특화판(mobile det + eslav rec + cls, 13MB)",
+  "Str_CompDesc_ocr-ppocrv5-eslav": "RapidOCR 직연결. 러시아어·우크라이나어·벨라루스어 등 키릴 문자 및 러영 혼용에 최적화된 초경량 고정밀 인식 모델입니다."
 }

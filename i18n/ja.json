@@ -733,5 +733,14 @@
   "Str_OcrHistoryEmpty": "OCR コピー履歴はまだありません",
   "Str_OcrHistoryCountFmt": "OCR 履歴 {0} 件（最大 100 件）",
   "Str_OcrHistoryMatchFmt": "{0} / {1} 件の OCR 履歴が一致",
-  "Str_OcrHistoryClearConfirm": "すべての OCR コピー履歴を削除しますか？"
+  "Str_OcrHistoryClearConfirm": "すべての OCR コピー履歴を削除しますか？",
+  "Str_CompVar_ocr-ppocrv6-manga": "漫画特化 · Small det + Manga rec（31MB）",
+  "Str_CompName_ocr-ppocrv6-manga": "PP-OCRv6 漫画特化版（Small det + Manga rec + cls, 31MB）",
+  "Str_CompDesc_ocr-ppocrv6-manga": "PP-OCRv6 Small をベースに漫画・ライトノベルの縦書き吹き出しや手書き擬音語向けに微調整した認識モデル。Small 検出と向き分類の組み合わせで縦書き日本語を高精度認識します。",
+  "Str_CompVar_ocr-ppocrv5-korean": "韓国語特化 · mobile det + korean rec（18MB）",
+  "Str_CompName_ocr-ppocrv5-korean": "PP-OCRv5 韓国語特化版（mobile det + korean rec + cls, 18MB）",
+  "Str_CompDesc_ocr-ppocrv5-korean": "RapidOCR 直結。ハングルおよび韓英混在テキストに特化した軽量認識モデルで、韓国漫画・ゲーム・UI スクリーンショットで汎用中国語モデルより高精度です。",
+  "Str_CompVar_ocr-ppocrv5-eslav": "ロシア語/東スラヴ語特化 · mobile det + eslav rec（13MB）",
+  "Str_CompName_ocr-ppocrv5-eslav": "PP-OCRv5 ロシア語/東スラヴ語特化版（mobile det + eslav rec + cls, 13MB）",
+  "Str_CompDesc_ocr-ppocrv5-eslav": "RapidOCR 直結。ロシア語・ウクライナ語・ベラルーシ語などのキリル文字および英露混在に最適化した軽量・高精度モデルです。"
 }
