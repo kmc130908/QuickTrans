@@ -13,6 +13,27 @@ public sealed class AppConfig
     /// <summary>截图 OCR 热键。</summary>
     public string OcrHotkey { get; set; } = "Alt+S";
 
+    /// <summary>纯 OCR 复制文字热键（留空表示禁用）。</summary>
+    public string OcrCopyHotkey { get; set; } = "Alt+C";
+
+    /// <summary>纯 OCR 复制完成后是否显示极简半透明胶囊提示。</summary>
+    public bool OcrCopyToastEnabled { get; set; } = true;
+
+    /// <summary>纯 OCR 复制胶囊提示停留时长（1.0 / 1.5 / 3.0 秒）。</summary>
+    public double OcrCopyToastSeconds { get; set; } = 1.5;
+
+    /// <summary>纯 OCR 复制是否智能合并换行（false=保留屏幕原始分行）。</summary>
+    public bool OcrCopyJoinLines { get; set; } = false;
+
+    /// <summary>是否将纯 OCR 复制记录保存到独立的 ocr_history.json。</summary>
+    public bool OcrCopyHistoryEnabled { get; set; } = true;
+
+    /// <summary>本地大模型（纯文本 / 视觉一体）自动卸载后是否弹出胶囊提示。</summary>
+    public bool ModelUnloadToastEnabled { get; set; } = true;
+
+    /// <summary>模型卸载胶囊提示停留时长（1.0 / 1.5 / 3.0 秒）。</summary>
+    public double ModelUnloadToastSeconds { get; set; } = 1.5;
+
     /// <summary>一键替换翻译热键（翻译选中文字并直接粘贴替换原文）。</summary>
     public string ReplaceHotkey { get; set; } = "Alt+R";
 
@@ -280,9 +301,6 @@ public sealed class AppConfig
     /// <summary>语速百分比，-50 到 100，0 为常速。</summary>
     public int TtsRatePercent { get; set; }
 
-    /// <summary>翻窗关闭时是否停止朗读。</summary>
-    public bool TtsStopOnClose { get; set; } = true;
-
     /// <summary>使用哪套引擎目录：gpu 对应 engine，cpu 对应 engine-cpu。</summary>
     public string EngineVariant { get; set; } = "gpu";
 
@@ -381,6 +399,10 @@ public sealed class AppConfig
             cfg.UnloadMinutes = Math.Clamp(cfg.UnloadMinutes <= 0 ? 5.0 : cfg.UnloadMinutes, 0.5, 10.0);
         if (string.Equals(cfg.VisionUnloadPolicy, "afterMinutes", StringComparison.OrdinalIgnoreCase))
             cfg.VisionUnloadMinutes = Math.Clamp(cfg.VisionUnloadMinutes <= 0 ? 5.0 : cfg.VisionUnloadMinutes, 0.5, 10.0);
+        cfg.OcrCopyHotkey ??= "Alt+C";
+        static double NormToastSeconds(double sec) => sec <= 1.25 ? 1.0 : sec <= 2.25 ? 1.5 : 3.0;
+        cfg.OcrCopyToastSeconds = NormToastSeconds(cfg.OcrCopyToastSeconds);
+        cfg.ModelUnloadToastSeconds = NormToastSeconds(cfg.ModelUnloadToastSeconds);
         cfg.UiLanguage = cfg.UiLanguage?.ToLowerInvariant() switch
         {
             "zh-cn" or "zh_cn" or "zh-hans" or "chinesesimplified" => "zh-CN",

@@ -187,7 +187,7 @@
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <TextBlock x:Name="SourceLabel" Text="{DynamicResource Str_CompSourceLabel}" FontSize="{DynamicResource FontSizeSm}"
                                Foreground="#6B6B75" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <ComboBox x:Name="DownloadSourceBox" Width="220" MinHeight="32" FontSize="{DynamicResource FontSizeSm}"
+                    <ComboBox x:Name="DownloadSourceBox" AutomationProperties.Name="{DynamicResource Str_CompSourceLabel}" Width="220" MinHeight="32" FontSize="{DynamicResource FontSizeSm}"
                               SelectionChanged="OnDownloadSourceChanged">
                         <ComboBoxItem Content="{DynamicResource Str_CompSourceCn}" />
                         <ComboBoxItem Content="{DynamicResource Str_CompSourceGlobal}" />
@@ -228,7 +228,7 @@
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <TextBlock x:Name="SortLabel" Text="{DynamicResource Str_P1SortLabel}" FontSize="12"
                                Foreground="#6B6B75" VerticalAlignment="Center" Margin="0,0,6,0" />
-                    <ComboBox x:Name="CategorySortBox" Width="158" MinHeight="30" FontSize="12"
+                    <ComboBox x:Name="CategorySortBox" AutomationProperties.Name="{DynamicResource Str_P1SortLabel}" Width="158" MinHeight="30" FontSize="12"
                               SelectionChanged="OnCategorySortChanged">
                         <ComboBoxItem Tag="recommended" Content="{DynamicResource Str_CompSortRecommended}" />
                         <ComboBoxItem Tag="size_asc" Content="{DynamicResource Str_SortSizeAsc}" />

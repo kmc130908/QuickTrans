@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using static QuickTrans.Services.NativeMethods;
 using Drawing = System.Drawing;
 using Drawing2D = System.Drawing.Drawing2D;
 using WinForms = System.Windows.Forms;
@@ -479,9 +480,6 @@ public static class TrayMenuStyler
     }
 
     public static bool SupportsWin11MenuFrame => Environment.OSVersion.Version.Build >= 22000;
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     public static void StyleMenu(
         WinForms.ToolStripDropDown menu,

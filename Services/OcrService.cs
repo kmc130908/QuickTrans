@@ -167,6 +167,45 @@ public static class OcrService
         }, ct);
     }
 
+    /// <summary>极速纯 OCR 识别位图（不走视觉大模型），若 offline 模式未就绪自动降级 Windows 系统 OCR。</summary>
+    public static Task<(bool Ok, string Text, string EngineLabel, string Error)> RecognizeBitmapFastAsync(
+        Bitmap bmp,
+        QuickTrans.Models.AppConfig cfg,
+        CancellationToken ct = default)
+    {
+        return Task.Run(async () =>
+        {
+            var baseDir = AppContext.BaseDirectory;
+            var mode = cfg.OcrEngineMode?.ToLowerInvariant() ?? "system";
+            bool offlineReady = OfflineOcrClient.IsReady(baseDir, cfg);
+
+            if (mode == "offline")
+            {
+                if (offlineReady)
+                {
+                    var off = await OfflineOcrClient.RecognizeBitmapAsync(bmp, baseDir, cfg, ct).ConfigureAwait(false);
+                    return (off.Ok, off.Text, "Offline OCR", off.Error);
+                }
+                var sysFallback = await RecognizeBitmapWithStatsAsync(bmp, enablePreprocess: true).ConfigureAwait(false);
+                return (sysFallback.Ok, sysFallback.Text, "Windows OCR", sysFallback.Error);
+            }
+
+            var (ok, text, error, _) = await RecognizeBitmapWithStatsAsync(bmp, enablePreprocess: true).ConfigureAwait(false);
+            if (ok)
+                return (true, text, "Windows OCR", "");
+
+            if (mode == "smart" && offlineReady)
+            {
+                var off = await OfflineOcrClient.RecognizeBitmapAsync(bmp, baseDir, cfg, ct).ConfigureAwait(false);
+                if (off.Ok)
+                    return (true, off.Text, "Offline OCR", "");
+                return (false, "", "Offline OCR", off.Error);
+            }
+
+            return (false, "", "Windows OCR", error);
+        }, ct);
+    }
+
     /// <summary>识别屏幕上指定区域，返回识别到的文字。</summary>
     public static async Task<(bool Ok, string Text, string Error)> RecognizeRegionAsync(
         int x, int y, int width, int height)

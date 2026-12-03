@@ -88,7 +88,7 @@
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <Button x:Name="ReplaceButton" Style="{StaticResource GhostButton}"
+                    <Button x:Name="ReplaceButton" AutomationProperties.Name="{DynamicResource Str_PopupReplaceTitle}" Style="{StaticResource GhostButton}"
                             Padding="8,2.5" Click="OnReplaceClick" Visibility="Collapsed"
                             ToolTip="{DynamicResource Str_PopupReplaceTip}">
                         <StackPanel>
@@ -99,7 +99,7 @@
                                        HorizontalAlignment="Center" Margin="0,1,0,0" />
                         </StackPanel>
                     </Button>
-                    <Button x:Name="OcrButton" Style="{StaticResource GhostButton}"
+                    <Button x:Name="OcrButton" AutomationProperties.Name="{DynamicResource Str_PopupOcrTitle}" Style="{StaticResource GhostButton}"
                             Padding="8,2.5" Click="OnOcrClick" Margin="2,0,0,0"
                             ToolTip="{DynamicResource Str_PopupOcrTip}">
                         <StackPanel>
@@ -110,17 +110,17 @@
                                        HorizontalAlignment="Center" Margin="0,1,0,0" />
                         </StackPanel>
                     </Button>
-                    <Button x:Name="HistoryButton" Style="{StaticResource GhostButton}"
+                    <Button x:Name="HistoryButton" AutomationProperties.Name="{DynamicResource Str_PopupHistoryTip}" Style="{StaticResource GhostButton}"
                             Width="30" Height="30" Foreground="#646876"
                             Click="OnHistoryClick" ToolTip="{DynamicResource Str_PopupHistoryTip}" Margin="3,0,0,0">
                         <v:VectorIcon Data="{StaticResource IconHistory}" Size="15.5" />
                     </Button>
-                    <Button x:Name="PinButton" Style="{StaticResource GhostButton}"
+                    <Button x:Name="PinButton" AutomationProperties.Name="{DynamicResource Str_PopupPinTip}" Style="{StaticResource GhostButton}"
                             Width="30" Height="30" Foreground="#646876" Opacity="0.72"
                             Click="OnPinClick" ToolTip="{DynamicResource Str_PopupPinTip}" Margin="2,0,0,0">
                         <v:VectorIcon Data="{StaticResource IconPin}" Size="15.5" />
                     </Button>
-                    <Button x:Name="CloseButton" Style="{StaticResource GhostButton}"
+                    <Button x:Name="CloseButton" AutomationProperties.Name="{DynamicResource Str_PopupCloseTip}" Style="{StaticResource GhostButton}"
                             Width="30" Height="30" Foreground="#646876"
                             Click="OnCloseClick" ToolTip="{DynamicResource Str_PopupCloseTip}" Margin="2,0,0,0">
                         <v:VectorIcon Data="{StaticResource IconClose}" Size="13" />
@@ -147,13 +147,13 @@
                                    TextWrapping="Wrap" LineHeight="21" />
                     </ScrollViewer>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top" Margin="4,6,7,6">
-                        <Button x:Name="ReOcrButton" Style="{StaticResource PillButton}"
+                        <Button x:Name="ReOcrButton" AutomationProperties.Name="{DynamicResource Str_PopupReOcr}" Style="{StaticResource PillButton}"
                                 Background="#EAF0FC" Foreground="#2F54A8"
                                 Padding="9,4.5" Margin="0,0,5,0" Visibility="Collapsed"
                                 ToolTip="{DynamicResource Str_PopupReOcrTip}" Click="OnReOcrClick">
                             <TextBlock x:Name="ReOcrLabel" Text="{DynamicResource Str_PopupReOcr}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                         </Button>
-                        <Button x:Name="SourceCopyButton" Style="{StaticResource PillButton}"
+                        <Button x:Name="SourceCopyButton" AutomationProperties.Name="{DynamicResource Str_PopupCopySourceTip}" Style="{StaticResource PillButton}"
                                 Background="#F0F1F5" Foreground="#525460"
                                 Padding="8,4.5" Margin="0,0,5,0" Visibility="Collapsed"
                                 ToolTip="{DynamicResource Str_PopupCopySourceTip}" Click="OnSourceCopyClick">
@@ -162,7 +162,7 @@
                                 <TextBlock x:Name="SourceCopyLabel" Text="{DynamicResource Str_PopupCopy}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
-                        <Button x:Name="SourceEditButton" Style="{StaticResource PillButton}"
+                        <Button x:Name="SourceEditButton" AutomationProperties.Name="{DynamicResource Str_PopupEdit}" Style="{StaticResource PillButton}"
                                 Background="#EAF0FC" Foreground="#2F54A8"
                                 Padding="9,4.5" Visibility="Collapsed"
                                 ToolTip="{DynamicResource Str_PopupEditTip}" Click="OnSourceEditClick">
@@ -183,7 +183,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBox x:Name="InputBox" Grid.Column="0" Text="" BorderThickness="0"
+                    <TextBox x:Name="InputBox" AutomationProperties.Name="{DynamicResource Str_PopupSubmitTip}" Grid.Column="0" Text="" BorderThickness="0"
                              Background="Transparent" FontSize="14.5" Foreground="#1A1A1E"
                              TextWrapping="Wrap" AcceptsReturn="True" MaxHeight="110"
                              VerticalScrollBarVisibility="Auto"
@@ -194,7 +194,7 @@
                                 Content="{DynamicResource Str_Cancel}" FontSize="12" Visibility="Collapsed"
                                 Background="#E6E7EE" Foreground="#525460" Padding="11,7"
                                 Margin="0,0,6,0" Click="OnInputCancelClick" ToolTip="{DynamicResource Str_PopupCancelEditTip}" />
-                        <Button x:Name="InputSubmitButton" Style="{StaticResource PillButton}"
+                        <Button x:Name="InputSubmitButton" AutomationProperties.Name="{DynamicResource Str_PopupSubmitTranslate}" Style="{StaticResource PillButton}"
                                 Background="#3B5BA8" Padding="14,5"
                                 Click="OnInputSubmitClick" ToolTip="{DynamicResource Str_PopupSubmitTip}">
                             <StackPanel>
@@ -213,7 +213,7 @@
             <DockPanel Margin="0,10,0,0" x:Name="FooterPanel" Visibility="Collapsed" LastChildFill="True">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                     <!-- 放在「翻译」前面：生成完露出「复制」时左侧/右侧按钮与图标不会横向跳位 -->
-                    <Button x:Name="CopyButton" Style="{StaticResource PillButton}" FontSize="12.5"
+                    <Button x:Name="CopyButton" AutomationProperties.Name="{DynamicResource Str_PopupCopy}" Style="{StaticResource PillButton}" FontSize="12.5"
                             Foreground="#525460" Background="#F0F1F5" Padding="11,5" Margin="0,0,6,0"
                             ToolTip="{DynamicResource Str_PopupCopyTip}" Click="OnCopyClick">
                         <StackPanel Orientation="Horizontal">
@@ -237,12 +237,12 @@
                         </StackPanel>
                     </Border>
 
-                    <Button x:Name="SpeakButton" Style="{StaticResource PillButton}"
+                    <Button x:Name="SpeakButton" AutomationProperties.Name="{DynamicResource Str_PopupSpeakStartTip}" Style="{StaticResource PillButton}"
                             Foreground="#525460" Background="#F0F1F5" Padding="9,5.5" Margin="0,0,5,0"
                             ToolTip="{DynamicResource Str_PopupSpeakStartTip}" Click="OnSpeakClick">
                         <v:VectorIcon Data="{StaticResource IconVolume}" Size="15" />
                     </Button>
-                    <Button x:Name="SettingsButton" Style="{StaticResource PillButton}"
+                    <Button x:Name="SettingsButton" AutomationProperties.Name="{DynamicResource Str_PopupSettingsTip}" Style="{StaticResource PillButton}"
                             Foreground="#525460" Background="#F0F1F5" Padding="9,5.5"
                             ToolTip="{DynamicResource Str_PopupSettingsTip}" Click="OnSettingsClick">
                         <v:VectorIcon Data="{StaticResource IconSettings}" Size="15" />

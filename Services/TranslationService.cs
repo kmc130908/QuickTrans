@@ -1051,9 +1051,10 @@ public static class TranslationService
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(OnlineTimeout);
         using var content = new FormUrlEncodedContent(form);
-        var json = await (await Http.PostAsync(
-                "https://fanyi-api.baidu.com/api/trans/vip/translate", content, timeout.Token))
-            .Content.ReadAsStringAsync(timeout.Token);
+        using var resp = await Http.PostAsync(
+            "https://fanyi-api.baidu.com/api/trans/vip/translate", content, timeout.Token);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadAsStringAsync(timeout.Token);
 
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -1124,8 +1125,9 @@ public static class TranslationService
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(OnlineTimeout);
         using var content = new FormUrlEncodedContent(form);
-        var json = await (await Http.PostAsync("https://openapi.youdao.com/api", content, timeout.Token))
-            .Content.ReadAsStringAsync(timeout.Token);
+        using var resp = await Http.PostAsync("https://openapi.youdao.com/api", content, timeout.Token);
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadAsStringAsync(timeout.Token);
 
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;

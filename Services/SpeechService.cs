@@ -352,20 +352,20 @@ public sealed class SpeechService : IDisposable
             _synthesizing = false;
         }
 
-        if (version != _version)
-        {
-            try { stream.Dispose(); } catch { }
-            return;
-        }
-
         EnsurePlayer();
         lock (_gate)
         {
+            if (version != _version)
+            {
+                try { stream.Dispose(); } catch { }
+                return;
+            }
             _stream = stream;
             _source = MediaSource.CreateFromStream(stream, stream.ContentType);
             _player!.Source = _source;
         }
-        _player!.Play();
+        if (version == _version)
+            _player!.Play();
     }
 
     private Task SpeakViaSapi5Async(string text, string voiceDescription, int ratePercent, int version, CancellationToken ct)
@@ -459,9 +459,11 @@ public sealed class SpeechService : IDisposable
             }
             finally
             {
-                _sapiSpeaking = false;
                 if (ReferenceEquals(_activeSapiVoice, spVoice))
+                {
+                    _sapiSpeaking = false;
                     _activeSapiVoice = null;
+                }
                 if (version == _version)
                     Stopped?.Invoke();
             }

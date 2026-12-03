@@ -209,8 +209,6 @@ public sealed class ComponentManager
         catch { return false; }
     }
 
-    public bool IsInsideModelsDir(string filePath) => IsInsideManagedDir(filePath);
-
     /// <summary>判断是否由本组件项的托管目录安装（手动放入 models 根目录或外部路径只显示「已有」，不可通过此按钮删除）。</summary>
     public bool IsManagedInstall(ComponentItem item, string matchedPath)
     {
@@ -688,7 +686,7 @@ public sealed class ComponentManager
             throw new IOException($"下载不完整（{received}/{total} 字节），请重试续传");
     }
 
-    private static async Task<string> ComputeSha256Async(string path, CancellationToken ct)
+    internal static async Task<string> ComputeSha256Async(string path, CancellationToken ct)
     {
         await using var fs = File.OpenRead(path);
         var hash = await SHA256.HashDataAsync(fs, ct);

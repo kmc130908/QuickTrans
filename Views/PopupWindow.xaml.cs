@@ -6,6 +6,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using static QuickTrans.Services.NativeMethods;
 
 namespace QuickTrans.Views;
 
@@ -27,60 +28,18 @@ public partial class PopupWindow : Window
     private const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
     [DllImport("user32.dll")]
-    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll")]
     private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out POINT lpPoint);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool AllowSetForegroundWindow(int dwProcessId);
-
     private const int ASFW_ANY = -1;
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
-
     private const int VK_LBUTTON = 0x01;
     private static bool IsLeftMousePhysicallyDown() => (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-
-    [DllImport("imm32.dll")]
-    private static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
 
     // ---- Esc 关闭 ----
     // 浮窗是 WS_EX_NOACTIVATE，永远不会拿到键盘焦点，OnKeyDown 收不到 Esc。
@@ -110,23 +69,6 @@ public partial class PopupWindow : Window
 
     private IntPtr _savedImc = IntPtr.Zero;
     private bool _imeDetached;
-
-    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X; public int Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MONITORINFO
-    {
-        public int cbSize;
-        public RECT rcMonitor;
-        public RECT rcWork;
-        public uint dwFlags;
-    }
 
     private QuickTrans.Services.ThemeManager.Palette _theme = QuickTrans.Services.ThemeManager.Light;
     private double _opacity = 1.0;
@@ -989,6 +931,8 @@ public partial class PopupWindow : Window
             Foreground = IdleLangFg,
             ToolTip = QuickTrans.Services.I18n.T("Str_PopupLangManageTip"),
         };
+        System.Windows.Automation.AutomationProperties.SetName(edit, QuickTrans.Services.I18n.T("Str_PopupLangManageTip"));
+        System.Windows.Automation.AutomationProperties.SetAutomationId(edit, "EditQuickLangsButton");
         edit.Click += (_, _) => ToggleLanguageEditor();
         LangPanel.Children.Add(edit);
     }

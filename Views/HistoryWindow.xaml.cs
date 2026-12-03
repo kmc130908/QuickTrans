@@ -10,7 +10,9 @@ public partial class HistoryWindow : Window
 {
     private ThemeManager.Palette _theme;
     private double _fontScale = 1.0;
+    private int _activeTab = 0; // 0 = 翻译历史, 1 = OCR 历史
     private List<HistoryItem> _all = new();
+    private List<OcrHistoryItem> _allOcr = new();
     private HwndSource? _hwndSource;
 
     public HistoryWindow(string? themeSetting = "system")
@@ -92,11 +94,42 @@ public partial class HistoryWindow : Window
         CloseBtn.Background = ThemeManager.Brush(_theme.PillBg);
         CloseBtn.Foreground = ThemeManager.Brush(_theme.TextPrimary);
         StatusText.Foreground = ThemeManager.Brush(_theme.TextMuted);
+        UpdateTabVisuals();
+    }
+
+    private void UpdateTabVisuals()
+    {
+        TabBarBorder.Background = ThemeManager.Brush(_theme.SubPanelBg);
+        TabBarBorder.BorderBrush = ThemeManager.Brush(_theme.Border);
+
+        var activeBg = ThemeManager.Brush(_theme.AccentSoftBg);
+        var activeFg = ThemeManager.Brush(_theme.Accent);
+        var inactiveBg = System.Windows.Media.Brushes.Transparent;
+        var inactiveFg = ThemeManager.Brush(_theme.TextSecondary);
+
+        TabTranslateBtn.Background = _activeTab == 0 ? activeBg : inactiveBg;
+        TabTranslateBtn.Foreground = _activeTab == 0 ? activeFg : inactiveFg;
+        TabTranslateBtn.FontWeight = _activeTab == 0 ? FontWeights.SemiBold : FontWeights.Normal;
+
+        TabOcrBtn.Background = _activeTab == 1 ? activeBg : inactiveBg;
+        TabOcrBtn.Foreground = _activeTab == 1 ? activeFg : inactiveFg;
+        TabOcrBtn.FontWeight = _activeTab == 1 ? FontWeights.SemiBold : FontWeights.Normal;
+    }
+
+    private void OnTabClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && int.TryParse(btn.Tag?.ToString(), out var tab) && tab != _activeTab)
+        {
+            _activeTab = tab;
+            UpdateTabVisuals();
+            Render();
+        }
     }
 
     private void Reload()
     {
         _all = HistoryService.Load();
+        _allOcr = HistoryService.LoadOcr();
         Render();
     }
 
@@ -105,6 +138,12 @@ public partial class HistoryWindow : Window
         ListPanel.Children.Clear();
         var kw = SearchBox.Text?.Trim() ?? "";
         SearchPlaceholder.Visibility = string.IsNullOrEmpty(kw) ? Visibility.Visible : Visibility.Collapsed;
+
+        if (_activeTab == 1)
+        {
+            RenderOcr(kw);
+            return;
+        }
 
         var filtered = string.IsNullOrEmpty(kw)
             ? _all
@@ -118,20 +157,42 @@ public partial class HistoryWindow : Window
 
         if (filtered.Count == 0)
         {
-            ListPanel.Children.Add(new TextBlock
-            {
-                Text = _all.Count == 0 ? I18n.T("Str_HistoryEmpty") : I18n.T("Str_HistoryNoMatch"),
-                FontSize = 13,
-                Foreground = ThemeManager.Brush(_theme.TextMuted),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 60, 0, 0),
-            });
+            ListPanel.Children.Add(BuildEmptyHint(_all.Count == 0 ? I18n.T("Str_HistoryEmpty") : I18n.T("Str_HistoryNoMatch")));
             return;
         }
 
         foreach (var item in filtered)
             ListPanel.Children.Add(BuildCard(item));
     }
+
+    private void RenderOcr(string kw)
+    {
+        var filtered = string.IsNullOrEmpty(kw)
+            ? _allOcr
+            : _allOcr.Where(x => x.Text.Contains(kw, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        StatusText.Text = string.IsNullOrEmpty(kw)
+            ? I18n.Format("Str_OcrHistoryCountFmt", _allOcr.Count)
+            : I18n.Format("Str_OcrHistoryMatchFmt", filtered.Count, _allOcr.Count);
+
+        if (filtered.Count == 0)
+        {
+            ListPanel.Children.Add(BuildEmptyHint(_allOcr.Count == 0 ? I18n.T("Str_OcrHistoryEmpty") : I18n.T("Str_HistoryNoMatch")));
+            return;
+        }
+
+        foreach (var item in filtered)
+            ListPanel.Children.Add(BuildOcrCard(item));
+    }
+
+    private TextBlock BuildEmptyHint(string text) => new()
+    {
+        Text = text,
+        FontSize = 13,
+        Foreground = ThemeManager.Brush(_theme.TextMuted),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        Margin = new Thickness(0, 60, 0, 0),
+    };
 
     private Border BuildCard(HistoryItem item)
     {
@@ -243,6 +304,86 @@ public partial class HistoryWindow : Window
         };
     }
 
+    private Border BuildOcrCard(OcrHistoryItem item)
+    {
+        var stack = new StackPanel();
+
+        var top = new Grid();
+        var meta = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        if (!string.IsNullOrWhiteSpace(item.Engine))
+        {
+            meta.Children.Add(new Border
+            {
+                Background = ThemeManager.Brush(_theme.AccentSoftBg),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(7, 2, 7, 2),
+                Child = new TextBlock
+                {
+                    Text = item.Engine,
+                    FontSize = 10.5,
+                    Foreground = ThemeManager.Brush(_theme.Accent),
+                },
+            });
+        }
+        meta.Children.Add(new TextBlock
+        {
+            Text = $"{item.Time:MM-dd HH:mm}",
+            FontFamily = (System.Windows.Media.FontFamily)FindResource("MonoFont"),
+            FontSize = 10.5,
+            Foreground = ThemeManager.Brush(_theme.TextMuted),
+            Margin = new Thickness(string.IsNullOrWhiteSpace(item.Engine) ? 0 : 8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        top.Children.Add(meta);
+
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var copyBtn = MakeMiniBtn(I18n.T("Str_PopupCopy"));
+        copyBtn.Click += async (_, _) =>
+        {
+            try
+            {
+                ClipboardWatcher.SuppressFor(1200);
+                try { await AppIpcClient.SendAsync("SUPPRESS_CLIPBOARD\t1200", connectTimeoutMs: 400); } catch { }
+                if (TextGrabber.TrySetClipboardText(item.Text))
+                    StatusText.Text = I18n.T("Str_HistoryCopiedSrc");
+            }
+            catch { }
+        };
+        var del = MakeMiniBtn(I18n.T("Str_Delete"));
+        del.Margin = new Thickness(6, 0, 0, 0);
+        del.Click += (_, _) =>
+        {
+            HistoryService.DeleteOcr(item.Id);
+            Reload();
+        };
+
+        actions.Children.Add(copyBtn);
+        actions.Children.Add(del);
+        top.Children.Add(actions);
+        stack.Children.Add(top);
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = item.Text,
+            FontSize = Math.Round(13.5 * _fontScale, 1),
+            Foreground = ThemeManager.Brush(_theme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap,
+            LineHeight = Math.Round(21.5 * _fontScale, 1),
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+
+        return new Border
+        {
+            Background = ThemeManager.Brush(_theme.CardBg),
+            BorderBrush = ThemeManager.Brush(_theme.Border),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14, 11, 14, 12),
+            Margin = new Thickness(0, 0, 0, 10),
+            Child = stack,
+        };
+    }
+
     private Button MakeMiniBtn(string text) => new()
     {
         Content = text,
@@ -257,6 +398,17 @@ public partial class HistoryWindow : Window
 
     private void OnClearAllClick(object sender, RoutedEventArgs e)
     {
+        if (_activeTab == 1)
+        {
+            if (_allOcr.Count == 0) return;
+            var okOcr = MessageBox.Show(this, I18n.T("Str_OcrHistoryClearConfirm"), I18n.T("Str_HistoryClearAll"),
+                MessageBoxButton.OKCancel, MessageBoxImage.Question);
+            if (okOcr != MessageBoxResult.OK) return;
+            HistoryService.ClearOcr();
+            Reload();
+            return;
+        }
+
         if (_all.Count == 0) return;
         var ok = MessageBox.Show(this, I18n.T("Str_HistoryClearConfirm"), I18n.T("Str_HistoryClearAll"),
             MessageBoxButton.OKCancel, MessageBoxImage.Question);

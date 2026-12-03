@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using static QuickTrans.Services.NativeMethods;
 using WinForms = System.Windows.Forms;
 
 namespace QuickTrans.Services;
@@ -17,12 +18,6 @@ public sealed class ClipboardWatcher : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     private sealed class MessageSink : WinForms.NativeWindow
     {

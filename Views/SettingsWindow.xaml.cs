@@ -200,11 +200,20 @@ public partial class SettingsWindow : Window
         ("name_desc", "Str_SortNameDesc"),
     };
 
+    private static readonly (double Seconds, string Key)[] ToastDurationOptions =
+    {
+        (1.0, "Str_ToastDur1s"),
+        (1.5, "Str_ToastDur1_5s"),
+        (3.0, "Str_ToastDur3s"),
+    };
+
     private readonly List<LocalizedOption> _uiLangOpts = new();
     private readonly List<LocalizedOption> _langOpts = new();
     private readonly List<LocalizedOption> _secondaryLangOpts = new();
     private readonly List<LocalizedOption> _ttsLangOpts = new();
     private readonly List<LocalizedOption> _grabOpts = new();
+    private readonly List<LocalizedOption> _ocrToastDurOpts = new();
+    private readonly List<LocalizedOption> _unloadToastDurOpts = new();
     private readonly List<LocalizedOption> _varOpts = new();
     private readonly List<LocalizedOption> _transUnloadOpts = new();
     private readonly List<LocalizedOption> _visionUnloadOpts = new();
@@ -220,12 +229,24 @@ public partial class SettingsWindow : Window
             ? UiLanguageKeys[UiLanguageBox.SelectedIndex]
             : _config.UiLanguage;
 
+    private static readonly DataTemplate LocalizedOptionTemplate = CreateLocalizedOptionTemplate();
+
+    private static DataTemplate CreateLocalizedOptionTemplate()
+    {
+        var factory = new FrameworkElementFactory(typeof(TextBlock));
+        factory.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(LocalizedOption.DisplayName)));
+        var dt = new DataTemplate(typeof(LocalizedOption)) { VisualTree = factory };
+        dt.Seal();
+        return dt;
+    }
+
     private static void InitComboOptions(ComboBox box, List<LocalizedOption> store, IEnumerable<(string Key, bool IsLang)> specs)
     {
         store.Clear();
         foreach (var (key, isLang) in specs)
             store.Add(new LocalizedOption { Key = key, IsLangName = isLang });
-        box.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        box.DisplayMemberPath = null;
+        box.ItemTemplate = LocalizedOptionTemplate;
         box.ItemsSource = store;
     }
 
@@ -252,9 +273,12 @@ public partial class SettingsWindow : Window
         InitComboOptions(LanguageBox, _langOpts, Languages.Select(l => (l, true)));
         InitComboOptions(SecondaryTargetBox, _secondaryLangOpts,
             new[] { ("Str_P0SecTargetNone", false) }.Concat(Languages.Select(l => (l, true))));
-        TtsLangBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        TtsLangBox.DisplayMemberPath = null;
+        TtsLangBox.ItemTemplate = LocalizedOptionTemplate;
         TtsLangBox.ItemsSource = _ttsLangOpts;
         InitComboOptions(GrabModeBox, _grabOpts, GrabModes.Select(g => (g.Key, false)));
+        InitComboOptions(OcrCopyToastSecondsBox, _ocrToastDurOpts, ToastDurationOptions.Select(o => (o.Key, false)));
+        InitComboOptions(ModelUnloadToastSecondsBox, _unloadToastDurOpts, ToastDurationOptions.Select(o => (o.Key, false)));
         InitComboOptions(EngineVariantBox, _varOpts, new[] { ("Str_P1VarGpu", false), ("Str_P1VarCpu", false) });
         InitComboOptions(TranslateUnloadBox, _transUnloadOpts, TranslateUnloadOptions.Select(o => (o.Key, false)));
         InitComboOptions(VisionUnloadBox, _visionUnloadOpts, TranslateUnloadOptions.Select(o => (o.Key, false)));
@@ -264,11 +288,14 @@ public partial class SettingsWindow : Window
         _sortOpts.Clear();
         foreach (var o in ModelSortOptions)
             _sortOpts.Add(new LocalizedOption { Key = o.StrKey });
-        ModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        ModelSortBox.DisplayMemberPath = null;
+        ModelSortBox.ItemTemplate = LocalizedOptionTemplate;
         ModelSortBox.ItemsSource = _sortOpts;
-        VisionModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        VisionModelSortBox.DisplayMemberPath = null;
+        VisionModelSortBox.ItemTemplate = LocalizedOptionTemplate;
         VisionModelSortBox.ItemsSource = _sortOpts;
-        OcrModelSortBox.DisplayMemberPath = nameof(LocalizedOption.DisplayName);
+        OcrModelSortBox.DisplayMemberPath = null;
+        OcrModelSortBox.ItemTemplate = LocalizedOptionTemplate;
         OcrModelSortBox.ItemsSource = _sortOpts;
 
         InitComboOptions(ApiTypeBox, _apiTypeOpts, new[]
@@ -301,6 +328,7 @@ public partial class SettingsWindow : Window
         RefreshComboLabels(_langOpts);
         RefreshComboLabels(_secondaryLangOpts);
         RefreshComboLabels(_grabOpts);
+        RefreshComboLabels(_ocrToastDurOpts);
         if (!onlyActiveTab || _activeTab == 5)
             RefreshTtsLanguageOptions();
 
@@ -309,6 +337,7 @@ public partial class SettingsWindow : Window
             RefreshComboLabels(_varOpts);
             RefreshComboLabels(_transUnloadOpts);
             RefreshComboLabels(_visionUnloadOpts);
+            RefreshComboLabels(_unloadToastDurOpts);
             RefreshComboLabels(_ocrIdleOpts);
             RefreshComboLabels(_ocrModeOpts);
             RefreshComboLabels(_sortOpts);
@@ -548,8 +577,6 @@ public partial class SettingsWindow : Window
         RefreshAllModelLists();
         UpdateEngineStatusText();
     }
-
-    private void UpdatePrewarmPolicyState() => UpdateWorkModeAndPolicyState();
 
     private void UpdateWorkModeAndPolicyState()
     {
@@ -881,7 +908,7 @@ public partial class SettingsWindow : Window
     {
         ComboBox?[] boxes =
         {
-            UiLanguageBox, LanguageBox, SecondaryTargetBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox, VisionUnloadBox,
+            UiLanguageBox, LanguageBox, SecondaryTargetBox, GrabModeBox, OcrCopyToastSecondsBox, EngineVariantBox, TranslateUnloadBox, VisionUnloadBox, ModelUnloadToastSecondsBox,
             ModelSortBox, VisionModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
             ApiTypeBox, ThemeBox, IconStyleBox, TtsLangBox, TtsVoiceBox,
         };
@@ -913,68 +940,80 @@ public partial class SettingsWindow : Window
             navs[i].FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
         }
 
-        if (index == 1)
+        var firstVisit = index >= 0 && index < pages.Length && _pageScrollInitialized.Add(pages[index]);
+        var prevSup = _suppressDirty;
+        _suppressDirty = true;
+        try
         {
-            if (_comboModelDirty)
+            if (index == 1)
             {
-                _comboModelDirty = false;
-                RefreshComboLabels(_varOpts);
-                RefreshComboLabels(_transUnloadOpts);
-                RefreshComboLabels(_visionUnloadOpts);
-                RefreshComboLabels(_ocrIdleOpts);
-                RefreshComboLabels(_ocrModeOpts);
-                RefreshComboLabels(_sortOpts);
+                if (_comboModelDirty)
+                {
+                    _comboModelDirty = false;
+                    RefreshComboLabels(_varOpts);
+                    RefreshComboLabels(_transUnloadOpts);
+                    RefreshComboLabels(_visionUnloadOpts);
+                    RefreshComboLabels(_unloadToastDurOpts);
+                    RefreshComboLabels(_ocrIdleOpts);
+                    RefreshComboLabels(_ocrModeOpts);
+                    RefreshComboLabels(_sortOpts);
+                }
+                if (_tabModelDirty)
+                {
+                    _tabModelDirty = false;
+                    RefreshAllModelLists();
+                    UpdateEngineStatusText();
+                }
             }
-            if (_tabModelDirty)
+            else if (index == 2)
             {
-                _tabModelDirty = false;
-                RefreshAllModelLists();
-                UpdateEngineStatusText();
+                if (_comboApiDirty)
+                {
+                    _comboApiDirty = false;
+                    RefreshComboLabels(_apiTypeOpts);
+                }
+                if (_tabApiDirty)
+                {
+                    _tabApiDirty = false;
+                    ApplyApiTypeLayout();
+                    RefreshProfileList(_editingProfileName);
+                }
             }
-        }
-        else if (index == 2)
-        {
-            if (_comboApiDirty)
+            else if (index == 3 && _comboPopupDirty)
             {
-                _comboApiDirty = false;
-                RefreshComboLabels(_apiTypeOpts);
+                _comboPopupDirty = false;
+                RefreshComboLabels(_themeOpts);
+                RefreshComboLabels(_iconOpts);
             }
-            if (_tabApiDirty)
+            else if (index == 4)
             {
-                _tabApiDirty = false;
-                ApplyApiTypeLayout();
-                RefreshProfileList(_editingProfileName);
+                if (_tabDndDirty)
+                {
+                    _tabDndDirty = false;
+                    RenderBlacklistTags();
+                }
+                RefreshRunningApps();
             }
-        }
-        else if (index == 3 && _comboPopupDirty)
-        {
-            _comboPopupDirty = false;
-            RefreshComboLabels(_themeOpts);
-            RefreshComboLabels(_iconOpts);
-        }
-        else if (index == 4)
-        {
-            if (_tabDndDirty)
-            {
-                _tabDndDirty = false;
-                RenderBlacklistTags();
-            }
-            RefreshRunningApps();
-        }
-        else if (index == 5)
-        {
-            var prevSup = _suppressDirty;
-            _suppressDirty = true;
-            try
+            else if (index == 5)
             {
                 RefreshTtsLanguageOptions();
                 RefreshTtsVoicesForSelectedLang();
+                _ = EnsureSystemVoicesLoadedAsync();
             }
-            finally
+        }
+        finally
+        {
+            if (firstVisit)
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _suppressDirty = prevSup;
+                }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+            }
+            else
             {
                 _suppressDirty = prevSup;
             }
-            _ = EnsureSystemVoicesLoadedAsync();
         }
 
         _smoothScroll?.JumpToTop();
@@ -982,7 +1021,7 @@ public partial class SettingsWindow : Window
         {
             var page = pages[index];
             if (IsLoaded) AnimatePageEnter(page);
-            if (_pageScrollInitialized.Add(page))
+            if (firstVisit)
             {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -1237,7 +1276,7 @@ public partial class SettingsWindow : Window
     {
         ComboBox?[] boxes =
         {
-            UiLanguageBox, LanguageBox, SecondaryTargetBox, GrabModeBox, EngineVariantBox, TranslateUnloadBox, VisionUnloadBox,
+            UiLanguageBox, LanguageBox, SecondaryTargetBox, GrabModeBox, OcrCopyToastSecondsBox, EngineVariantBox, TranslateUnloadBox, VisionUnloadBox, ModelUnloadToastSecondsBox,
             ModelSortBox, VisionModelSortBox, OcrEngineModeBox, OcrIdleSecondsBox, OcrModelSortBox,
             ApiTypeBox, ThemeBox, IconStyleBox, TtsLangBox, TtsVoiceBox,
         };
@@ -2169,13 +2208,19 @@ public partial class SettingsWindow : Window
         AddHandler(System.Windows.Controls.Primitives.ToggleButton.CheckedEvent,
             new RoutedEventHandler((_, e) =>
             {
-                if (e.OriginalSource is CheckBox or RadioButton) SetDirty(true);
+                if (e.OriginalSource is System.Windows.Controls.Primitives.ToggleButton tb
+                    && (tb is CheckBox or RadioButton)
+                    && tb.IsLoaded)
+                    SetDirty(true);
             }), true);
 
         AddHandler(System.Windows.Controls.Primitives.ToggleButton.UncheckedEvent,
             new RoutedEventHandler((_, e) =>
             {
-                if (e.OriginalSource is CheckBox or RadioButton) SetDirty(true);
+                if (e.OriginalSource is System.Windows.Controls.Primitives.ToggleButton tb
+                    && (tb is CheckBox or RadioButton)
+                    && tb.IsLoaded)
+                    SetDirty(true);
             }), true);
 
         // 滑块：滚轮经过、布局重算都会改 Value，只有用户按住拖动才是真的想改。
@@ -2344,10 +2389,18 @@ public partial class SettingsWindow : Window
         HotkeyBox.Text = _config.Hotkey;
         OcrHotkeyBox.Text = _config.OcrHotkey;
         ReplaceHotkeyBox.Text = string.IsNullOrWhiteSpace(_config.ReplaceHotkey) ? "Alt+R" : _config.ReplaceHotkey;
+        OcrCopyHotkeyBox.Text = _config.OcrCopyHotkey ?? "";
         ValidateAndRenderHotkeyHints();
         DoubleCtrlCBox.IsChecked = _config.DoubleCtrlCEnabled;
         SmartJoinLinesBox.IsChecked = _config.SmartJoinLines;
         WordDictBox.IsChecked = _config.WordDictEnabled;
+        OcrCopyToastBox.IsChecked = _config.OcrCopyToastEnabled;
+        OcrCopyToastSecondsBox.SelectedIndex = ResolveToastDurationIndex(_config.OcrCopyToastSeconds);
+        OcrCopyJoinLinesBox.IsChecked = _config.OcrCopyJoinLines;
+        OcrCopyHistoryBox.IsChecked = _config.OcrCopyHistoryEnabled;
+        ModelUnloadToastBox.IsChecked = _config.ModelUnloadToastEnabled;
+        ModelUnloadToastSecondsBox.SelectedIndex = ResolveToastDurationIndex(_config.ModelUnloadToastSeconds);
+        UpdateToastComboEnabledState();
         HistoryEnabledBox.IsChecked = _config.HistoryEnabled;
 
         ThemeBox.SelectedIndex = string.Equals(_config.Theme, "light", StringComparison.OrdinalIgnoreCase) ? 1
@@ -3515,27 +3568,48 @@ public partial class SettingsWindow : Window
         ValidateAndRenderHotkeyHints();
     }
 
+    private static int ResolveToastDurationIndex(double seconds)
+    {
+        if (seconds <= 1.25) return 0;
+        if (seconds <= 2.25) return 1;
+        return 2;
+    }
+
+    private static double ResolveToastDurationSeconds(int index) =>
+        index >= 0 && index < ToastDurationOptions.Length ? ToastDurationOptions[index].Seconds : 1.5;
+
+    private void UpdateToastComboEnabledState()
+    {
+        if (OcrCopyToastSecondsBox != null && OcrCopyToastBox != null)
+            OcrCopyToastSecondsBox.IsEnabled = OcrCopyToastBox.IsChecked == true;
+        if (ModelUnloadToastSecondsBox != null && ModelUnloadToastBox != null)
+            ModelUnloadToastSecondsBox.IsEnabled = ModelUnloadToastBox.IsChecked == true;
+    }
+
+    private void OnToastToggleChanged(object sender, RoutedEventArgs e) => UpdateToastComboEnabledState();
+
     /// <summary>
-    /// 检测 3 组热键的格式、内部重复、常见冲突以及实时系统占用，把结果直接写到右侧单行提示，
+    /// 检测 4 组热键的格式、内部重复、常见冲突以及实时系统占用，把结果直接写到右侧单行提示，
     /// 并返回是否允许保存（存在硬冲突返回 false）。
     /// </summary>
     private bool ValidateAndRenderHotkeyHints()
     {
-        if (HotkeyHint == null || OcrHotkeyHint == null || ReplaceHotkeyHint == null)
+        if (HotkeyHint == null || OcrHotkeyHint == null || ReplaceHotkeyHint == null || OcrCopyHotkeyHint == null)
             return true;
 
         var baseline = _snapshot ?? _config;
         var heldBySelf = new HashSet<string>(
-            new[] { baseline.Hotkey, baseline.OcrHotkey, baseline.ReplaceHotkey }
+            new[] { baseline.Hotkey, baseline.OcrHotkey, baseline.ReplaceHotkey, baseline.OcrCopyHotkey }
                 .Where(s => !string.IsNullOrWhiteSpace(s))
                 .Select(s => s.Trim()),
             StringComparer.OrdinalIgnoreCase);
 
         var slots = new[]
         {
-            (Box: HotkeyBox, Hint: HotkeyHint, DefaultKey: "Str_P0HintHotkey"),
-            (Box: OcrHotkeyBox, Hint: OcrHotkeyHint, DefaultKey: "Str_P0HintOcr"),
-            (Box: ReplaceHotkeyBox, Hint: ReplaceHotkeyHint, DefaultKey: "Str_P0HintReplace"),
+            (Box: HotkeyBox, Hint: HotkeyHint, DefaultKey: "Str_P0HintHotkey", AllowEmpty: false),
+            (Box: OcrHotkeyBox, Hint: OcrHotkeyHint, DefaultKey: "Str_P0HintOcr", AllowEmpty: false),
+            (Box: ReplaceHotkeyBox, Hint: ReplaceHotkeyHint, DefaultKey: "Str_P0HintReplace", AllowEmpty: false),
+            (Box: OcrCopyHotkeyBox, Hint: OcrCopyHotkeyHint, DefaultKey: "Str_P0HintOcrCopy", AllowEmpty: true),
         };
 
         var values = slots.Select(s => s.Box.Text?.Trim() ?? "").ToArray();
@@ -3556,6 +3630,13 @@ public partial class SettingsWindow : Window
             var spec = values[i];
             var hint = slots[i].Hint;
 
+            if (slots[i].AllowEmpty && string.IsNullOrWhiteSpace(spec))
+            {
+                hint.Text = I18n.T(slots[i].DefaultKey);
+                hint.Foreground = mutedBrush;
+                continue;
+            }
+
             if (!HotkeyManager.TryParse(spec, out _, out _, out var parseErr))
             {
                 hint.Text = parseErr;
@@ -3567,7 +3648,8 @@ public partial class SettingsWindow : Window
             var hasDup = false;
             for (var j = 0; j < values.Length; j++)
             {
-                if (i != j && string.Equals(spec, values[j], StringComparison.OrdinalIgnoreCase))
+                if (i != j && !string.IsNullOrWhiteSpace(values[j])
+                    && string.Equals(spec, values[j], StringComparison.OrdinalIgnoreCase))
                 {
                     hasDup = true;
                     break;
@@ -3680,9 +3762,20 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        var ocrCopyHotkey = OcrCopyHotkeyBox.Text?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(ocrCopyHotkey) && !HotkeyManager.TryParse(ocrCopyHotkey, out _, out _, out var ocrCopyErr))
+        {
+            SaveHint.Text = I18n.Format("Str_MsgBadOcrKey", ocrCopyErr);
+            return;
+        }
+
         if (string.Equals(hotkey, ocrHotkey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(hotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(ocrHotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase))
+            || string.Equals(ocrHotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(ocrCopyHotkey) && (
+                string.Equals(ocrCopyHotkey, hotkey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ocrCopyHotkey, ocrHotkey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ocrCopyHotkey, replaceHotkey, StringComparison.OrdinalIgnoreCase))))
         {
             ValidateAndRenderHotkeyHints();
             SaveHint.Text = I18n.T("Str_MsgDupHotkeys");
@@ -3702,9 +3795,16 @@ public partial class SettingsWindow : Window
         _config.Hotkey = hotkey;
         _config.OcrHotkey = ocrHotkey;
         _config.ReplaceHotkey = replaceHotkey;
+        _config.OcrCopyHotkey = ocrCopyHotkey;
         _config.DoubleCtrlCEnabled = DoubleCtrlCBox.IsChecked == true;
         _config.SmartJoinLines = SmartJoinLinesBox.IsChecked == true;
         _config.WordDictEnabled = WordDictBox.IsChecked == true;
+        _config.OcrCopyToastEnabled = OcrCopyToastBox.IsChecked == true;
+        _config.OcrCopyToastSeconds = ResolveToastDurationSeconds(OcrCopyToastSecondsBox.SelectedIndex);
+        _config.OcrCopyJoinLines = OcrCopyJoinLinesBox.IsChecked == true;
+        _config.OcrCopyHistoryEnabled = OcrCopyHistoryBox.IsChecked == true;
+        _config.ModelUnloadToastEnabled = ModelUnloadToastBox.IsChecked == true;
+        _config.ModelUnloadToastSeconds = ResolveToastDurationSeconds(ModelUnloadToastSecondsBox.SelectedIndex);
         _config.HistoryEnabled = HistoryEnabledBox.IsChecked == true;
         _config.Theme = SelectedThemeValue();
         _config.Engine = ApiRadio.IsChecked == true ? "api" : "local";

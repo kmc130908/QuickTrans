@@ -320,9 +320,20 @@ public static class OfflineOcrClient
         using var proc = Process.Start(psi);
         if (proc == null) return (false, "", "无法启动离线 OCR 子进程");
 
-        var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
-        var stderr = await proc.StandardError.ReadToEndAsync(ct);
-        await proc.WaitForExitAsync(ct);
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask);
+            await proc.WaitForExitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+        var stdout = stdoutTask.Result;
+        var stderr = stderrTask.Result;
 
         var line = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
         if (string.IsNullOrWhiteSpace(line))
@@ -398,12 +409,12 @@ public static class OfflineOcrClient
         try
         {
             await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipe.ConnectAsync(connectTimeoutMs, ct);
+            await pipe.ConnectAsync(connectTimeoutMs, ct).ConfigureAwait(false);
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
 
-            await writer.WriteLineAsync(jsonLine);
-            return await reader.ReadLineAsync(ct);
+            await writer.WriteLineAsync(jsonLine).ConfigureAwait(false);
+            return await reader.ReadLineAsync(ct).ConfigureAwait(false);
         }
         catch
         {

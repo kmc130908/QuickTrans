@@ -120,6 +120,7 @@ public sealed class DownloadQueueService
 
         var src = string.Equals(downloadSource, "global", StringComparison.OrdinalIgnoreCase) ? "global" : "cn";
 
+        Task? previousWorker = null;
         if (_tasks.TryGetValue(item.Id, out var existing))
         {
             lock (existing.Snapshot)
@@ -127,7 +128,7 @@ public sealed class DownloadQueueService
                 if (existing.Snapshot.Status == "downloading" && existing.WorkerTask is { IsCompleted: false })
                     return true;
             }
-            try { existing.Cts.Dispose(); } catch { }
+            previousWorker = existing.WorkerTask;
         }
 
         var partial = _manager.GetPartialBytes(item);
@@ -160,7 +161,7 @@ public sealed class DownloadQueueService
         };
 
         _tasks[item.Id] = entry;
-        entry.WorkerTask = RunDownloadAsync(entry);
+        entry.WorkerTask = RunDownloadAsync(entry, previousWorker);
         return true;
     }
 
@@ -171,7 +172,7 @@ public sealed class DownloadQueueService
         return string.Equals(v, k, StringComparison.Ordinal) ? item.Name : v;
     }
 
-    private async Task RunDownloadAsync(DownloadEntry entry)
+    private async Task RunDownloadAsync(DownloadEntry entry, Task? previousWorker = null)
     {
         var item = entry.Item;
         var ct = entry.Cts.Token;
@@ -184,7 +185,9 @@ public sealed class DownloadQueueService
             {
                 if (entry.Snapshot.Status != "downloading") return;
                 var total = p.Total > 1 ? p.Total : (item.SizeBytes > 0 ? item.SizeBytes : p.Total);
-                var received = p.Total == 1 && p.Received == 1 && total > 1 ? total : Math.Min(p.Received, Math.Max(total, p.Received));
+                var received = p.Total == 1 && p.Received == 1 && total > 1
+                    ? total
+                    : (total > 0 ? Math.Min(p.Received, total) : p.Received);
                 entry.Snapshot.ReceivedBytes = received;
                 if (total > 0)
                 {
@@ -209,8 +212,13 @@ public sealed class DownloadQueueService
 
         try
         {
+            if (previousWorker is { IsCompleted: false })
+            {
+                try { await Task.WhenAny(previousWorker, Task.Delay(1500, ct)); } catch { }
+            }
+
             await _manager.DownloadAsync(item, progress, entry.Snapshot.DownloadSource, ct);
-            _tasks.TryRemove(item.Id, out _);
+            _tasks.TryRemove(new KeyValuePair<string, DownloadEntry>(item.Id, entry));
             try { ItemCompleted?.Invoke(item.Id); } catch { }
         }
         catch (OperationCanceledException)
@@ -219,7 +227,7 @@ public sealed class DownloadQueueService
             {
                 await Task.Delay(80);
                 _manager.CleanupPartFiles(item);
-                _tasks.TryRemove(item.Id, out _);
+                _tasks.TryRemove(new KeyValuePair<string, DownloadEntry>(item.Id, entry));
             }
             else
             {
@@ -249,6 +257,10 @@ public sealed class DownloadQueueService
                 entry.Snapshot.Error = ex.Message;
                 entry.Snapshot.Phase = ex.Message;
             }
+        }
+        finally
+        {
+            try { entry.Cts.Dispose(); } catch { }
         }
     }
 
@@ -284,28 +296,12 @@ public sealed class DownloadQueueService
         {
             try { await Task.WhenAny(entry.WorkerTask, Task.Delay(800)); } catch { }
         }
+        else
+        {
+            try { entry.Cts.Dispose(); } catch { }
+        }
         _manager.CleanupPartFiles(entry.Item);
-        _tasks.TryRemove(entry.Item.Id, out _);
-        return true;
-    }
-
-    public bool Cancel(string id)
-    {
-        if (!_tasks.TryGetValue(id, out var entry))
-        {
-            var item = _manifest.Components.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
-            if (item != null) _manager.CleanupPartFiles(item);
-            return item != null;
-        }
-
-        entry.CancelRequested = true;
-        entry.PauseRequested = false;
-        try { entry.Cts.Cancel(); } catch { }
-        if (entry.WorkerTask == null || entry.WorkerTask.IsCompleted)
-        {
-            _manager.CleanupPartFiles(entry.Item);
-            _tasks.TryRemove(entry.Item.Id, out _);
-        }
+        _tasks.TryRemove(new KeyValuePair<string, DownloadEntry>(entry.Item.Id, entry));
         return true;
     }
 
@@ -362,13 +358,6 @@ public sealed class DownloadQueueService
         var reply = await AppIpcClient.SendAsync($"DL_CANCEL\t{id}", connectTimeoutMs: 600);
         if (reply != null && reply.StartsWith("OK", StringComparison.Ordinal)) return;
         await GetOrCreateShared(baseDir).CancelAsync(id);
-    }
-
-    public static async Task DismissAsync(string baseDir, string id)
-    {
-        var reply = await AppIpcClient.SendAsync($"DL_DISMISS\t{id}", connectTimeoutMs: 400);
-        if (reply != null && reply.StartsWith("OK", StringComparison.Ordinal)) return;
-        GetOrCreateShared(baseDir).Dismiss(id);
     }
 
     public static string FormatSpeed(double bytesPerSec)

@@ -1047,14 +1047,18 @@ public sealed class EngineManager : IDisposable
             using var p = Process.Start(psi);
             if (p == null) return (false, backendKind, "");
 
-            // 先等退出，超时直接杀掉，避免 --list-devices 挂起或异常时留下僵尸进程
+            // 并发消费 stdout/stderr 再等退出，避免输出超过管道缓冲导致死锁；超时直接杀掉避免僵尸进程
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrTask = p.StandardError.ReadToEndAsync();
             if (!p.WaitForExit(4000))
             {
                 try { p.Kill(entireProcessTree: true); } catch { /* 可能已退出 */ }
                 return (false, backendKind, "");
             }
 
-            var output = p.StandardOutput.ReadToEnd() + "\n" + p.StandardError.ReadToEnd();
+            var stdout = stdoutTask.Wait(500) ? stdoutTask.Result : "";
+            var stderr = stderrTask.Wait(500) ? stderrTask.Result : "";
+            var output = stdout + "\n" + stderr;
             var device = ParsePrimaryGpuDevice(output, out var detectedBackend);
             var ok = !string.IsNullOrEmpty(detectedBackend);
             var finalBackend = ok ? detectedBackend : backendKind;

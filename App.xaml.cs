@@ -8,6 +8,7 @@ using System.Windows.Media;
 using QuickTrans.Models;
 using QuickTrans.Services;
 using QuickTrans.Views;
+using static QuickTrans.Services.NativeMethods;
 using Drawing = System.Drawing;
 using WinForms = System.Windows.Forms;
 
@@ -27,6 +28,7 @@ public partial class App : System.Windows.Application
     private FluentTrayMenuRenderer? _trayRenderer;
     private WinForms.ToolStripMenuItem? _translateItem;
     private WinForms.ToolStripMenuItem? _ocrItem;
+    private WinForms.ToolStripMenuItem? _ocrCopyItem;
     private WinForms.ToolStripMenuItem? _replaceItem;
     private WinForms.ToolStripMenuItem? _inputItem;
     private WinForms.ToolStripMenuItem? _historyItem;
@@ -40,6 +42,7 @@ public partial class App : System.Windows.Application
     private WinForms.ToolStripMenuItem? _exitItem;
     private HotkeyManager? _hotkey;
     private HotkeyManager? _ocrHotkey;
+    private HotkeyManager? _ocrCopyHotkey;
     private HotkeyManager? _replaceHotkey;
     private ClipboardWatcher? _clipboardWatcher;
     private EngineManager? _engine;
@@ -353,6 +356,13 @@ public partial class App : System.Windows.Application
         };
         _ocrItem.Click += async (_, _) => await StartOcrAsync();
 
+        _ocrCopyItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayOcrCopy"))
+        {
+            ShortcutKeyDisplayString = _config.OcrCopyHotkey,
+            Tag = new TrayMenuItemTag(TrayIconKind.Ocr),
+        };
+        _ocrCopyItem.Click += async (_, _) => await StartOcrCopyAsync();
+
         var repKey = string.IsNullOrWhiteSpace(_config.ReplaceHotkey) ? "Alt+R" : _config.ReplaceHotkey;
         _replaceItem = new WinForms.ToolStripMenuItem(I18n.T("Str_TrayReplace"))
         {
@@ -440,6 +450,7 @@ public partial class App : System.Windows.Application
 
         _trayMenu.Items.Add(_translateItem);
         _trayMenu.Items.Add(_ocrItem);
+        _trayMenu.Items.Add(_ocrCopyItem);
         _trayMenu.Items.Add(_replaceItem);
         _trayMenu.Items.Add(_inputItem);
         _trayMenu.Items.Add(_historyItem);
@@ -470,6 +481,7 @@ public partial class App : System.Windows.Application
         if (_tray != null) _tray.Text = I18n.T("Str_TrayTooltip");
         if (_translateItem != null) _translateItem.Text = I18n.T("Str_TrayTranslate");
         if (_ocrItem != null) _ocrItem.Text = I18n.T("Str_TrayOcr");
+        if (_ocrCopyItem != null) _ocrCopyItem.Text = I18n.T("Str_TrayOcrCopy");
         if (_replaceItem != null) _replaceItem.Text = I18n.T("Str_TrayReplace");
         if (_inputItem != null) _inputItem.Text = I18n.T("Str_TrayInput");
         if (_historyItem != null) _historyItem.Text = I18n.T("Str_TrayHistory");
@@ -508,6 +520,7 @@ public partial class App : System.Windows.Application
 
         if (_translateItem != null) _translateItem.ShortcutKeyDisplayString = _config.Hotkey;
         if (_ocrItem != null) _ocrItem.ShortcutKeyDisplayString = _config.OcrHotkey;
+        if (_ocrCopyItem != null) _ocrCopyItem.ShortcutKeyDisplayString = _config.OcrCopyHotkey;
         if (_replaceItem != null)
             _replaceItem.ShortcutKeyDisplayString = string.IsNullOrWhiteSpace(_config.ReplaceHotkey)
                 ? "Alt+R"
@@ -968,6 +981,22 @@ public partial class App : System.Windows.Application
         }
         else Log("ocr hotkey: " + _config.OcrHotkey);
 
+        _ocrCopyHotkey ??= new HotkeyManager();
+        _ocrCopyHotkey.Pressed -= OnOcrCopyHotkey;
+        _ocrCopyHotkey.Pressed += OnOcrCopyHotkey;
+        if (string.IsNullOrWhiteSpace(_config.OcrCopyHotkey))
+        {
+            _ocrCopyHotkey.Unregister();
+            Log("ocr copy hotkey: disabled");
+        }
+        else if (!_ocrCopyHotkey.Register(_config.OcrCopyHotkey))
+        {
+            Log("ocr copy hotkey FAILED: " + _ocrCopyHotkey.LastError);
+            _tray?.ShowBalloonTip(4000, I18n.T("Str_HotkeyFailOcr"),
+                I18n.Format("Str_HotkeyOccupied", _config.OcrCopyHotkey), WinForms.ToolTipIcon.Warning);
+        }
+        else Log("ocr copy hotkey: " + _config.OcrCopyHotkey);
+
         var repKey = string.IsNullOrWhiteSpace(_config.ReplaceHotkey) ? "Alt+R" : _config.ReplaceHotkey;
         _replaceHotkey ??= new HotkeyManager();
         _replaceHotkey.Pressed -= OnReplaceHotkey;
@@ -988,45 +1017,58 @@ public partial class App : System.Windows.Application
 
     private async void OnDoubleCopyDetected(string text, IntPtr sourceHwnd)
     {
-        if (DndService.ShouldBlock(_config, out var reason))
+        try
         {
-            Log("dnd blocked (double Ctrl+C): " + reason);
-            return;
-        }
-        Log($"double Ctrl+C detected: len={text.Length} hwnd={sourceHwnd}");
-        if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
-        if (string.IsNullOrWhiteSpace(text)) return;
+            if (DndService.ShouldBlock(_config, out var reason))
+            {
+                Log("dnd blocked (double Ctrl+C): " + reason);
+                return;
+            }
+            Log($"double Ctrl+C detected: len={text.Length} hwnd={sourceHwnd}");
+            if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
+            if (string.IsNullOrWhiteSpace(text)) return;
 
-        if (_config.PopupIsolateProcess && !string.IsNullOrWhiteSpace(Environment.ProcessPath))
+            if (_config.PopupIsolateProcess && !string.IsNullOrWhiteSpace(Environment.ProcessPath))
+            {
+                if (_popup is { IsVisible: true }) { _popup.Close(); _popup = null; }
+                if (_popupProc is { HasExited: false }) ClosePopupChild();
+                if (!string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase)
+                    && _engine != null && !_engine.IsReady)
+                    _ = PrewarmAsync();
+                LaunchTranslateChild(text, sourceHwnd, null);
+                return;
+            }
+
+            ResetCts();
+            _popup?.Close();
+            _popup = CreatePopup();
+            _popup.Show();
+            _popup.SetSourceWindow(sourceHwnd);
+            _popup.SetAnchor(null);
+            await TranslateTextAsync(text);
+        }
+        catch (Exception ex)
         {
-            if (_popup is { IsVisible: true }) { _popup.Close(); _popup = null; }
-            if (_popupProc is { HasExited: false }) ClosePopupChild();
-            if (!string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase)
-                && _engine != null && !_engine.IsReady)
-                _ = PrewarmAsync();
-            LaunchTranslateChild(text, sourceHwnd, null);
-            return;
+            Log($"OnDoubleCopyDetected unhandled: {ex.Message}");
         }
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        _popup?.Close();
-        _popup = CreatePopup();
-        _popup.Show();
-        _popup.SetSourceWindow(sourceHwnd);
-        _popup.SetAnchor(null);
-        await TranslateTextAsync(text);
     }
 
     private async void OnReplaceHotkey(object? sender, EventArgs e)
     {
-        if (DndService.ShouldBlock(_config, out var reason))
+        try
         {
-            Log("dnd blocked (replace): " + reason);
-            return;
+            if (DndService.ShouldBlock(_config, out var reason))
+            {
+                Log("dnd blocked (replace): " + reason);
+                return;
+            }
+            Log("replace hotkey pressed");
+            await ReplaceSelectionAsync();
         }
-        Log("replace hotkey pressed");
-        await ReplaceSelectionAsync();
+        catch (Exception ex)
+        {
+            Log($"OnReplaceHotkey unhandled: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -1121,41 +1163,73 @@ public partial class App : System.Windows.Application
 
     private async void OnTranslateHotkey(object? sender, EventArgs e)
     {
-        Log("translate hotkey pressed");
-        if (_inputProc is { HasExited: false })
+        try
         {
-            CloseInputChild();
-            return;
+            Log("translate hotkey pressed");
+            if (_inputProc is { HasExited: false })
+            {
+                CloseInputChild();
+                return;
+            }
+            if (_popupProc is { HasExited: false })
+            {
+                ClosePopupChild();
+                return;
+            }
+            if (_popup is { IsVisible: true })
+            {
+                _popup.Close();
+                _popup = null;
+                CancelCts();
+                return;
+            }
+            if (DndService.ShouldBlock(_config, out var reason))
+            {
+                Log("dnd blocked (translate): " + reason);
+                return;
+            }
+            await TranslateSelectionAsync();
         }
-        if (_popupProc is { HasExited: false })
+        catch (Exception ex)
         {
-            ClosePopupChild();
-            return;
+            Log($"OnTranslateHotkey unhandled: {ex.Message}");
         }
-        if (_popup is { IsVisible: true })
-        {
-            _popup.Close();
-            _popup = null;
-            _cts?.Cancel();
-            return;
-        }
-        if (DndService.ShouldBlock(_config, out var reason))
-        {
-            Log("dnd blocked (translate): " + reason);
-            return;
-        }
-        await TranslateSelectionAsync();
     }
 
     private async void OnOcrHotkey(object? sender, EventArgs e)
     {
-        if (DndService.ShouldBlock(_config, out var reason))
+        try
         {
-            Log("dnd blocked (ocr): " + reason);
-            return;
+            if (DndService.ShouldBlock(_config, out var reason))
+            {
+                Log("dnd blocked (ocr): " + reason);
+                return;
+            }
+            Log("ocr hotkey pressed");
+            await StartOcrAsync();
         }
-        Log("ocr hotkey pressed");
-        await StartOcrAsync();
+        catch (Exception ex)
+        {
+            Log($"OnOcrHotkey unhandled: {ex.Message}");
+        }
+    }
+
+    private async void OnOcrCopyHotkey(object? sender, EventArgs e)
+    {
+        try
+        {
+            if (DndService.ShouldBlock(_config, out var reason))
+            {
+                Log("dnd blocked (ocr copy): " + reason);
+                return;
+            }
+            Log("ocr copy hotkey pressed");
+            await StartOcrCopyAsync();
+        }
+        catch (Exception ex)
+        {
+            Log($"OnOcrCopyHotkey unhandled: {ex.Message}");
+        }
     }
 
     // ---------- 卸载策略 ----------
@@ -1190,7 +1264,7 @@ public partial class App : System.Windows.Application
         if (idle < limit) return;
 
         Log($"idle unload (after popup closed): {idle.TotalMinutes:F1} min >= {limit.TotalMinutes:F1} min");
-        _engine.Unload();
+        UnloadEngineWithToast();
     }
 
     private void OnPopupClosed()
@@ -1203,8 +1277,25 @@ public partial class App : System.Windows.Application
             if (_engine is { IsRunning: true })
             {
                 Log("unload on popup close");
-                _engine.Unload();
+                UnloadEngineWithToast();
             }
+        }
+    }
+
+    /// <summary>仅用于定时/关闭策略自动卸载本地大模型，并在启用时弹出胶囊通知（不用于手动切换/退出）。</summary>
+    private void UnloadEngineWithToast()
+    {
+        if (_engine == null) return;
+        var unloadedName = Path.GetFileNameWithoutExtension(_engine.LoadedModelPath ?? "");
+        var wasVision = !string.IsNullOrEmpty(_engine.LoadedMmprojPath);
+
+        _engine.Unload();
+
+        if (_config.ModelUnloadToastEnabled)
+        {
+            var key = wasVision ? "Str_ToastUnloadVisionFmt" : "Str_ToastUnloadTextFmt";
+            var msg = I18n.Format(key, string.IsNullOrWhiteSpace(unloadedName) ? "Model" : unloadedName);
+            ToastNotifier.Show(msg, _config.ModelUnloadToastSeconds, _config.Theme, isError: false, category: "model_unload");
         }
     }
 
@@ -1269,7 +1360,7 @@ public partial class App : System.Windows.Application
             {
                 // 浮窗被关掉（手动关、自动关闭、Esc）就没人接收译文了，
                 // 终止还在后台跑的翻译，别白白占用 CPU/GPU 直到译完。
-                _cts?.Cancel();
+                CancelCts();
                 _popup = null;
                 OnPopupClosed();
             }
@@ -1287,8 +1378,7 @@ public partial class App : System.Windows.Application
 
     private async Task TranslateSelectionAsync()
     {
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
+        ResetCts();
 
         // 极低待机内存模式：取词后把浮窗、流式渲染与朗读放进独立短生命周期子进程，
         // 关窗即退出进程，WPF 渲染缓存与系统组件内存 100% 归还系统，主程序稳在 ~20MB。
@@ -1387,7 +1477,7 @@ public partial class App : System.Windows.Application
         hint ??= I18n.T("Str_InputPromptDefault");
         if (_popup is { IsVisible: true })
         {
-            _cts?.Cancel();
+            CancelCts();
             _popup.Close();
             _popup = null;
         }
@@ -1489,9 +1579,7 @@ public partial class App : System.Windows.Application
         _currentSource = source;
         if (!fromInput) _currentMode = "translate";
 
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
+        var ct = ResetCts();
 
         var target = TranslationService.ResolveTarget(source, _config, forcedTarget);
         _currentTarget = target;
@@ -1633,9 +1721,7 @@ public partial class App : System.Windows.Application
         popup.StartTranslate(I18n.LangDisplayName(target));
         popup.SetStatus(FormatModeStatus(effectiveMode, target, isDict));
 
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
+        var ct = ResetCts();
 
         try
         {
@@ -1699,7 +1785,7 @@ public partial class App : System.Windows.Application
         {
             if (_popup is { IsVisible: true })
             {
-                _cts?.Cancel();
+                CancelCts();
                 _popup.Close();
                 _popup = null;
             }
@@ -1714,7 +1800,7 @@ public partial class App : System.Windows.Application
         var previousSource = _currentSource;
         if (_popup is { IsVisible: true })
         {
-            _cts?.Cancel();   // 旧浮窗上还在进行的翻译不再有人接收，别让它继续往后写
+            CancelCts();   // 旧浮窗上还在进行的翻译不再有人接收，别让它继续往后写
             _popup.Close();
             _popup = null;
         }
@@ -1751,6 +1837,63 @@ public partial class App : System.Windows.Application
             if (_config.SmartJoinLines) recognized = TextGrabber.CleanLineBreaks(recognized);
             await TranslateTextAsync(recognized);
         });
+    }
+
+    private async Task StartOcrCopyAsync()
+    {
+        Log("showing selector (ocr copy)");
+        var selector = new ScreenSelector();
+        selector.ShowDialog();
+        var region = selector.SelectedRegion;
+        if (region == null)
+        {
+            Log("ocr copy cancelled");
+            return;
+        }
+
+        var (captured, captureErr) = await CaptureRegionAfterSelectorAsync(region.Value);
+        if (captured == null)
+        {
+            if (_config.OcrCopyToastEnabled)
+                ToastNotifier.Show(captureErr ?? I18n.T("Str_OcrRegionTooSmall"),
+                    _config.OcrCopyToastSeconds, _config.Theme, isError: true, category: "ocr_copy");
+            return;
+        }
+
+        bool ok;
+        string text;
+        string engineLabel;
+        string err;
+        using (captured)
+        {
+            (ok, text, engineLabel, err) = await OcrService.RecognizeBitmapFastAsync(captured, _config, CancellationToken.None);
+        }
+
+        if (!ok || string.IsNullOrWhiteSpace(text))
+        {
+            var errMsg = !ok && !string.IsNullOrWhiteSpace(err)
+                ? err
+                : (ok ? I18n.T("Str_OcrCopyToastEmpty") : I18n.T("Str_OcrCopyToastFail"));
+            Log($"ocr copy empty/fail: {errMsg}");
+            if (_config.OcrCopyToastEnabled)
+                ToastNotifier.Show(errMsg, _config.OcrCopyToastSeconds, _config.Theme, isError: true, category: "ocr_copy");
+            return;
+        }
+
+        if (_config.OcrCopyJoinLines)
+            text = TextGrabber.CleanLineBreaks(text);
+
+        ClipboardWatcher.SuppressFor(1200);
+        var copied = TextGrabber.TrySetClipboardText(text, excludeFromHistory: false);
+        if (copied && _config.OcrCopyHistoryEnabled)
+            HistoryService.AddOcr(text, engineLabel);
+
+        Log($"ocr copy {(copied ? "ok" : "clipboard fail")}, {text.Length} chars ({engineLabel})");
+        if (_config.OcrCopyToastEnabled)
+        {
+            var msg = copied ? I18n.Format("Str_OcrCopyToastOk", text.Length) : I18n.T("Str_OcrCopyToastFail");
+            ToastNotifier.Show(msg, _config.OcrCopyToastSeconds, _config.Theme, isError: !copied, category: "ocr_copy");
+        }
     }
 
     private static async Task<(System.Drawing.Bitmap? Bitmap, string? Error)> CaptureRegionAfterSelectorAsync(Int32Rect region)
@@ -1818,7 +1961,7 @@ public partial class App : System.Windows.Application
                 disposed = true;
                 try { captured.Dispose(); } catch { }
             }
-            _cts?.Cancel();
+            CancelCts();
         };
 
         // 在后台线程检测当前是否为视觉模型（避免冷启动扫描 GGUF 元数据卡住 UI 拖动）
@@ -1876,9 +2019,7 @@ public partial class App : System.Windows.Application
         bool childMode,
         Func<bool> isDisposed)
     {
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
+        var ct = ResetCts();
 
         _currentMode = "translate";
         _currentSource = "";
@@ -2202,25 +2343,6 @@ public partial class App : System.Windows.Application
         }
     }
 
-    /// <summary>打开新版本的下载页。</summary>
-    private void OpenUpdatePage()
-    {
-        var url = _pendingUpdate?.Url;
-        if (string.IsNullOrWhiteSpace(url)) return;
-
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
-            {
-                UseShellExecute = true,
-            });
-        }
-        catch (Exception ex)
-        {
-            Log("open update page failed: " + ex.Message);
-        }
-    }
-
     /// <summary>解析安装向导传入的 --install-lang=<lang> 参数。</summary>
     private static string? ParseInstallLangArg()
     {
@@ -2277,58 +2399,7 @@ public partial class App : System.Windows.Application
         return null;
     }
 
-    /// <summary>系统里有没有 NVIDIA 显卡（有的话值得引导用户下载 GPU 引擎）。</summary>
-    private static bool HasNvidiaGpu()
-    {
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo(
-                "nvidia-smi", "--query-gpu=name --format=csv,noheader")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
-            using var p = System.Diagnostics.Process.Start(psi);
-            if (p == null) return false;
-            var output = p.StandardOutput.ReadToEnd();
-            if (!p.WaitForExit(3000))
-            {
-                try { p.Kill(); } catch { }
-                return false;
-            }
-            return !string.IsNullOrWhiteSpace(output);
-        }
-        catch
-        {
-            return false;   // 没装驱动或没有 nvidia-smi
-        }
-    }
-
-    /// <summary>当前引擎目录里有没有 GPU 后端（CUDA / Vulkan / ROCm），即是否已经是 GPU 版。</summary>
-    private static bool HasGpuEngine() =>
-        EngineManager.HasGpuBackend(Path.Combine(AppContext.BaseDirectory, "engine"));
-
     // ---------- 子进程窗口与跨进程同步 ----------
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool AllowSetForegroundWindow(int dwProcessId);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     private static IntPtr CaptureExternalForegroundWindow()
     {
@@ -2518,9 +2589,7 @@ public partial class App : System.Windows.Application
                 popup.ApplyTtsVisibility(_config.TtsEnabled);
 
                 _currentSource = source;
-                _cts?.Cancel();
-                _cts = new CancellationTokenSource();
-                var ct = _cts.Token;
+                var ct = ResetCts();
 
                 var target = TranslationService.ResolveTarget(source, _config, forcedTarget);
                 _currentTarget = target;
@@ -2672,7 +2741,7 @@ public partial class App : System.Windows.Application
 
             popup.Closed += async (_, _) =>
             {
-                _cts?.Cancel();
+                CancelCts();
                 try { _speech?.Stop(); } catch { }
                 try { _speech?.Dispose(); } catch { }
                 try { await AppIpcClient.SendAsync("INPUT_CLOSED", connectTimeoutMs: 400); } catch { }
@@ -2856,9 +2925,7 @@ public partial class App : System.Windows.Application
 
                 _currentSource = source;
                 if (!isRetranslate) _currentMode = "translate";
-                _cts?.Cancel();
-                _cts = new CancellationTokenSource();
-                var ct = _cts.Token;
+                var ct = ResetCts();
 
                 var target = TranslationService.ResolveTarget(source, _config, forcedTarget);
                 _currentTarget = target;
@@ -2991,7 +3058,7 @@ public partial class App : System.Windows.Application
 
             popup.Closed += async (_, _) =>
             {
-                _cts?.Cancel();
+                CancelCts();
                 try { _speech?.Stop(); } catch { }
                 try { _speech?.Dispose(); } catch { }
                 try { await AppIpcClient.SendAsync("POPUP_CLOSED", connectTimeoutMs: 400); } catch { }
@@ -3529,23 +3596,27 @@ public partial class App : System.Windows.Application
         if (_inputChildHwnd != IntPtr.Zero) PostMessage(_inputChildHwnd, ThemeManager.WM_QT_SET_AUX_HWND, kindPtr, hwnd);
     }
 
+    private bool TryActivateChildWindow(Process? proc, IntPtr hwnd, int? popupAuxSlot = null)
+    {
+        if (proc is not { HasExited: false }) return false;
+        try { AllowSetForegroundWindow(proc.Id); } catch { }
+        if (hwnd != IntPtr.Zero)
+        {
+            if (popupAuxSlot.HasValue) NotifyPopupAuxHwnd(popupAuxSlot.Value, hwnd);
+            WindowPlacer.BringHwndToFront(hwnd);
+        }
+        else
+        {
+            BringProcessWindowToFront(proc);
+        }
+        return true;
+    }
+
     /// <summary>打开翻译历史窗口（独立子进程运行，关闭后不留驻内存）。</summary>
     private void OpenHistory()
     {
-        if (_historyProc is { HasExited: false })
-        {
-            try { AllowSetForegroundWindow(_historyProc.Id); } catch { }
-            if (_historyChildHwnd != IntPtr.Zero)
-            {
-                NotifyPopupAuxHwnd(2, _historyChildHwnd);
-                WindowPlacer.BringHwndToFront(_historyChildHwnd);
-            }
-            else
-            {
-                BringProcessWindowToFront(_historyProc);
-            }
+        if (TryActivateChildWindow(_historyProc, _historyChildHwnd, popupAuxSlot: 2))
             return;
-        }
 
         var exe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exe))
@@ -3604,15 +3675,8 @@ public partial class App : System.Windows.Application
     /// <summary>打开组件管理窗口（独立子进程运行，关闭后不留驻内存）。</summary>
     private void OpenComponentManager(string[]? autoIds = null, string? category = null)
     {
-        if (_componentProc is { HasExited: false })
-        {
-            try { AllowSetForegroundWindow(_componentProc.Id); } catch { }
-            if (_componentChildHwnd != IntPtr.Zero)
-                WindowPlacer.BringHwndToFront(_componentChildHwnd);
-            else
-                BringProcessWindowToFront(_componentProc);
+        if (TryActivateChildWindow(_componentProc, _componentChildHwnd))
             return;
-        }
         _componentChildHwnd = IntPtr.Zero;
 
         var exe = Environment.ProcessPath;
@@ -3670,19 +3734,9 @@ public partial class App : System.Windows.Application
         Log("OpenSettings enter");
 
         // 已经在独立子进程里开着就拉到前面，别开第二个
-        if (_settingsProc is { HasExited: false })
+        if (TryActivateChildWindow(_settingsProc, _settingsChildHwnd, popupAuxSlot: 1))
         {
             Log("OpenSettings: child already open, activate");
-            try { AllowSetForegroundWindow(_settingsProc.Id); } catch { }
-            if (_settingsChildHwnd != IntPtr.Zero)
-            {
-                NotifyPopupAuxHwnd(1, _settingsChildHwnd);
-                WindowPlacer.BringHwndToFront(_settingsChildHwnd);
-            }
-            else
-            {
-                BringProcessWindowToFront(_settingsProc);
-            }
             return;
         }
 
@@ -3865,13 +3919,34 @@ public partial class App : System.Windows.Application
         _engine?.Dispose();
         _hotkey?.Dispose();
         _ocrHotkey?.Dispose();
+        _ocrCopyHotkey?.Dispose();
         _replaceHotkey?.Dispose();
         _clipboardWatcher?.Dispose();
     }
 
+    private void CancelCts()
+    {
+        var old = Interlocked.Exchange(ref _cts, null);
+        if (old == null) return;
+        try { old.Cancel(); } catch { }
+        try { old.Dispose(); } catch { }
+    }
+
+    private CancellationToken ResetCts()
+    {
+        var next = new CancellationTokenSource();
+        var old = Interlocked.Exchange(ref _cts, next);
+        if (old != null)
+        {
+            try { old.Cancel(); } catch { }
+            try { old.Dispose(); } catch { }
+        }
+        return next.Token;
+    }
+
     private void ExitApp()
     {
-        _cts?.Cancel();
+        CancelCts();
         CleanupResources();
 
         if (_tray != null)
@@ -3886,14 +3961,14 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _cts?.Cancel();
+        CancelCts();
         CleanupResources();
         _tray?.Dispose();
 
         // 只有真正持有互斥体的实例才能释放，否则会抛 ApplicationException
         if (_ownsMutex)
         {
-            try { OfflineOcrClient.ShutdownWorkerAsync().Wait(300); } catch { }
+            try { Task.Run(() => OfflineOcrClient.ShutdownWorkerAsync()).Wait(300); } catch { }
             try { _mutex?.ReleaseMutex(); } catch { /* 已释放或非持有者 */ }
         }
 

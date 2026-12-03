@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using static QuickTrans.Services.NativeMethods;
 
 namespace QuickTrans.Views;
 
@@ -18,26 +19,14 @@ public partial class ScreenSelector : Window
 
     private const int IDC_ARROW = 32512;
 
-    [DllImport("imm32.dll")]
-    private static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
-
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out POINT lpPoint);
 
     [DllImport("user32.dll")]
     private static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SetCursor(IntPtr hCursor);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X; public int Y; }
 
     private Point _start;
     private bool _dragging;

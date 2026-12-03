@@ -542,6 +542,7 @@ public partial class ComponentWindow : Window
                 FontSize = 12,
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            System.Windows.Automation.AutomationProperties.SetName(combo, $"{grp.Title} - {I18n.T("Str_CompVariantLabel")}");
             var entries = grp.Variants.Select(v => new VariantEntry { Item = v, Label = LocalizedVariantLabel(v) }).ToList();
             combo.ItemsSource = entries;
             combo.SelectedIndex = Math.Max(0, grp.Variants.IndexOf(grp.Selected));

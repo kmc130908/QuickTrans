@@ -57,12 +57,25 @@
     <Grid Margin="18,16,18,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
+        <!-- 顶部双胶囊 Tab -->
+        <Border x:Name="TabBarBorder" Grid.Row="0" HorizontalAlignment="Left" CornerRadius="9" BorderThickness="1" Padding="3" Margin="0,0,0,10">
+            <StackPanel Orientation="Horizontal">
+                <Button x:Name="TabTranslateBtn" Content="{DynamicResource Str_HistoryTabTranslate}"
+                        Style="{StaticResource PillBtn}" Padding="14,5" Margin="0,0,3,0"
+                        Tag="0" Click="OnTabClick" />
+                <Button x:Name="TabOcrBtn" Content="{DynamicResource Str_HistoryTabOcr}"
+                        Style="{StaticResource PillBtn}" Padding="14,5"
+                        Tag="1" Click="OnTabClick" />
+            </StackPanel>
+        </Border>
+
         <!-- 顶部搜索与清空 -->
-        <Grid Grid.Row="0" Margin="0,0,0,12">
+        <Grid Grid.Row="1" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -77,7 +90,7 @@
                     <v:VectorIcon x:Name="SearchIcon" Grid.Column="0" Data="{StaticResource IconSearch}" Size="14"
                                   Margin="0,0,8,0" VerticalAlignment="Center" />
                     <Grid Grid.Column="1">
-                        <TextBox x:Name="SearchBox" BorderThickness="0" Background="Transparent" FontSize="{DynamicResource FontSizeBase}"
+                        <TextBox x:Name="SearchBox" AutomationProperties.Name="{DynamicResource Str_HistorySearchPlaceholder}" BorderThickness="0" Background="Transparent" FontSize="{DynamicResource FontSizeBase}"
                                  VerticalContentAlignment="Center"
                                  ContextMenu="{StaticResource ModernTextBoxContextMenu}"
                                  TextChanged="OnSearchChanged" />
@@ -86,7 +99,7 @@
                     </Grid>
                 </Grid>
             </Border>
-            <Button x:Name="ClearAllButton" Grid.Column="1" Style="{StaticResource PillBtn}"
+            <Button x:Name="ClearAllButton" AutomationProperties.Name="{DynamicResource Str_HistoryClearAll}" Grid.Column="1" Style="{StaticResource PillBtn}"
                     Padding="14,6" Click="OnClearAllClick">
                 <StackPanel Orientation="Horizontal">
                     <v:VectorIcon Data="{StaticResource IconTrash}" Size="13" Margin="0,0,6,0" VerticalAlignment="Center" />
@@ -96,12 +109,12 @@
         </Grid>
 
         <!-- 列表 -->
-        <ScrollViewer x:Name="HistoryScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer x:Name="HistoryScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="ListPanel" />
         </ScrollViewer>
 
         <!-- 底部状态 -->
-        <Grid Grid.Row="2" Margin="0,12,0,0">
+        <Grid Grid.Row="3" Margin="0,12,0,0">
             <TextBlock x:Name="StatusText" FontSize="11.5" VerticalAlignment="Center" />
             <Button x:Name="CloseBtn" Content="{DynamicResource Str_Close}" Style="{StaticResource PillBtn}" Padding="18,6"
                     HorizontalAlignment="Right" Click="OnCloseClick" />

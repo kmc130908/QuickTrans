@@ -142,7 +142,7 @@ public sealed class UpdateService
         // 若 version.json 提供了 SHA256，校验下载文件完整性
         if (!string.IsNullOrWhiteSpace(info.Sha256))
         {
-            var actual = await ComputeSha256Async(temp, ct);
+            var actual = await ComponentManager.ComputeSha256Async(temp, ct);
             if (!actual.Equals(info.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 try { File.Delete(temp); } catch { }
@@ -201,8 +201,9 @@ public sealed class UpdateService
             var contentLen = response.Content.Headers.ContentLength;
             var total = contentLen.HasValue ? contentLen.Value + existing : 0;
 
+            var mode = existing > 0 ? FileMode.Append : FileMode.Create;
             await using (var source = await response.Content.ReadAsStreamAsync(ct))
-            await using (var dest = new FileStream(tempPath, FileMode.Append, FileAccess.Write, FileShare.None,
+            await using (var dest = new FileStream(tempPath, mode, FileAccess.Write, FileShare.None,
                              bufferSize: 81920, useAsync: true))
             {
                 var buffer = new byte[81920];
@@ -264,13 +265,6 @@ public sealed class UpdateService
             try { if (File.Exists(extracting)) File.Delete(extracting); } catch { }
             throw;
         }
-    }
-
-    private static async Task<string> ComputeSha256Async(string path, CancellationToken ct)
-    {
-        await using var fs = File.OpenRead(path);
-        var hash = await SHA256.HashDataAsync(fs, ct);
-        return Convert.ToHexString(hash);
     }
 
     private static bool StartsWithBytes(string path, byte b0, byte b1)
