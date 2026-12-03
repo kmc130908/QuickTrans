@@ -1,0 +1,67 @@
+name: QuickTrans CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-audit:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against secret or backup files
+        shell: pwsh
+        run: |
+          $forbidden = @()
+          if (Test-Path "config.json") { $forbidden += "config.json" }
+          $baks = Get-ChildItem -Recurse -File -Filter "*.bak*" | Select-Object -ExpandProperty FullName
+          if ($baks) { $forbidden += $baks }
+          if ($forbidden.Count -gt 0) {
+            Write-Error ("Forbidden files found in repo: " + ($forbidden -join ", "))
+            exit 1
+          }
+          Write-Host "Secret/backup guard passed."
+
+      - name: Audit 5-language i18n keys
+        shell: pwsh
+        run: |
+          $langs = @("zh-CN", "zh-TW", "en", "ja", "ko")
+          $maps = @{}
+          foreach ($lang in $langs) {
+            $path = Join-Path "i18n" "$lang.json"
+            if (-not (Test-Path $path)) {
+              Write-Error "Missing i18n file: $path"
+              exit 1
+            }
+            $obj = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            $keys = @($obj.PSObject.Properties.Name | Sort-Object)
+            $maps[$lang] = $keys
+          }
+          $base = $maps["zh-CN"]
+          $failed = $false
+          foreach ($lang in $langs[1..($langs.Length - 1)]) {
+            $diff = Compare-Object -ReferenceObject $base -DifferenceObject $maps[$lang]
+            if ($diff) {
+              Write-Error "i18n key mismatch in $lang.json:"
+              $diff | Format-Table -AutoSize | Out-String | Write-Host
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "i18n audit passed: all 5 languages match ($($base.Count) keys)."
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build QuickTrans (Release, Framework-Dependent)
+        shell: pwsh
+        run: |
+          dotnet build QuickTrans.csproj -c Release -r win-x64 -p:SelfContained=false
