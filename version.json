@@ -1,8 +1,8 @@
 {
-  "version": "2.5.0",
-  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.5.0/QuickTrans-Lite-win-x64-2.5.0.zip",
-  "zipSha256": "C2D6366F1C48D73403ABEEE32D6B49FF475E196DB8E059F496227309E6CF1486",
-  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.5.0/QuickTrans-Lite-win-x64-2.5.0.zip",
-  "liteZipSha256": "C2D6366F1C48D73403ABEEE32D6B49FF475E196DB8E059F496227309E6CF1486",
-  "notes": "本地模型三目录隔离与「纯文本+OCR / 视觉一体」双模式独立卸载；非模态下载中心新增暂停/断点续传/后台队列、Zip Slip 校验与纯文本推荐排序优化；新增 PP-OCRv6、HunyuanOCR-1.5、Gemma-3、Qwen3-VL-4B、Qwen3.5-9B；界面/默认/反向目标语言联动；多语种离线语音（SAPI5 / NaturalVoiceSAPIAdapter、高对比朗读态与 8 秒超时提示）；快捷键实时冲突检测、滑块默认值标注、原文框上限 420px 与全窗口配置实时同步；ReadyToRun 与极速 GGUF 扫描大幅提升流畅度。"
+  "version": "2.6.0",
+  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.0/QuickTrans-Lite-win-x64-2.6.0.zip",
+  "zipSha256": "22AB550A172F26C42E88375B2881F1493B744DBC754E118F0A5B21019564C4D0",
+  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.0/QuickTrans-Lite-win-x64-2.6.0.zip",
+  "liteZipSha256": "22AB550A172F26C42E88375B2881F1493B744DBC754E118F0A5B21019564C4D0",
+  "notes": "新增纯 OCR 截图复制文字（默认 Alt+C，托盘入口，极速直通不走视觉大模型，支持智能合并换行切换）、极简半透明胶囊 Toast（支持 1s/1.5s/3s 三档时长）、独立纯 OCR 复制历史（历史窗双胶囊标签）及本地大模型自动卸载胶囊通知；修复后台下载竞态、离线 OCR 与 GPU 探测管道潜在死锁、TTS 停止竞态、百度/有道接口响应处理、设置页首访误标脏、切换界面语言下拉框收起态不即时刷新与英/日文排版裁切，并补齐 4 个核心窗口的 WPF 无障碍属性。"
 }
