@@ -96,4 +96,13 @@ internal static class NativeMethods
 
     [DllImport("imm32.dll")]
     internal static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
+
+    // ---------- kernel32.dll ----------
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern bool SetProcessWorkingSetSizeEx(
+        IntPtr hProcess,
+        IntPtr dwMinimumWorkingSetSize,
+        IntPtr dwMaximumWorkingSetSize,
+        uint flags);
 }

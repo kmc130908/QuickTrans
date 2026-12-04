@@ -14,9 +14,9 @@
     <ApplicationIcon>assets\tray1.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>2.6.1</Version>
-    <AssemblyVersion>2.6.1.0</AssemblyVersion>
-    <FileVersion>2.6.1.0</FileVersion>
+    <Version>2.6.2</Version>
+    <AssemblyVersion>2.6.2.0</AssemblyVersion>
+    <FileVersion>2.6.2.0</FileVersion>
     <Product>QuickTrans</Product>
     <Description>选中即译的桌面划词翻译工具</Description>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
@@ -48,6 +48,10 @@
     <Resource Include="assets\tray3.ico" />
     <Resource Include="assets\tray4.ico" />
     <EmbeddedResource Include="i18n\*.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
   </ItemGroup>
 
 </Project>

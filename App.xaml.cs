@@ -68,6 +68,9 @@ public partial class App : System.Windows.Application
     private bool _checkingUpdate;
     private CancellationTokenSource? _cts;
     private System.Windows.Threading.DispatcherTimer? _idleTimer;
+    private System.Windows.Threading.DispatcherTimer? _memTrimTimer;
+    private int _activeTaskCount;
+    private int _memTrimRunning;
     private DateTime? _lastTranslateUiClosedAt;
     private string _currentSource = "";
     private string _currentTarget = "";
@@ -212,6 +215,7 @@ public partial class App : System.Windows.Application
         {
             ApplyReloadedConfig();
             NotifySettingsModelsRefresh();
+            ScheduleIdleMemoryTrim();
         }));
         _ipc = new AppIpcServer(HandleIpcAsync);
 
@@ -1077,87 +1081,95 @@ public partial class App : System.Windows.Application
     /// </summary>
     private async Task ReplaceSelectionAsync()
     {
-        string? text;
-        IntPtr sourceHwnd;
+        BeginTrackedActivity();
         try
         {
-            text = TextGrabber.Grab(_config.GrabMode);
-            sourceHwnd = TextGrabber.LastSourceHwnd;
-        }
-        catch (Exception ex)
-        {
-            Log("replace grab failed: " + ex.Message);
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(text)) return;
-        if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
-
-        var target = TranslationService.ResolveTarget(text, _config);
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        var ct = cts.Token;
-
-        try
-        {
-            var baseUrl = "";
-            if (!string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase))
-            {
-                var ready = await EnsureEngineAsync(ct);
-                if (!ready.Ok)
-                {
-                    try { _tray?.ShowBalloonTip(3500, I18n.T("Str_ReplaceFailTitle"), ready.Message, WinForms.ToolTipIcon.Warning); } catch { }
-                    return;
-                }
-                baseUrl = _engine!.BaseUrl;
-            }
-
-            var sb = new System.Text.StringBuilder();
-            var localEngine = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
-            if (localEngine) _engine?.BeginTranslateLease();
+            string? text;
+            IntPtr sourceHwnd;
             try
             {
-                await Task.Run(async () =>
+                text = TextGrabber.Grab(_config.GrabMode);
+                sourceHwnd = TextGrabber.LastSourceHwnd;
+            }
+            catch (Exception ex)
+            {
+                Log("replace grab failed: " + ex.Message);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(text)) return;
+            if (_config.SmartJoinLines) text = TextGrabber.CleanLineBreaks(text);
+
+            var target = TranslationService.ResolveTarget(text, _config);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var ct = cts.Token;
+
+            try
+            {
+                var baseUrl = "";
+                if (!string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase))
                 {
-                    await foreach (var piece in TranslationService.TranslateAsync(text, _config, baseUrl, target, ct))
-                        sb.Append(piece);
-                }, ct);
+                    var ready = await EnsureEngineAsync(ct);
+                    if (!ready.Ok)
+                    {
+                        try { _tray?.ShowBalloonTip(3500, I18n.T("Str_ReplaceFailTitle"), ready.Message, WinForms.ToolTipIcon.Warning); } catch { }
+                        return;
+                    }
+                    baseUrl = _engine!.BaseUrl;
+                }
+
+                var sb = new System.Text.StringBuilder();
+                var localEngine = !string.Equals(_config.Engine, "api", StringComparison.OrdinalIgnoreCase);
+                if (localEngine) _engine?.BeginTranslateLease();
+                try
+                {
+                    await Task.Run(async () =>
+                    {
+                        await foreach (var piece in TranslationService.TranslateAsync(text, _config, baseUrl, target, ct))
+                            sb.Append(piece);
+                    }, ct);
+                }
+                finally
+                {
+                    if (localEngine) _engine?.EndTranslateLease();
+                }
+
+                _engine?.MarkUsed();
+
+                var translated = PopupWindow.StripPreamble(
+                    System.Text.RegularExpressions.Regex.Replace(sb.ToString(), @"/nt/n|/n(?![A-Za-z0-9_])", "\n")).Trim();
+                if (string.IsNullOrWhiteSpace(translated)) return;
+
+                if (_config.HistoryEnabled)
+                    HistoryService.Add(text, translated, target, "translate", EngineLabel());
+
+                var pasted = await Task.Run(() => TextGrabber.PasteToWindow(sourceHwnd, translated));
+                Log($"replace done: pasted={pasted} len={translated.Length}");
+                if (!pasted)
+                {
+                    try
+                    {
+                        ClipboardWatcher.SuppressFor(700);
+                        TextGrabber.TrySetClipboardText(translated);
+                        _tray?.ShowBalloonTip(3000, I18n.T("Str_ReplaceCopiedTitle"), I18n.T("Str_ReplaceCopiedBody"), WinForms.ToolTipIcon.Info);
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("replace translate failed: " + ex.Message);
+                try { _tray?.ShowBalloonTip(3500, I18n.T("Str_ReplaceFailTitle"), ex.Message, WinForms.ToolTipIcon.Warning); } catch { }
             }
             finally
             {
-                if (localEngine) _engine?.EndTranslateLease();
+                if (!IsAnyTranslateUiOpen())
+                    _lastTranslateUiClosedAt = DateTime.Now;
             }
-
-            _engine?.MarkUsed();
-
-            var translated = PopupWindow.StripPreamble(
-                System.Text.RegularExpressions.Regex.Replace(sb.ToString(), @"/nt/n|/n(?![A-Za-z0-9_])", "\n")).Trim();
-            if (string.IsNullOrWhiteSpace(translated)) return;
-
-            if (_config.HistoryEnabled)
-                HistoryService.Add(text, translated, target, "translate", EngineLabel());
-
-            var pasted = await Task.Run(() => TextGrabber.PasteToWindow(sourceHwnd, translated));
-            Log($"replace done: pasted={pasted} len={translated.Length}");
-            if (!pasted)
-            {
-                try
-                {
-                    ClipboardWatcher.SuppressFor(700);
-                    TextGrabber.TrySetClipboardText(translated);
-                    _tray?.ShowBalloonTip(3000, I18n.T("Str_ReplaceCopiedTitle"), I18n.T("Str_ReplaceCopiedBody"), WinForms.ToolTipIcon.Info);
-                }
-                catch { }
-            }
-        }
-        catch (Exception ex)
-        {
-            Log("replace translate failed: " + ex.Message);
-            try { _tray?.ShowBalloonTip(3500, I18n.T("Str_ReplaceFailTitle"), ex.Message, WinForms.ToolTipIcon.Warning); } catch { }
         }
         finally
         {
-            if (!IsAnyTranslateUiOpen())
-                _lastTranslateUiClosedAt = DateTime.Now;
+            EndTrackedActivity();
         }
     }
 
@@ -1244,6 +1256,93 @@ public partial class App : System.Windows.Application
         _idleTimer.Start();
     }
 
+    // ---------- 60 秒单次防抖空闲内存回收（仅主进程） ----------
+
+    private void BeginTrackedActivity()
+    {
+        if (!_ownsMutex) return;
+        Interlocked.Increment(ref _activeTaskCount);
+        if (Dispatcher.CheckAccess())
+            _memTrimTimer?.Stop();
+        else
+            _ = Dispatcher.BeginInvoke(new Action(() => _memTrimTimer?.Stop()));
+    }
+
+    private void EndTrackedActivity()
+    {
+        if (!_ownsMutex) return;
+        if (Interlocked.Decrement(ref _activeTaskCount) <= 0)
+        {
+            Interlocked.Exchange(ref _activeTaskCount, 0);
+            ScheduleIdleMemoryTrim();
+        }
+    }
+
+    private void ScheduleIdleMemoryTrim()
+    {
+        if (!_ownsMutex) return;
+        void ResetTimer()
+        {
+            if (_memTrimTimer == null)
+            {
+                _memTrimTimer = new System.Windows.Threading.DispatcherTimer
+                {
+                    Interval = TimeSpan.FromSeconds(60),
+                };
+                _memTrimTimer.Tick += OnIdleMemoryTrimTick;
+            }
+            _memTrimTimer.Stop();
+            _memTrimTimer.Start();
+        }
+        if (Dispatcher.CheckAccess())
+            ResetTimer();
+        else
+            _ = Dispatcher.BeginInvoke(new Action(ResetTimer));
+    }
+
+    private void OnIdleMemoryTrimTick(object? sender, EventArgs e)
+    {
+        _memTrimTimer?.Stop();
+        if (!_ownsMutex) return;
+        if (Volatile.Read(ref _activeTaskCount) > 0) return;
+        if (_popup is { IsVisible: true }) return;
+        if (_settingsWin is { IsVisible: true }) return;
+        if (_popupProc is { HasExited: false }
+            || _inputProc is { HasExited: false }
+            || _settingsProc is { HasExited: false }
+            || _componentProc is { HasExited: false }
+            || _historyProc is { HasExited: false })
+            return;
+        if (_downloads is { HasActiveDownloads: true }) return;
+        if (Interlocked.CompareExchange(ref _memTrimRunning, 1, 0) != 0) return;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                using var proc = Process.GetCurrentProcess();
+                var beforeMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                    System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+                NativeMethods.SetProcessWorkingSetSizeEx(proc.Handle, (IntPtr)(-1), (IntPtr)(-1), 0);
+                proc.Refresh();
+                var afterMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+                Log($"idle memory trim: {beforeMb:F1}MB -> {afterMb:F1}MB");
+            }
+            catch (Exception ex)
+            {
+                Log("idle memory trim failed: " + ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _memTrimRunning, 0);
+            }
+        });
+    }
+
     private bool IsAnyTranslateUiOpen() =>
         (_popup is { IsVisible: true })
         || (_popupProc is { HasExited: false })
@@ -1297,6 +1396,7 @@ public partial class App : System.Windows.Application
             var msg = I18n.Format(key, string.IsNullOrWhiteSpace(unloadedName) ? "Model" : unloadedName);
             ToastNotifier.Show(msg, _config.ModelUnloadToastSeconds, _config.Theme, isError: false, category: "model_unload");
         }
+        ScheduleIdleMemoryTrim();
     }
 
     // ---------- 主流程 ----------
@@ -1363,6 +1463,7 @@ public partial class App : System.Windows.Application
                 CancelCts();
                 _popup = null;
                 OnPopupClosed();
+                ScheduleIdleMemoryTrim();
             }
         };
 
@@ -1377,6 +1478,19 @@ public partial class App : System.Windows.Application
     }
 
     private async Task TranslateSelectionAsync()
+    {
+        BeginTrackedActivity();
+        try
+        {
+            await TranslateSelectionCoreAsync();
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task TranslateSelectionCoreAsync()
     {
         ResetCts();
 
@@ -1534,6 +1648,7 @@ public partial class App : System.Windows.Application
                     }
                     try { proc.Dispose(); } catch { }
                     OnPopupClosed();
+                    ScheduleIdleMemoryTrim();
                 }));
             });
         }
@@ -1569,6 +1684,19 @@ public partial class App : System.Windows.Application
 
     /// <summary>翻译一段确定的文本。forcedTarget 为空时按自动方向决定。</summary>
     private async Task TranslateTextAsync(string source, string? forcedTarget = null, bool fromInput = false)
+    {
+        BeginTrackedActivity();
+        try
+        {
+            await TranslateTextCoreAsync(source, forcedTarget, fromInput);
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task TranslateTextCoreAsync(string source, string? forcedTarget = null, bool fromInput = false)
     {
         if (_popup == null)
         {
@@ -1700,6 +1828,19 @@ public partial class App : System.Windows.Application
 
     private async Task RetranslateAsync(string target)
     {
+        BeginTrackedActivity();
+        try
+        {
+            await RetranslateCoreAsync(target);
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task RetranslateCoreAsync(string target)
+    {
         if (string.IsNullOrWhiteSpace(_currentSource)) return;
 
         // 语言按钮只是临时切换，不改默认设置，避免把默认目标语言带偏
@@ -1776,6 +1917,19 @@ public partial class App : System.Windows.Application
 
     private async Task StartOcrAsync()
     {
+        BeginTrackedActivity();
+        try
+        {
+            await StartOcrCoreAsync();
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task StartOcrCoreAsync()
+    {
         // 先抓取用户当前正在浏览的外部窗口句柄，再关闭旧浮窗或弹框选器
         var ocrSourceHwnd = CaptureExternalForegroundWindow();
 
@@ -1840,6 +1994,19 @@ public partial class App : System.Windows.Application
     }
 
     private async Task StartOcrCopyAsync()
+    {
+        BeginTrackedActivity();
+        try
+        {
+            await StartOcrCopyCoreAsync();
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task StartOcrCopyCoreAsync()
     {
         Log("showing selector (ocr copy)");
         var selector = new ScreenSelector();
@@ -1940,6 +2107,23 @@ public partial class App : System.Windows.Application
         Func<string, Task> onRecognized,
         bool childMode = false)
     {
+        BeginTrackedActivity();
+        try
+        {
+            await ExecuteOcrCaptureCoreAsync(popup, captured, onRecognized, childMode);
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task ExecuteOcrCaptureCoreAsync(
+        PopupWindow popup,
+        System.Drawing.Bitmap captured,
+        Func<string, Task> onRecognized,
+        bool childMode = false)
+    {
         var bmpGate = new object();
         var disposed = false;
 
@@ -2013,6 +2197,24 @@ public partial class App : System.Windows.Application
     }
 
     private async Task ExecuteVisionCaptureAsync(
+        PopupWindow popup,
+        Func<System.Drawing.Bitmap?> tryCloneCaptured,
+        ModelInfo visionModel,
+        bool childMode,
+        Func<bool> isDisposed)
+    {
+        BeginTrackedActivity();
+        try
+        {
+            await ExecuteVisionCaptureCoreAsync(popup, tryCloneCaptured, visionModel, childMode, isDisposed);
+        }
+        finally
+        {
+            EndTrackedActivity();
+        }
+    }
+
+    private async Task ExecuteVisionCaptureCoreAsync(
         PopupWindow popup,
         Func<System.Drawing.Bitmap?> tryCloneCaptured,
         ModelInfo visionModel,
@@ -2807,14 +3009,17 @@ public partial class App : System.Windows.Application
                     {
                         _popupProc = null;
                         _popupChildHwnd = IntPtr.Zero;
+                        _pendingTranslateJobJson = null;
                     }
                     try { proc.Dispose(); } catch { }
                     OnPopupClosed();
+                    ScheduleIdleMemoryTrim();
                 }));
             });
         }
         catch (Exception ex)
         {
+            _pendingTranslateJobJson = null;
             Log($"launch popup child ({args}) failed: " + ex.Message);
         }
     }
@@ -3662,6 +3867,7 @@ public partial class App : System.Windows.Application
                     }
                     try { proc.Dispose(); } catch { }
                     NotifyPopupAuxHwnd(2, IntPtr.Zero);
+                    ScheduleIdleMemoryTrim();
                 }));
             });
         }
@@ -3719,6 +3925,7 @@ public partial class App : System.Windows.Application
                         try { proc.Dispose(); } catch { }
                         _engine?.MarkUsed();
                         NotifySettingsModelsRefresh();
+                        ScheduleIdleMemoryTrim();
                     }));
                 });
             }
@@ -3780,6 +3987,7 @@ public partial class App : System.Windows.Application
 
                     NotifyPopupAuxHwnd(1, IntPtr.Zero);
                     ApplyReloadedConfig();
+                    ScheduleIdleMemoryTrim();
                 }));
             });
         }
@@ -3814,6 +4022,7 @@ public partial class App : System.Windows.Application
             _settingsWin = null;
             NotifyPopupAuxHwnd(1, IntPtr.Zero);
             ApplyReloadedConfig();
+            ScheduleIdleMemoryTrim();
         };
 
         WindowPlacer.SurfaceWindow(win);
@@ -3896,6 +4105,7 @@ public partial class App : System.Windows.Application
     private void CleanupResources()
     {
         _idleTimer?.Stop();
+        _memTrimTimer?.Stop();
         try { _downloads?.PauseAllForShutdown(); } catch { }
         try { _ipc?.Dispose(); } catch { }
         _ipc = null;

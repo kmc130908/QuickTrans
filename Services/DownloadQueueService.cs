@@ -82,6 +82,13 @@ public sealed class DownloadQueueService
         return "model";
     }
 
+    public bool HasActiveDownloads =>
+        _tasks.Values.Any(e =>
+        {
+            lock (e.Snapshot)
+                return string.Equals(e.Snapshot.Status, "downloading", StringComparison.OrdinalIgnoreCase);
+        });
+
     public List<DownloadTaskSnapshot> GetSnapshots()
     {
         return _tasks.Values
