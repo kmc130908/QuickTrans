@@ -1,8 +1,8 @@
 {
-  "version": "2.6.1",
-  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.1/QuickTrans-Lite-win-x64-2.6.1.zip",
-  "zipSha256": "489D207461812A1123CDC69B63C310D20F6DBA7DCD6B337351CE967B7BDE858F",
-  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.1/QuickTrans-Lite-win-x64-2.6.1.zip",
-  "liteZipSha256": "489D207461812A1123CDC69B63C310D20F6DBA7DCD6B337351CE967B7BDE858F",
-  "notes": "新增 3 套离线 OCR 专精模型（PP-OCRv6 日漫专精 31MB、PP-OCRv5 韩语专精 18MB、PP-OCRv5 俄语/东斯拉夫语专精 13MB）；修复离线 OCR 用完即退（--once）模式在中文 Windows 下的 GBK 乱码问题并同步发布新版 ocr-engine.zip。"
+  "version": "2.6.2",
+  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.2/QuickTrans-Lite-win-x64-2.6.2.zip",
+  "zipSha256": "9C98035F7FD8352063B5F1DC56EF264B1FDA04AF12900C90EAADC6FA489BC06C",
+  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v2.6.2/QuickTrans-Lite-win-x64-2.6.2.zip",
+  "liteZipSha256": "9C98035F7FD8352063B5F1DC56EF264B1FDA04AF12900C90EAADC6FA489BC06C",
+  "notes": "主进程新增 60 秒空闲防抖内存自动回收与 .NET ConserveMemory=5 温和省内存优化，划词翻译、直接替换翻译、截图复制文字等操作停手 1 分钟后自动回落至 20MB 以下（纯后台优化，零 UI 改动）。"
 }
