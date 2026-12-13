@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-audit:
+  check-and-audit:
     runs-on: windows-latest
 
     steps:
@@ -34,7 +34,7 @@ jobs:
           $langs = @("zh-CN", "zh-TW", "en", "ja", "ko")
           $maps = @{}
           foreach ($lang in $langs) {
-            $path = Join-Path "i18n" "$lang.json"
+            $path = Join-Path "assets\i18n" "$lang.json"
             if (-not (Test-Path $path)) {
               Write-Error "Missing i18n file: $path"
               exit 1
@@ -56,12 +56,9 @@ jobs:
           if ($failed) { exit 1 }
           Write-Host "i18n audit passed: all 5 languages match ($($base.Count) keys)."
 
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Build QuickTrans (Release, Framework-Dependent)
+      - name: Cargo check
         shell: pwsh
-        run: |
-          dotnet build QuickTrans.csproj -c Release -r win-x64 -p:SelfContained=false
+        run: cargo check --locked
