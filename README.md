@@ -28,12 +28,3 @@
 ## 系统要求
 
 - Windows 10 (1809 及以上) / Windows 11，64 位系统
-
-## 参考与致谢
-
-本项目引擎及部分新增功能参考了以下开源项目的实现与交互思路：
-
-- [llama.cpp](https://github.com/ggml-org/llama.cpp)：本地 GGUF 模型推理与 Vulkan / CPU 引擎
-- [Qwen3](https://github.com/QwenLM/Qwen3)：轻量开源本地翻译与多模态视觉模型
-- [pot-desktop](https://github.com/pot-app/pot-desktop)：划词翻译、截图 OCR、多模式与历史记录交互参考
-- [Easydict](https://github.com/tisfeng/Easydict)：单词词典展示、浮窗钉住、替换翻译与 PDF 智能去换行思路参考
