@@ -1,8 +1,8 @@
 {
-  "version": "3.0.0",
-  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.0.0/QuickTrans-v3.0.0-win64.zip",
-  "zipSha256": "dbb198ec292c452ccb2305ea2d8871ac0aedbc960c22c177715e8949505462c3",
-  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.0.0/QuickTrans-v3.0.0-win64.zip",
-  "liteZipSha256": "dbb198ec292c452ccb2305ea2d8871ac0aedbc960c22c177715e8949505462c3",
-  "notes": "Rust + GPUI 原生单文件重写版：移除 .NET 8 依赖、新增 3 套界面皮肤与 GPUI 自绘托盘菜单、API Key 本机 DPAPI 加密、自然语音过滤与刷新、显卡探测胶囊提示与历史保留上限可配；支持从 v2.6.2 无缝在线升级。"
+  "version": "3.1.0",
+  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.1.0/QuickTrans-3.1.0-win-x64.zip",
+  "zipSha256": "f055703521e9a2eef19a780e4513b57f84af125de9d28c0d803850db5a436ad1",
+  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.1.0/QuickTrans-3.1.0-win-x64.zip",
+  "liteZipSha256": "f055703521e9a2eef19a780e4513b57f84af125de9d28c0d803850db5a436ad1",
+  "notes": "纯 Rust ort 离线 OCR 彻底告别 .NET 8 依赖；新增冻结桌面截屏与 3 秒延时截图翻译、多浮窗与去重高亮、几何遮挡失焦关闭、微信 Esc 防穿透、全屏永久放行白名单联动、隐藏原文框纯译文模式、润色/解释可开关与模型能力识别、设置页即时自动保存胶囊与一键撤销，以及多项设置页 UI 细节优化。"
 }
