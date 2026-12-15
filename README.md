@@ -34,7 +34,10 @@ Windows 轻量原生桌面划词翻译工具（**Rust + GPUI + llama.cpp Vulkan 
 
 ## 参考与致谢
 
-- [llama.cpp](https://github.com/ggml-org/llama.cpp)：本地 GGUF 模型推理与 Vulkan / CPU 引擎
-- [Qwen3](https://github.com/QwenLM/Qwen3)：轻量开源本地翻译与多模态视觉模型
+- [GPUI (Zed)](https://github.com/zed-industries/zed) & [GPUI Kit](https://github.com/longbridge/gpui-kit)：Rust GPU 加速原生桌面渲染框架与组件库
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)：本地 GGUF 模型推理与 Vulkan / CPU 加速引擎
+- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) & [ort](https://github.com/pykeio/ort)：多语种离线 OCR 模型与纯 Rust ONNX 推理支持
+- [Qwen](https://github.com/QwenLM/Qwen3) / [Hy-MT](https://github.com/Tencent-Hunyuan/Hy-MT) / [SakuraLLM](https://github.com/SakuraLLM/SakuraLLM) / [Gemma](https://ai.google.dev/gemma)：开源本地翻译与视觉模型生态
 - [pot-desktop](https://github.com/pot-app/pot-desktop)：划词翻译、截图 OCR、多模式与历史记录交互参考
 - [Easydict](https://github.com/tisfeng/Easydict)：单词词典展示、浮窗钉住、替换翻译与 PDF 智能去换行思路参考
+- [Orbit](https://github.com/Yasine8710/orbit)：极简纯译文浮窗展示思路参考
