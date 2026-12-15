@@ -5,7 +5,11 @@ use gpui_kit::*;
 use crate::core::{i18n, updater};
 use crate::win_bridge::NativeEvent;
 
-use super::widgets::{compact_outline_btn, toolbar_outline_btn, toolbar_primary_btn};
+use super::widgets::{
+    compact_outline_btn, open_external_url, toolbar_outline_btn, toolbar_primary_btn,
+};
+
+const REPO_URL: &str = "https://github.com/kmc130908/QuickTrans";
 use super::SettingsWindow;
 
 impl SettingsWindow {
@@ -116,6 +120,58 @@ impl SettingsWindow {
                                     ));
                                     this.show_capsule_toast(
                                         i18n::format("Str_MsgCopiedTextFmt", &[&dir_copy_btn]),
+                                        false,
+                                        2200,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                    })
+                    .child({
+                        let hover_bg = pal.accent_soft;
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{}：", i18n::t("Str_P5LblRepo"))),
+                            )
+                            .child(
+                                div()
+                                    .id("about-open-repo-link")
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(5.0))
+                                    .bg(pal.pill_bg)
+                                    .text_xs()
+                                    .text_color(pal.accent)
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .child(REPO_URL)
+                                    .on_click(|_, _, _| {
+                                        open_external_url(REPO_URL);
+                                    }),
+                            )
+                            .child(compact_outline_btn(
+                                "about-open-repo-btn",
+                                i18n::t("Str_BtnOpen"),
+                                |_, _, _| {
+                                    open_external_url(REPO_URL);
+                                },
+                            ))
+                            .child(compact_outline_btn(
+                                "about-copy-repo-btn",
+                                i18n::t("Str_PopupCopy"),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        REPO_URL.to_string(),
+                                    ));
+                                    this.show_capsule_toast(
+                                        i18n::format("Str_MsgCopiedTextFmt", &[REPO_URL]),
                                         false,
                                         2200,
                                         cx,

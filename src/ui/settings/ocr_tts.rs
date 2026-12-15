@@ -48,14 +48,13 @@ impl SettingsWindow {
                     .xsmall()
                     .primary()
                     .label(if is_active { "当前使用" } else { "选用" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.draft.selected_ocr_model = m_name.clone();
-                        this.dirty = true;
                         this.status_hint = Some(SharedString::from(i18n::format(
                             "Str_MsgOcrUsedFmt",
                             &[&m_name],
                         )));
-                        cx.notify();
+                        this.commit_auto_save(Some(window), cx);
                     }))
                     .into_any_element();
                 let hide_btn = Button::new(("ocr-hide", idx))
@@ -72,12 +71,11 @@ impl SettingsWindow {
                             this.draft.hidden_ocr_models.push(m_hide.clone());
                         }
                         this.rescan_models_keep_hidden();
-                        this.dirty = true;
                         this.status_hint = Some(SharedString::from(i18n::format(
                             "Str_MsgRemovedOcrFmt",
                             &[&m_hide],
                         )));
-                        cx.notify();
+                        this.commit_auto_save(None, cx);
                     }))
                     .into_any_element();
 
@@ -120,6 +118,41 @@ impl SettingsWindow {
                         Self::render_select_box(&self.ocr_mode_select, 220.0, vision_takeover),
                         pal,
                     ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(pal.card_radius)
+                            .bg(pal.pill_bg)
+                            .border_1()
+                            .border_color(pal.divider)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .line_height(relative(1.45))
+                                    .child("Windows 自带 OCR 适合清晰常规文字；遇到游戏界面、漫画、艺术字、复杂背景或缺少系统语言包时，推荐下载离线 PP-OCR（纯 CPU 秒出，识别率提升明显）。"),
+                            )
+                            .when(ocr_count == 0, |el| {
+                                el.child(
+                                    Button::new("ocr-tip-goto-download")
+                                        .xsmall()
+                                        .primary()
+                                        .label("去下载 →")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            let _ = this.rt.native_tx.try_send(
+                                                NativeEvent::OpenComponents(Some(ComponentTab::OcrModel)),
+                                            );
+                                        })),
+                                )
+                            }),
+                    )
                     .child(self.render_row(
                         "ocr-idle",
                         "离线 OCR 闲置退出",
@@ -133,10 +166,9 @@ impl SettingsWindow {
                         "启用文字方向分类模型，提升竖排或旋转文字的识别准确率",
                         Switch::new("ocr-cls-sw")
                             .checked(self.draft.ocr_use_cls)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.ocr_use_cls = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -147,10 +179,9 @@ impl SettingsWindow {
                         "截图纯 OCR 复制到剪贴板后，在屏幕上方弹出简短提示",
                         Switch::new("ocr-toast-sw")
                             .checked(self.draft.ocr_copy_toast_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.ocr_copy_toast_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -170,10 +201,9 @@ impl SettingsWindow {
                         "将识别出的多行文字自动合并为连续段落后再写入剪贴板",
                         Switch::new("ocr-join-sw")
                             .checked(self.draft.ocr_copy_join_lines)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.ocr_copy_join_lines = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -184,10 +214,9 @@ impl SettingsWindow {
                         "将截图纯 OCR 识别的文本同步保存到历史记录中",
                         Switch::new("ocr-copy-hist-sw")
                             .checked(self.draft.ocr_copy_history_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.ocr_copy_history_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -293,10 +322,9 @@ impl SettingsWindow {
                             .child(
                                 Switch::new("tts-en")
                                     .checked(self.draft.tts_enabled)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    .on_click(cx.listener(|this, v: &bool, window, cx| {
                                         this.draft.tts_enabled = *v;
-                                        this.dirty = true;
-                                        cx.notify();
+                                        this.commit_auto_save(Some(window), cx);
                                     })),
                             )
                             .child({
@@ -401,9 +429,8 @@ impl SettingsWindow {
                             .checked(self.draft.tts_natural_only)
                             .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.tts_natural_only = *v;
-                                this.dirty = true;
                                 this.sync_tts_voice_select(true, window, cx);
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,

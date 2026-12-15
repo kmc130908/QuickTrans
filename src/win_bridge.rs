@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -16,8 +16,9 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED, DWMNCRENDERINGPOLICY, DWMWA_BORDER_COLOR,
-    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -49,8 +50,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_NCDESTROY, WM_RBUTTONDOWN, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_BORDER,
+    WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -59,10 +61,9 @@ use windows::core::PCWSTR;
 use crate::core::{i18n, logger};
 use crate::platform::{clipboard, dnd, hotkey, toast};
 
-/// 下载中心分类 Tab（与 `components::TAB_KINDS` 一一对应）
+/// 下载中心分类 Tab（与 `components::TAB_KINDS` 一一对应，仅展示 3 个模型页）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ComponentTab {
-    Engine,
     TextModel,
     OcrModel,
     VisionModel,
@@ -71,18 +72,16 @@ pub enum ComponentTab {
 impl ComponentTab {
     pub fn index(self) -> usize {
         match self {
-            Self::Engine => 0,
-            Self::TextModel => 1,
-            Self::OcrModel => 2,
-            Self::VisionModel => 3,
+            Self::TextModel => 0,
+            Self::OcrModel => 1,
+            Self::VisionModel => 2,
         }
     }
 
     pub fn from_category(cat: &str) -> Option<Self> {
         match cat.trim().to_ascii_lowercase().as_str() {
-            "engine" | "ocr-engine" => Some(Self::Engine),
-            "model" | "text" | "text-model" => Some(Self::TextModel),
-            "ocr" | "ocr-model" => Some(Self::OcrModel),
+            "model" | "text" | "text-model" | "engine" => Some(Self::TextModel),
+            "ocr" | "ocr-model" | "ocr-engine" => Some(Self::OcrModel),
             "vision" | "vision-model" => Some(Self::VisionModel),
             _ => None,
         }
@@ -101,6 +100,7 @@ pub enum NativeEvent {
     TriggerTranslate { cursor_x: i32, cursor_y: i32 },
     TriggerDoubleCopy { text: String, source_hwnd: isize, cursor_x: i32, cursor_y: i32 },
     TriggerOcrTranslate,
+    TriggerDelayedOcrTranslate { delay_secs: u64 },
     TriggerOcrCopy,
     TriggerReplace,
     TraySwitchTextModel(String),
@@ -109,6 +109,11 @@ pub enum NativeEvent {
     TraySwitchApiProfile(String),
     TrayCheckUpdate,
     TrayApplyUpdate,
+    TrayAllowFullscreenApp(String, String),
+    PopupPinChanged { hwnd: isize, pinned: bool },
+    PopupSourceChanged { hwnd: isize, normalized_source: String },
+    PopupSpeakStarted { hwnd: isize },
+    CloseAllPopups,
     EscapePressed,
     QuitApp,
 }
@@ -129,6 +134,8 @@ pub struct TrayMenuSnapshot {
     pub api_profiles: Vec<(String, String, bool)>,
     pub version: String,
     pub has_pending_update: bool,
+    pub open_popup_count: usize,
+    pub last_fullscreen_blocked: Option<(String, String)>,
 }
 
 /// GPUI 主线程向 Win32 后台线程下发的控制指令（热重载 4 组热键与动态刷新托盘）
@@ -189,8 +196,9 @@ const WM_ACTIVATE_INSTANCE: u32 = WM_APP + 13;
 const SUBCLASS_ID_NOACTIVATE: usize = 0x5154_0001;
 const SUBCLASS_ID_AUX_WINDOW: usize = 0x5154_0002;
 
-static POPUP_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
-static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
+static UNPINNED_POPUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DELAYED_OCR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SWALLOW_NEXT_ESC_UP: AtomicBool = AtomicBool::new(false);
 static POPUP_TOPMOST_YIELDED: AtomicBool = AtomicBool::new(false);
 static AUX_OPENING_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -198,9 +206,10 @@ static DOUBLE_CTRL_C_ENABLED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ESC_SENDER: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static BRIDGE_EVENT_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
-static BRIDGE_MSG_HWND: Mutex<isize> = Mutex::new(0);
+static BRIDGE_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static BRIDGE_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static ESC_HOOK_RAW: Mutex<isize> = Mutex::new(0);
+static POPUP_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static AUX_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static ACTIVE_ICON_STATE: OnceLock<Mutex<(i32, String)>> = OnceLock::new();
 static CACHED_FILE_HICONS: OnceLock<Mutex<(String, isize, isize)>> = OnceLock::new();
@@ -229,25 +238,64 @@ fn monotonic_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn popup_hwnds() -> &'static Mutex<HashSet<isize>> {
+    POPUP_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn aux_hwnds() -> &'static Mutex<HashSet<isize>> {
     AUX_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 pub fn register_popup_hwnd(hwnd: HWND) {
-    POPUP_HWND.store(hwnd.0 as isize, Ordering::Release);
-    POPUP_TOPMOST_YIELDED.store(false, Ordering::Release);
-}
-
-pub fn clear_popup_hwnd(hwnd: HWND) {
     let raw = hwnd.0 as isize;
-    if raw == 0 || POPUP_HWND.load(Ordering::Acquire) == raw {
-        POPUP_HWND.store(0, Ordering::Release);
+    if raw == 0 {
+        return;
+    }
+    let mut set = popup_hwnds().lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+    set.insert(raw);
+    drop(set);
+    if !has_any_aux_window_open() && !in_aux_opening_grace() {
         POPUP_TOPMOST_YIELDED.store(false, Ordering::Release);
     }
 }
 
+pub fn unregister_popup_hwnd(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let empty = {
+        let mut set = popup_hwnds().lock().unwrap_or_else(|e| e.into_inner());
+        if raw != 0 {
+            set.remove(&raw);
+        }
+        set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+        set.is_empty()
+    };
+    if empty {
+        POPUP_TOPMOST_YIELDED.store(false, Ordering::Release);
+    }
+}
+
+pub fn is_popup_window_hwnd(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let mut set = popup_hwnds().lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+    set.contains(&raw)
+}
+
+pub fn open_popup_count() -> usize {
+    let mut set = popup_hwnds().lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+    set.len()
+}
+
 pub fn is_popup_topmost_yielded() -> bool {
     POPUP_TOPMOST_YIELDED.load(Ordering::Acquire)
+}
+
+pub fn clear_popup_topmost_yielded() {
+    POPUP_TOPMOST_YIELDED.store(false, Ordering::Release);
 }
 
 pub fn in_aux_opening_grace() -> bool {
@@ -258,7 +306,7 @@ pub fn clear_aux_opening_grace() {
     AUX_OPENING_UNTIL_MS.store(0, Ordering::Release);
 }
 
-/// 从浮窗或托盘打开自家辅助窗口（设置/历史/下载中心/欢迎页）前先取消浮窗置顶、
+/// 从浮窗或托盘打开自家辅助窗口（设置/历史/下载中心/欢迎页）前先取消全部浮窗置顶、
 /// 放开 WS_EX_NOACTIVATE 并开启短暂保护期，避免浮窗抢占前景或 0 秒失焦误关（严格对齐老版 BeginOpeningAuxWindow）
 pub fn begin_opening_aux_window(grace_ms: u64) {
     let until = monotonic_now_ms().saturating_add(grace_ms);
@@ -269,57 +317,52 @@ pub fn begin_opening_aux_window(grace_ms: u64) {
     yield_popup_topmost(None);
 }
 
-/// 将浮窗临时降级为普通非置顶并放开 WS_EX_NOACTIVATE，可选直接排在目标辅助窗之后，确保辅助窗一次置前
+/// 将所有打开的浮窗临时降级为普通非置顶并放开 WS_EX_NOACTIVATE，可选直接排在目标辅助窗之后，确保辅助窗一次置前
 pub fn yield_popup_topmost(behind_aux: Option<HWND>) {
-    let raw = POPUP_HWND.load(Ordering::Acquire);
-    if raw == 0 {
-        return;
-    }
-    let popup = HWND(raw as *mut _);
-    if unsafe { !IsWindow(Some(popup)).as_bool() } {
-        POPUP_HWND.store(0, Ordering::Release);
+    let live: Vec<isize> = {
+        let mut set = popup_hwnds().lock().unwrap_or_else(|e| e.into_inner());
+        set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+        set.iter().copied().collect()
+    };
+    if live.is_empty() {
         POPUP_TOPMOST_YIELDED.store(false, Ordering::Release);
         return;
     }
     POPUP_TOPMOST_YIELDED.store(true, Ordering::Release);
-    set_window_ex_no_activate(popup, false);
-    unsafe {
-        let _ = SetWindowPos(
-            popup,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        if let Some(aux) = behind_aux
-            && aux != popup
-            && IsWindow(Some(aux)).as_bool()
-        {
+    for raw in live {
+        let popup = HWND(raw as *mut _);
+        set_window_ex_no_activate(popup, false);
+        unsafe {
             let _ = SetWindowPos(
                 popup,
-                Some(aux),
+                Some(HWND_NOTOPMOST),
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+            if let Some(aux) = behind_aux
+                && aux != popup
+                && IsWindow(Some(aux)).as_bool()
+            {
+                let _ = SetWindowPos(
+                    popup,
+                    Some(aux),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 }
 
-/// 切回外部软件或关闭所有自家辅助窗口后，恢复浮窗置顶并按需恢复 WS_EX_NOACTIVATE
-pub fn restore_popup_topmost(restore_no_activate: bool) {
-    let raw = POPUP_HWND.load(Ordering::Acquire);
-    POPUP_TOPMOST_YIELDED.store(false, Ordering::Release);
-    if raw == 0 {
-        return;
-    }
-    let popup = HWND(raw as *mut _);
-    if unsafe { !IsWindow(Some(popup)).as_bool() } {
-        POPUP_HWND.store(0, Ordering::Release);
+/// 切回外部软件或关闭所有自家辅助窗口后，恢复指定浮窗置顶并按需恢复 WS_EX_NOACTIVATE
+pub fn restore_popup_topmost_hwnd(popup: HWND, restore_no_activate: bool) {
+    if popup.0.is_null() || unsafe { !IsWindow(Some(popup)).as_bool() } {
         return;
     }
     if restore_no_activate {
@@ -334,6 +377,37 @@ pub fn restore_popup_topmost(restore_no_activate: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// 不抢占焦点的前提下将目标浮窗提升至最前（用于同文判重唤醒）
+pub fn raise_popup_to_front(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let target_z = if is_popup_topmost_yielded() {
+            HWND_TOP
+        } else {
+            HWND_TOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(target_z),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }
@@ -389,9 +463,9 @@ pub fn is_aux_window_hwnd(raw: isize) -> bool {
     set.contains(&raw)
 }
 
-/// 判断当前前台窗口是否为 QuickTrans 自家的辅助窗口（含其弹出的子对话框/文件选择器）
-pub fn is_quicktrans_aux_foreground(fg: isize, popup_hwnd: isize) -> bool {
-    if fg == 0 || fg == popup_hwnd {
+/// 判断当前前台窗口是否为 QuickTrans 自家的辅助窗口（含其弹出的子对话框/文件选择器，排除全部翻译浮窗）
+pub fn is_quicktrans_aux_foreground(fg: isize) -> bool {
+    if fg == 0 || is_popup_window_hwnd(fg) {
         return false;
     }
     if is_aux_window_hwnd(fg) {
@@ -400,12 +474,15 @@ pub fn is_quicktrans_aux_foreground(fg: isize, popup_hwnd: isize) -> bool {
     unsafe {
         let fg_hwnd = HWND(fg as *mut _);
         let fg_root = GetAncestor(fg_hwnd, GA_ROOTOWNER).0 as isize;
-        if fg_root != 0 && fg_root != popup_hwnd && is_aux_window_hwnd(fg_root) {
+        if fg_root != 0 && is_popup_window_hwnd(fg_root) {
+            return false;
+        }
+        if fg_root != 0 && is_aux_window_hwnd(fg_root) {
             return true;
         }
         let mut fg_pid = 0u32;
         GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
-        fg_pid != 0 && fg_pid == std::process::id() && fg_root != popup_hwnd
+        fg_pid != 0 && fg_pid == std::process::id()
     }
 }
 
@@ -507,20 +584,117 @@ pub fn is_same_window_family(a: isize, b: isize) -> bool {
     }
 }
 
-/// 仅在浮窗打开期间动态挂接/卸载 WH_KEYBOARD_LL Esc 钩子（遵循 §6.5）
-pub fn set_popup_open_flag(open: bool) {
-    POPUP_OPEN_FLAG.store(open, Ordering::Relaxed);
-    let raw = *BRIDGE_MSG_HWND.lock().unwrap_or_else(|e| e.into_inner());
+/// 纯几何计算：`cover` 矩形覆盖 `popup` 矩形的面积占比（0.0..=1.0），用于判断外部窗口是否完全遮住浮窗
+pub fn rect_coverage_ratio(
+    popup: (i32, i32, i32, i32),
+    cover: (i32, i32, i32, i32),
+) -> f64 {
+    let pw = (popup.2 as i64) - (popup.0 as i64);
+    let ph = (popup.3 as i64) - (popup.1 as i64);
+    if pw <= 0 || ph <= 0 {
+        return 0.0;
+    }
+    let ix1 = popup.0.max(cover.0) as i64;
+    let iy1 = popup.1.max(cover.1) as i64;
+    let ix2 = popup.2.min(cover.2) as i64;
+    let iy2 = popup.3.min(cover.3) as i64;
+    if ix2 <= ix1 || iy2 <= iy1 {
+        return 0.0;
+    }
+    let inter_area = (ix2 - ix1) as f64 * (iy2 - iy1) as f64;
+    let popup_area = pw as f64 * ph as f64;
+    (inter_area / popup_area).clamp(0.0, 1.0)
+}
+
+fn get_visible_window_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+        let mut rect = RECT::default();
+        let dwm_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if dwm_ok && rect.right > rect.left && rect.bottom > rect.top {
+            return Some(rect);
+        }
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return Some(rect);
+        }
+        None
+    }
+}
+
+/// 获取指定窗口真实可见左上角坐标（用于多浮窗位置微错开）
+pub fn get_window_top_left(hwnd_raw: isize) -> Option<(i32, i32)> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let rect = get_visible_window_rect(HWND(hwnd_raw as *mut _))?;
+    Some((rect.left, rect.top))
+}
+
+/// 判断前台窗口 `fg_hwnd` 的可见区域是否覆盖了浮窗 `popup_hwnd` 至少 `threshold` 比例（如 0.95）
+pub fn is_popup_covered_by_window(popup_hwnd: isize, fg_hwnd: isize, threshold: f64) -> bool {
+    if popup_hwnd == 0 || fg_hwnd == 0 || popup_hwnd == fg_hwnd {
+        return false;
+    }
+    let Some(pr) = get_visible_window_rect(HWND(popup_hwnd as *mut _)) else {
+        return false;
+    };
+    let Some(fr) = get_visible_window_rect(HWND(fg_hwnd as *mut _)) else {
+        return false;
+    };
+    let ratio = rect_coverage_ratio(
+        (pr.left, pr.top, pr.right, pr.bottom),
+        (fr.left, fr.top, fr.right, fr.bottom),
+    );
+    ratio >= threshold
+}
+
+fn sync_esc_hook_state() {
+    let need = UNPINNED_POPUP_COUNT.load(Ordering::Acquire) > 0
+        || DELAYED_OCR_ACTIVE.load(Ordering::Acquire)
+        || SWALLOW_NEXT_ESC_UP.load(Ordering::Acquire);
+    let raw = BRIDGE_MSG_HWND.load(Ordering::Acquire);
     if raw != 0 {
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(raw as *mut _)),
                 WM_SET_ESC_HOOK,
-                WPARAM(if open { 1 } else { 0 }),
+                WPARAM(if need { 1 } else { 0 }),
                 LPARAM(0),
             );
         }
     }
+}
+
+/// 同步当前打开的未钉住浮窗数量，按需挂接/卸载 WH_KEYBOARD_LL Esc 钩子（遵循 §6.5）
+pub fn set_unpinned_popup_count(count: usize) {
+    UNPINNED_POPUP_COUNT.store(count, Ordering::Release);
+    sync_esc_hook_state();
+}
+
+pub fn set_delayed_ocr_active(active: bool) {
+    DELAYED_OCR_ACTIVE.store(active, Ordering::Release);
+    sync_esc_hook_state();
+}
+
+pub fn is_delayed_ocr_active() -> bool {
+    DELAYED_OCR_ACTIVE.load(Ordering::Acquire)
 }
 
 pub fn get_process_memory() -> MemoryStats {
@@ -598,14 +772,70 @@ pub fn get_foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
-/// 按锚点（优先选中文字矩形，否则鼠标位置）所在显示器的真实 DPI 和工作区计算浮窗坐标。
-/// 向下放不下时以 `anchor_top` 为锚点向上翻转，避免遮挡选区；同时返回精确物理坐标供 `SetWindowPos` 定位（兼容多屏混合 DPI）。
-pub fn compute_popup_placement(
+/// 纯几何计算：若新浮窗左上角与任一现有浮窗距离小于 `min_dist`，向右下顺移 `(step, step)` 错开（约束在屏幕工作区内）
+#[allow(clippy::too_many_arguments)]
+pub fn compute_staggered_origin(
+    init_x: i32,
+    init_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    work_rect: (i32, i32, i32, i32),
+    margin: i32,
+    existing_top_lefts: &[(i32, i32)],
+    min_dist: i32,
+    step: i32,
+) -> (i32, i32) {
+    let (work_l, work_t, work_r, work_b) = work_rect;
+    let min_x = work_l + margin;
+    let min_y = work_t + margin;
+    let max_x = (work_r - phys_w - margin).max(min_x);
+    let max_y = (work_b - phys_h - margin).max(min_y);
+    let mut x = init_x.clamp(min_x, max_x);
+    let mut y = init_y.clamp(min_y, max_y);
+    if existing_top_lefts.is_empty() || min_dist <= 0 || step <= 0 {
+        return (x, y);
+    }
+    let min_dist_sq = (min_dist as i64) * (min_dist as i64);
+    let collides = |cx: i32, cy: i32| {
+        existing_top_lefts.iter().any(|&(ex, ey)| {
+            let dx = (cx as i64) - (ex as i64);
+            let dy = (cy as i64) - (ey as i64);
+            dx * dx + dy * dy < min_dist_sq
+        })
+    };
+
+    for _ in 0..8 {
+        if !collides(x, y) {
+            break;
+        }
+        let next_x = (x + step).clamp(min_x, max_x);
+        let next_y = (y + step).clamp(min_y, max_y);
+        if next_x == x && next_y == y {
+            // 已贴到右下边界时，向左上回退错开，避免与现有浮窗完全叠合
+            let back_x = (x - step).clamp(min_x, max_x);
+            let back_y = (y - step).clamp(min_y, max_y);
+            if back_x == x && back_y == y {
+                break;
+            }
+            x = back_x;
+            y = back_y;
+            break;
+        }
+        x = next_x;
+        y = next_y;
+    }
+    (x, y)
+}
+
+/// 按锚点（优先选中文字矩形，否则鼠标位置）所在显示器的真实 DPI 和工作区计算浮窗坐标，
+/// 并针对现有浮窗左上角做微错开（距离 < 24px 时向右下顺移 (28, 28)，仍约束在工作区内）。
+pub fn compute_popup_placement_staggered(
     anchor_x: i32,
     anchor_top: i32,
     anchor_bottom: i32,
     logical_w: f32,
     logical_h: f32,
+    existing_top_lefts: &[(i32, i32)],
 ) -> PopupPlacement {
     unsafe {
         let pt = POINT {
@@ -658,6 +888,20 @@ pub fn compute_popup_placement(
         px_y = px_y.clamp(
             work_t + margin,
             (work_b - phys_h - margin).max(work_t + margin),
+        );
+
+        let min_dist = (24.0 * scale).round() as i32;
+        let step = (28.0 * scale).round() as i32;
+        let (px_x, px_y) = compute_staggered_origin(
+            px_x,
+            px_y,
+            phys_w,
+            phys_h,
+            (work_l, work_t, work_r, work_b),
+            margin,
+            existing_top_lefts,
+            min_dist,
+            step,
         );
 
         PopupPlacement {
@@ -900,6 +1144,70 @@ pub fn apply_popup_window_rect(hwnd: HWND, placement: PopupPlacement, show_no_ac
         }
 
         // 按真实客户端像素尺寸显式派发一次 WM_SIZE，保证 platform_window.content_size() 与 SwapChain 像素级同步
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_ok() {
+            let cw = (client.right - client.left).max(1) as u32;
+            let ch = (client.bottom - client.top).max(1) as u32;
+            let lparam = (((ch & 0xFFFF) << 16) | (cw & 0xFFFF)) as isize;
+            let _ = SendMessageW(
+                hwnd,
+                WM_SIZE,
+                Some(WPARAM(SIZE_RESTORED as usize)),
+                Some(LPARAM(lparam)),
+            );
+        }
+    }
+}
+
+/// 按逻辑高度增量动态调整已有翻译浮窗高度（供纯译文模式临时展开/收起原文框使用），保持当前屏幕工作区约束与置顶态
+pub fn adjust_popup_height(hwnd: HWND, delta_logical_h: f32) {
+    if hwnd.0.is_null() || delta_logical_h.abs() < 1.0 {
+        return;
+    }
+    unsafe {
+        let mut cur = RECT::default();
+        if GetWindowRect(hwnd, &mut cur).is_err() {
+            return;
+        }
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: (cur.left + cur.right) / 2,
+                y: (cur.top + cur.bottom) / 2,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (work_t, work_b) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            (mi.rcWork.top, mi.rcWork.bottom)
+        } else {
+            (0, 1040)
+        };
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = (dpi_x.max(96) as f32) / 96.0;
+        let margin = (14.0 * scale).round() as i32;
+        let cur_w = cur.right - cur.left;
+        let cur_h = cur.bottom - cur.top;
+        let min_h = (260.0 * scale).round() as i32;
+        let max_h = (work_b - work_t - margin * 2).max(min_h);
+        let new_h = (cur_h + (delta_logical_h * scale).round() as i32).clamp(min_h, max_h);
+        let new_y = cur
+            .top
+            .clamp(work_t + margin, (work_b - new_h - margin).max(work_t + margin));
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            cur.left,
+            new_y,
+            cur_w,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_ok() {
             let cw = (client.right - client.left).max(1) as u32;
@@ -1476,7 +1784,7 @@ unsafe extern "system" fn no_activate_subclass_proc(
             }
         }
         WM_NCDESTROY => {
-            clear_popup_hwnd(hwnd);
+            unregister_popup_hwnd(hwnd);
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(no_activate_subclass_proc), uid_subclass);
             }
@@ -1603,18 +1911,33 @@ pub fn apply_win11_dwm(hwnd: HWND, dark: bool) {
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && POPUP_OPEN_FLAG.load(Ordering::Relaxed) {
+    if code >= 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             if kb.vkCode == VK_ESCAPE.0 as u32 {
-                // 遵循 §6.5：设置页/历史窗/下载中心/欢迎页在前台时，Esc 不关闭浮窗
-                let fg = unsafe { GetForegroundWindow().0 as isize };
-                let popup_raw = POPUP_HWND.load(Ordering::Acquire);
-                if !is_quicktrans_aux_foreground(fg, popup_raw)
-                    && let Some(tx) = ESC_SENDER.get()
-                {
-                    let _ = tx.try_send(NativeEvent::EscapePressed);
+                if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                    if SWALLOW_NEXT_ESC_UP.swap(false, Ordering::AcqRel) {
+                        sync_esc_hook_state();
+                        return LRESULT(1);
+                    }
+                } else {
+                    let has_unpinned = UNPINNED_POPUP_COUNT.load(Ordering::Acquire) > 0;
+                    let delayed_ocr = DELAYED_OCR_ACTIVE.load(Ordering::Acquire);
+                    if has_unpinned || delayed_ocr {
+                        let fg = unsafe { GetForegroundWindow().0 as isize };
+                        // 遵循 §6.5：设置页/历史窗/下载中心/欢迎页在前台时，不吞 Esc 也不关浮窗
+                        if delayed_ocr || !is_quicktrans_aux_foreground(fg) {
+                            SWALLOW_NEXT_ESC_UP.store(true, Ordering::Release);
+                            if let Some(tx) = ESC_SENDER.get() {
+                                let _ = tx.try_send(NativeEvent::EscapePressed);
+                            }
+                            return LRESULT(1);
+                        }
+                    } else if SWALLOW_NEXT_ESC_UP.load(Ordering::Acquire) {
+                        // 长按 Esc 尚未松手时的连发 KEYDOWN 一并吞掉，防止穿透到前台窗口
+                        return LRESULT(1);
+                    }
                 }
             }
         }
@@ -1899,7 +2222,7 @@ pub fn start_native_bridge(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(cmd);
-                let raw = *BRIDGE_MSG_HWND.lock().unwrap_or_else(|e| e.into_inner());
+                let raw = BRIDGE_MSG_HWND.load(Ordering::Acquire);
                 if raw != 0 {
                     unsafe {
                         let _ = PostMessageW(
@@ -1966,7 +2289,7 @@ pub fn start_native_bridge(
             )
             .unwrap_or_default();
 
-            *BRIDGE_MSG_HWND.lock().unwrap_or_else(|e| e.into_inner()) = msg_hwnd.0 as isize;
+            BRIDGE_MSG_HWND.store(msg_hwnd.0 as isize, Ordering::Release);
 
             if let BridgeCommand::ReloadHotkeys {
                 translate,
@@ -2029,7 +2352,7 @@ pub fn start_native_bridge(
                 let _ = UnhookWindowsHookEx(HHOOK(hook_raw as *mut _));
             }
             let _ = DestroyWindow(msg_hwnd);
-            *BRIDGE_MSG_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            BRIDGE_MSG_HWND.store(0, Ordering::Release);
         });
 
     match bridge_handle {
@@ -2046,7 +2369,7 @@ pub fn start_native_bridge(
 
 /// 优雅关闭 Win32 后台桥接线程：通知退出消息循环，确保销毁托盘图标、钩子、热键与剪贴板监听
 pub fn shutdown_native_bridge() {
-    let raw = *BRIDGE_MSG_HWND.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = BRIDGE_MSG_HWND.load(Ordering::Acquire);
     if raw != 0 {
         unsafe {
             let _ = PostMessageW(
@@ -2069,6 +2392,77 @@ pub fn shutdown_native_bridge() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_coverage_ratio_handles_all_geometry_cases() {
+        let popup = (100, 100, 500, 400); // 400 x 300 = 120_000
+        // 完全不重叠（分屏/副屏）
+        assert_eq!(rect_coverage_ratio(popup, (600, 100, 1200, 700)), 0.0);
+        // 仅遮挡一半（50%）
+        let half = rect_coverage_ratio(popup, (100, 100, 300, 400));
+        assert!((half - 0.5).abs() < 1e-6);
+        // 遮挡 90%（未达 95% 阈值）
+        let ninety = rect_coverage_ratio(popup, (140, 100, 500, 400));
+        assert!((ninety - 0.90).abs() < 1e-6);
+        assert!(ninety < 0.95);
+        // 恰好 95% 覆盖（宽 380 / 400 = 0.95）
+        let exact95 = rect_coverage_ratio(popup, (120, 100, 500, 400));
+        assert!((exact95 - 0.95).abs() < 1e-6);
+        assert!(exact95 >= 0.95);
+        // 完全覆盖（外部窗口比浮窗更大）
+        assert_eq!(rect_coverage_ratio(popup, (0, 0, 1920, 1080)), 1.0);
+        // 负坐标副屏完全覆盖
+        assert_eq!(
+            rect_coverage_ratio((-1200, 100, -700, 500), (-1920, 0, 0, 1080)),
+            1.0
+        );
+        // 非法零面积浮窗
+        assert_eq!(rect_coverage_ratio((100, 100, 100, 400), (0, 0, 1000, 1000)), 0.0);
+    }
+
+    #[test]
+    fn staggered_origin_shifts_when_too_close_and_clamps_to_work_area() {
+        let work = (0, 0, 1920, 1040);
+        // 无冲突保持原位
+        assert_eq!(
+            compute_staggered_origin(200, 200, 580, 400, work, 14, &[(600, 200)], 24, 28),
+            (200, 200)
+        );
+        // 与现有浮窗完全重合 -> 向右下顺移 (28, 28)
+        assert_eq!(
+            compute_staggered_origin(200, 200, 580, 400, work, 14, &[(200, 200)], 24, 28),
+            (228, 228)
+        );
+        // 连续两个浮窗占坑 -> 连续顺移两次
+        assert_eq!(
+            compute_staggered_origin(
+                200,
+                200,
+                580,
+                400,
+                work,
+                14,
+                &[(200, 200), (228, 228)],
+                24,
+                28
+            ),
+            (256, 256)
+        );
+        // 贴近右下边界仍约束在工作区内
+        let (sx, sy) = compute_staggered_origin(
+            1400,
+            700,
+            580,
+            400,
+            work,
+            14,
+            &[(1326, 626)],
+            24,
+            28,
+        );
+        assert!(sx >= 14 && sx + 580 + 14 <= 1920);
+        assert!(sy >= 14 && sy + 400 + 14 <= 1040);
+    }
 
     #[test]
     fn custom_icon_import_generates_five_resolutions_ico() {

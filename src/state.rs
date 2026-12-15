@@ -22,6 +22,7 @@ pub struct AppRuntime {
     pub config: Mutex<AppConfig>,
     pub tokio: tokio::runtime::Runtime,
     pub engine: Arc<LlamaEngineManager>,
+    pub local_infer_lock: Arc<tokio::sync::Mutex<()>>,
     pub downloader: Arc<DownloadQueueService>,
     pub native_tx: Sender<NativeEvent>,
     pub bridge_cmd_tx: Mutex<Option<std::sync::mpsc::Sender<BridgeCommand>>>,
@@ -67,6 +68,7 @@ impl AppRuntime {
             config: Mutex::new(cfg),
             tokio,
             engine,
+            local_infer_lock: Arc::new(tokio::sync::Mutex::new(())),
             downloader,
             native_tx,
             bridge_cmd_tx: Mutex::new(None),
@@ -106,6 +108,13 @@ impl AppRuntime {
 
         let icon_changed = prev.tray_icon_style != next.tray_icon_style
             || prev.custom_tray_icon_path != next.custom_tray_icon_path;
+        let hotkeys_changed = prev.hotkey != next.hotkey
+            || prev.ocr_hotkey != next.ocr_hotkey
+            || prev.ocr_copy_hotkey != next.ocr_copy_hotkey
+            || prev.replace_hotkey != next.replace_hotkey
+            || prev.double_ctrl_c_enabled != next.double_ctrl_c_enabled;
+        let lang_changed = !prev.ui_language.eq_ignore_ascii_case(&next.ui_language);
+        let autostart_changed = prev.auto_start != next.auto_start;
 
         let _ = next.save_to(&self.config_path);
         *self.config.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
@@ -116,7 +125,9 @@ impl AppRuntime {
                 next.history_max_items.max(1) as usize,
             );
         }
-        i18n::apply(&next.ui_language);
+        if lang_changed {
+            i18n::apply(&next.ui_language);
+        }
         self.engine.set_variant(&next.engine_variant);
         if engine_or_mode_changed {
             self.engine.unload_background();
@@ -137,9 +148,15 @@ impl AppRuntime {
             };
             crate::win_bridge::update_shortcut_icons_async(shortcut_ico);
         }
-        self.apply_hotkeys_from_config(&next);
-        self.refresh_tray();
-        crate::platform::autostart::sync(next.auto_start);
+        if hotkeys_changed {
+            self.apply_hotkeys_from_config(&next);
+        }
+        if icon_changed || lang_changed {
+            self.refresh_tray();
+        }
+        if autostart_changed {
+            crate::platform::autostart::sync(next.auto_start);
+        }
         next
     }
 
@@ -212,6 +229,10 @@ impl AppRuntime {
                 .collect(),
             version: updater::CURRENT_VERSION.to_string(),
             has_pending_update: updater::has_pending_update(&self.base_dir),
+            open_popup_count: crate::win_bridge::open_popup_count(),
+            last_fullscreen_blocked: crate::platform::dnd::last_unwhitelisted_fullscreen_blocked(
+                &cfg.dnd_fullscreen_whitelist,
+            ),
         }
     }
 

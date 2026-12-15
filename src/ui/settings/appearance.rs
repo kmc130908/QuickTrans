@@ -29,6 +29,9 @@ impl SettingsWindow {
             font_scale: style.font_scale,
             preset: style.preset,
             dark: style.dark,
+            hide_source: self.draft.popup_hide_source,
+            show_mode_tabs: self.draft.popup_show_mode_tabs,
+            engine_label: self.rt.engine_display_label(&self.draft),
         }
     }
 
@@ -159,8 +162,8 @@ impl SettingsWindow {
                         view.custom_icon_preview = decode_icon_preview(&bytes);
                         view.draft.tray_icon_style = 5;
                         view.draft.custom_tray_icon_path = path_str.clone();
-                        view.dirty = true;
                         win_bridge::set_active_app_icon(5, &path_str);
+                        view.commit_auto_save(None, cx);
                         view.status_hint =
                             Some(SharedString::from(i18n::t("Str_TrayIconImportOk")));
                     }
@@ -257,9 +260,8 @@ impl SettingsWindow {
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.draft.ui_skin = skin_key.into();
-                                this.dirty = true;
                                 this.apply_visual_preview(window, cx);
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                     }))
                     .into_any_element(),
@@ -326,14 +328,13 @@ impl SettingsWindow {
                                             .child(format!("#{style_id}"))
                                             .into_any_element()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.draft.tray_icon_style = style_id;
-                                        this.dirty = true;
                                         win_bridge::set_active_app_icon(
                                             style_id,
                                             &this.draft.custom_tray_icon_path,
                                         );
-                                        cx.notify();
+                                        this.commit_auto_save(Some(window), cx);
                                     }))
                             }))
                             .child({
@@ -377,16 +378,15 @@ impl SettingsWindow {
                                         })
                                         .build(window, cx)
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         if has_custom && !this.draft.custom_tray_icon_path.is_empty()
                                         {
                                             this.draft.tray_icon_style = 5;
-                                            this.dirty = true;
                                             win_bridge::set_active_app_icon(
                                                 5,
                                                 &this.draft.custom_tray_icon_path,
                                             );
-                                            cx.notify();
+                                            this.commit_auto_save(Some(window), cx);
                                         } else {
                                             this.import_custom_icon(cx);
                                         }
@@ -425,6 +425,16 @@ impl SettingsWindow {
                 }
                 .into_any_element();
 
+                let (model_supports_modes, model_disp_name) =
+                    crate::engine::translator::current_model_supports_polish_explain(&self.draft);
+                let mode_warn_msg = (self.draft.popup_show_mode_tabs && !model_supports_modes)
+                    .then(|| {
+                        SharedString::from(i18n::format(
+                            "Str_Warn_ModelNoPolishExplainFmt",
+                            &[&model_disp_name],
+                        ))
+                    });
+
                 self.render_card_with_action(
                     &i18n::t("Str_SecPopupBehavior"),
                     Some(preview_btn),
@@ -433,26 +443,46 @@ impl SettingsWindow {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(self.render_slider_row(
-                            "pop-width",
-                            "浮窗宽度",
-                            "580 px",
-                            "翻译浮窗的默认宽度，范围 460–840 px",
-                            &self.width_slider,
-                            &self.width_input,
-                            "px",
+                        .child(self.render_row(
+                            "pop-hide-source",
+                            i18n::t("Str_P3HideSource"),
+                            i18n::t("Str_Tip_HideSource"),
+                            Switch::new("pop-hide-source-sw")
+                                .checked(self.draft.popup_hide_source)
+                                .on_click(cx.listener(|this, v: &bool, window, cx| {
+                                    this.draft.popup_hide_source = *v;
+                                    this.commit_auto_save(Some(window), cx);
+                                }))
+                                .into_any_element(),
                             pal,
                         ))
-                        .child(self.render_slider_row(
-                            "pop-src-h",
-                            i18n::t("Str_P3LblSrcHeight"),
-                            "96 px",
-                            i18n::t("Str_Tip_PopupSize"),
-                            &self.src_max_h_slider,
-                            &self.src_max_h_input,
-                            "px",
+                        .child(self.render_row_with_amber_status(
+                            "pop-show-mode-tabs",
+                            i18n::t("Str_P3ShowModeTabs"),
+                            i18n::t("Str_Tip_ShowModeTabs"),
+                            mode_warn_msg,
+                            style.dark,
+                            Switch::new("pop-show-mode-tabs-sw")
+                                .checked(self.draft.popup_show_mode_tabs)
+                                .on_click(cx.listener(|this, v: &bool, window, cx| {
+                                    this.draft.popup_show_mode_tabs = *v;
+                                    this.commit_auto_save(Some(window), cx);
+                                }))
+                                .into_any_element(),
                             pal,
                         ))
+                        .when(!self.draft.popup_hide_source, |el| {
+                            el.child(self.render_slider_row(
+                                "pop-src-h",
+                                i18n::t("Str_P3LblSrcHeight"),
+                                "96 px",
+                                i18n::t("Str_Tip_PopupSize"),
+                                &self.src_max_h_slider,
+                                &self.src_max_h_input,
+                                "px",
+                                pal,
+                            ))
+                        })
                         .child(self.render_slider_row(
                             "pop-res-h",
                             i18n::t("Str_P3LblResHeight"),
@@ -460,6 +490,16 @@ impl SettingsWindow {
                             "译文显示区域的最大高度，超出后自动滚动，范围 180–640 px",
                             &self.res_max_h_slider,
                             &self.res_max_h_input,
+                            "px",
+                            pal,
+                        ))
+                        .child(self.render_slider_row(
+                            "pop-width",
+                            "浮窗宽度",
+                            "580 px",
+                            "翻译浮窗的默认宽度，范围 460–840 px",
+                            &self.width_slider,
+                            &self.width_input,
                             "px",
                             pal,
                         ))
@@ -474,15 +514,21 @@ impl SettingsWindow {
                             pal,
                         ))
                         .child(self.render_row(
+                            "pop-multi-mode",
+                            i18n::t("Str_P3PopupMultiMode"),
+                            i18n::t("Str_Tip_PopupMultiMode"),
+                            Self::render_select_box(&self.popup_multi_mode_select, 200.0, false),
+                            pal,
+                        ))
+                        .child(self.render_row(
                             "pop-auto-close",
                             "失焦自动关闭浮窗",
-                            "切换到其他应用窗口后自动收起翻译浮窗",
+                            i18n::t("Str_Tip_PopupAutoClose"),
                             Switch::new("pop-auto-close-sw")
                                 .checked(self.draft.popup_auto_close)
-                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                .on_click(cx.listener(|this, v: &bool, window, cx| {
                                     this.draft.popup_auto_close = *v;
-                                    this.dirty = true;
-                                    cx.notify();
+                                    this.commit_auto_save(Some(window), cx);
                                 }))
                                 .into_any_element(),
                             pal,
@@ -501,10 +547,9 @@ impl SettingsWindow {
                                 "鼠标悬停在浮窗上、推理中或朗读时暂停失焦倒计时",
                                 Switch::new("pop-hover-pause-sw")
                                     .checked(self.draft.popup_auto_close_pause_on_hover)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    .on_click(cx.listener(|this, v: &bool, window, cx| {
                                         this.draft.popup_auto_close_pause_on_hover = *v;
-                                        this.dirty = true;
-                                        cx.notify();
+                                        this.commit_auto_save(Some(window), cx);
                                     }))
                                     .into_any_element(),
                                 pal,
@@ -516,10 +561,9 @@ impl SettingsWindow {
                             i18n::t("Str_Tip_TimedClose"),
                             Switch::new("pop-timed-close-sw")
                                 .checked(self.draft.popup_timed_close_enabled)
-                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                .on_click(cx.listener(|this, v: &bool, window, cx| {
                                     this.draft.popup_timed_close_enabled = *v;
-                                    this.dirty = true;
-                                    cx.notify();
+                                    this.commit_auto_save(Some(window), cx);
                                 }))
                                 .into_any_element(),
                             pal,

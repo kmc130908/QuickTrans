@@ -26,7 +26,7 @@ use crate::state::{AppRuntime, GlobalRuntime};
 use crate::styles::AppStyleState;
 use crate::ui::components::ComponentWindow;
 use crate::ui::history::HistoryWindow;
-use crate::ui::popup::{PopupLaunch, TranslatePopup};
+use crate::ui::popup::{PopupLaunch, TranslatePopup, normalize_source_text};
 use crate::ui::settings::SettingsWindow;
 use crate::ui::tray_menu::{
     TRAY_MAIN_WIDTH, TRAY_SHADOW_PAD, TRAY_SUB_GAP, TRAY_SUB_WIDTH, TRAY_WINDOW_MAX_HEIGHT,
@@ -35,10 +35,22 @@ use crate::ui::tray_menu::{
 use crate::ui::welcome::WelcomeWindow;
 use crate::win_bridge::{BridgeCommand, ComponentTab, NativeEvent};
 
+const MAX_OPEN_POPUPS: usize = 4;
+
+struct PopupSlot {
+    handle: AnyWindowHandle,
+    view: Entity<TranslatePopup>,
+    hwnd: isize,
+    pinned: bool,
+    normalized_source: String,
+    seq: u64,
+}
+
 #[derive(Default)]
 struct WindowRegistry {
     settings: Option<AnyWindowHandle>,
-    popup: Option<AnyWindowHandle>,
+    popups: Vec<PopupSlot>,
+    next_popup_seq: u64,
     tray_menu: Option<AnyWindowHandle>,
     history: Option<AnyWindowHandle>,
     components: Option<AnyWindowHandle>,
@@ -49,15 +61,93 @@ struct WindowRegistry {
 impl WindowRegistry {
     fn all_closed(&self) -> bool {
         self.settings.is_none()
-            && self.popup.is_none()
+            && self.popups.is_empty()
             && self.tray_menu.is_none()
             && self.history.is_none()
             && self.components.is_none()
             && self.welcome.is_none()
     }
+
+    fn alloc_popup_seq(&mut self) -> u64 {
+        self.next_popup_seq = self.next_popup_seq.wrapping_add(1);
+        self.next_popup_seq
+    }
+
+    fn prune_dead_popups(&mut self) {
+        self.popups
+            .retain(|s| s.hwnd == 0 || win_bridge::is_window_alive(s.hwnd));
+    }
+
+    fn unpinned_popup_count(&self) -> usize {
+        self.popups.iter().filter(|s| !s.pinned).count()
+    }
+
+    fn sync_popup_bridge_state(&self) {
+        win_bridge::set_unpinned_popup_count(self.unpinned_popup_count());
+    }
+
+    fn pick_evict_index(&self) -> Option<usize> {
+        self.popups
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.pinned)
+            .min_by_key(|(_, s)| s.seq)
+            .or_else(|| {
+                self.popups
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.seq)
+            })
+            .map(|(idx, _)| idx)
+    }
 }
 
 static IDLE_TRIM_GEN: AtomicU64 = AtomicU64::new(0);
+static DELAYED_OCR_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn cancel_delayed_ocr_if_active(rt: &Arc<AppRuntime>) -> bool {
+    if !win_bridge::is_delayed_ocr_active() {
+        return false;
+    }
+    DELAYED_OCR_GEN.fetch_add(1, Ordering::AcqRel);
+    win_bridge::set_delayed_ocr_active(false);
+    let dark = AppRuntime::style_from_config(&rt.config_snapshot()).dark;
+    toast::show_toast("已取消延时截图", 1.2, dark);
+    true
+}
+
+fn schedule_delayed_ocr_translate(rt: Arc<AppRuntime>, delay_secs: u64) {
+    let my_gen = DELAYED_OCR_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    win_bridge::set_delayed_ocr_active(true);
+    let secs = delay_secs.max(1);
+    let dark = AppRuntime::style_from_config(&rt.config_snapshot()).dark;
+    let tx = rt.native_tx.clone();
+
+    rt.tokio.spawn(async move {
+        for rem in (1..=secs).rev() {
+            if DELAYED_OCR_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let (msg, show_secs) = if rem == secs {
+                (
+                    format!("{rem} 秒后截图，请将鼠标悬停至目标浮窗（Esc 取消）"),
+                    if rem == 1 { 0.75 } else { 0.9 },
+                )
+            } else if rem == 1 {
+                // 提前 >= 200ms 消失，确保胶囊提示本身不入镜
+                ("1 秒后截图…".to_string(), 0.75)
+            } else {
+                (format!("{rem} 秒后截图…"), 0.9)
+            };
+            toast::show_toast(msg, show_secs, dark);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if DELAYED_OCR_GEN.load(Ordering::Acquire) == my_gen {
+            win_bridge::set_delayed_ocr_active(false);
+            let _ = tx.try_send(NativeEvent::TriggerOcrTranslate);
+        }
+    });
+}
 
 fn cancel_idle_memory_trim() {
     IDLE_TRIM_GEN.fetch_add(1, Ordering::AcqRel);
@@ -383,7 +473,12 @@ fn open_tray_menu(
         });
     }
 
-    let snap = rt.build_tray_snapshot();
+    let mut snap = rt.build_tray_snapshot();
+    {
+        let mut reg = registry.borrow_mut();
+        reg.prune_dead_popups();
+        snap.open_popup_count = reg.popups.len();
+    }
     let placement = win_bridge::compute_tray_menu_placement(
         cursor_x,
         cursor_y,
@@ -447,6 +542,42 @@ fn close_tray_menu_if_open(registry: &Rc<RefCell<WindowRegistry>>, cx: &mut App)
     }
 }
 
+fn close_popup_slot_window(slot: PopupSlot, cx: &mut App) {
+    if slot.view.read(cx).is_speaking() {
+        speech::stop();
+    }
+    let _ = cx.update_window(slot.handle, |_, window, _| {
+        window.remove_window();
+    });
+}
+
+fn evict_excess_popups(
+    registry: &Rc<RefCell<WindowRegistry>>,
+    max_keep: usize,
+    cx: &mut App,
+) {
+    loop {
+        let victim = {
+            let mut reg = registry.borrow_mut();
+            reg.prune_dead_popups();
+            if reg.popups.len() <= max_keep {
+                reg.sync_popup_bridge_state();
+                None
+            } else if let Some(idx) = reg.pick_evict_index() {
+                let removed = reg.popups.remove(idx);
+                reg.sync_popup_bridge_state();
+                Some(removed)
+            } else {
+                None
+            }
+        };
+        let Some(slot) = victim else {
+            break;
+        };
+        close_popup_slot_window(slot, cx);
+    }
+}
+
 fn open_popup(
     registry: Rc<RefCell<WindowRegistry>>,
     rt: &Arc<AppRuntime>,
@@ -457,22 +588,129 @@ fn open_popup(
     cx: &mut App,
 ) {
     cancel_idle_memory_trim();
-    // 先释放 borrow_mut 再关闭旧浮窗，防止 on_window_closed 重入 panic
-    let old = registry.borrow_mut().popup.take();
-    if let Some(old_handle) = old {
-        speech::stop();
-        let _ = cx.update_window(old_handle, |_, window, _| {
-            window.remove_window();
-        });
+
+    let (normalized_source, check_dedup) = match &launch {
+        PopupLaunch::TranslateText {
+            source, ocr_png, ..
+        } => (normalize_source_text(source), ocr_png.is_none()),
+        PopupLaunch::ManualInput | PopupLaunch::VisionImage { .. } => (String::new(), false),
+    };
+
+    // 1. 同文判重（划词 Ctrl+Q / 双击 Ctrl+C）：命中已有浮窗时直接置前并触发 ~500ms 边框高亮闪烁，不关闭不重译
+    if check_dedup && !normalized_source.is_empty() {
+        let existing = {
+            let mut reg = registry.borrow_mut();
+            reg.prune_dead_popups();
+            reg.popups
+                .iter()
+                .find(|s| s.normalized_source == normalized_source)
+                .map(|s| (s.handle, s.view.clone(), s.hwnd))
+        };
+        if let Some((handle, view, hwnd)) = existing {
+            let alive = cx
+                .update_window(handle, |_, _, cx| {
+                    view.update(cx, |v, cx| v.trigger_highlight_flash(cx));
+                })
+                .is_ok();
+            if alive {
+                if hwnd != 0 {
+                    win_bridge::raise_popup_to_front(windows::Win32::Foundation::HWND(
+                        hwnd as *mut _,
+                    ));
+                }
+                return;
+            }
+            let mut reg = registry.borrow_mut();
+            reg.popups.retain(|s| s.handle != handle);
+            reg.sync_popup_bridge_state();
+        }
     }
 
     let cfg = rt.config_snapshot();
     let is_manual = matches!(launch, PopupLaunch::ManualInput);
     let logical_w = (cfg.popup_width as f32).clamp(460.0, 840.0);
-    let logical_h = ((cfg.popup_source_max_height + cfg.popup_result_max_height) * 0.72 + 148.0)
-        .clamp(360.0, 720.0) as f32;
-    let placement =
-        win_bridge::compute_popup_placement(anchor_x, anchor_top, anchor_bottom, logical_w, logical_h);
+    let hide_src = cfg.popup_hide_source && !is_manual;
+    let logical_h = if hide_src {
+        (cfg.popup_result_max_height * 0.72 + 116.0).clamp(260.0, 620.0) as f32
+    } else {
+        ((cfg.popup_source_max_height + cfg.popup_result_max_height) * 0.72 + 148.0)
+            .clamp(360.0, 720.0) as f32
+    };
+
+    // 2. pin_to_multi（钉住后多开）：存在未钉住浮窗时原地复用最近一个，已钉住浮窗保持独立不动
+    if !cfg.popup_multi_mode.eq_ignore_ascii_case("auto_multi") {
+        let reuse_candidate = {
+            let mut reg = registry.borrow_mut();
+            reg.prune_dead_popups();
+            reg.popups
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, s)| !s.pinned)
+                .map(|(idx, s)| {
+                    let other_origins: Vec<(i32, i32)> = reg
+                        .popups
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .filter_map(|(_, o)| win_bridge::get_window_top_left(o.hwnd))
+                        .collect();
+                    (s.handle, s.view.clone(), other_origins)
+                })
+        };
+        if let Some((handle, view, other_origins)) = reuse_candidate {
+            let placement = win_bridge::compute_popup_placement_staggered(
+                anchor_x,
+                anchor_top,
+                anchor_bottom,
+                logical_w,
+                logical_h,
+                &other_origins,
+            );
+            let launch_for_reuse = launch.clone();
+            let alive = cx
+                .update_window(handle, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        v.reload_launch(launch_for_reuse, placement, window, cx);
+                    });
+                })
+                .is_ok();
+            if alive {
+                let mut reg = registry.borrow_mut();
+                let seq = reg.alloc_popup_seq();
+                if let Some(slot) = reg.popups.iter_mut().find(|s| s.handle == handle) {
+                    slot.normalized_source = normalized_source;
+                    slot.seq = seq;
+                }
+                reg.sync_popup_bridge_state();
+                rt.engine.set_popup_open(true);
+                return;
+            }
+            let mut reg = registry.borrow_mut();
+            reg.popups.retain(|s| s.handle != handle);
+            reg.sync_popup_bridge_state();
+        }
+    }
+
+    // 3. 数量上限 = 4：新开前若已达上限，淘汰最早未钉住浮窗（全钉住则淘汰最早一个）
+    evict_excess_popups(&registry, MAX_OPEN_POPUPS - 1, cx);
+
+    // 4. 计算位置微错开（与现有任一浮窗左上角距离 < 24px 时向右下顺移 (28, 28)）
+    let existing_origins: Vec<(i32, i32)> = {
+        let reg = registry.borrow();
+        reg.popups
+            .iter()
+            .filter_map(|s| win_bridge::get_window_top_left(s.hwnd))
+            .collect()
+    };
+    let placement = win_bridge::compute_popup_placement_staggered(
+        anchor_x,
+        anchor_top,
+        anchor_bottom,
+        logical_w,
+        logical_h,
+        &existing_origins,
+    );
     let target_display_id = cx
         .displays()
         .into_iter()
@@ -503,40 +741,111 @@ fn open_popup(
         ..Default::default()
     };
 
-    win_bridge::set_popup_open_flag(true);
+    let optimistic_unpinned = registry.borrow().unpinned_popup_count() + 1;
+    win_bridge::set_unpinned_popup_count(optimistic_unpinned);
     rt.engine.set_popup_open(true);
+
+    let built_view: Rc<RefCell<Option<Entity<TranslatePopup>>>> = Rc::new(RefCell::new(None));
+    let built_clone = built_view.clone();
     let reg = registry.clone();
+    let rt_open = rt.clone();
     // 直接通过 cx.open_window 包装 Root 并显式 .bg(rgba(0x00000000))，
     // 覆盖 gpui-component RootPlugin 默认绘制的不透明 tokens.background，使桌面真正透出。
     let task = cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| TranslatePopup::new(launch, placement, window, cx));
+        *built_clone.borrow_mut() = Some(view.clone());
         cx.new(|cx| gpui_kit::base::Root::new(view, window, cx).bg(rgba(0x00000000)))
     });
 
     cx.spawn(async move |cx| {
-        if let Ok(handle) = task.await {
-            let any_handle: AnyWindowHandle = handle.into();
-            cx.update(|cx| {
-                reg.borrow_mut().popup = Some(any_handle);
-                let _ = cx.update_window(any_handle, |_, window, cx| {
-                    window.bounds_changed(cx);
-                    window.refresh();
+        match task.await {
+            Ok(handle) => {
+                let any_handle: AnyWindowHandle = handle.into();
+                cx.update(|cx| {
+                    if let Some(view) = built_view.borrow_mut().take() {
+                        let hwnd = view.read(cx).popup_hwnd();
+                        {
+                            let mut r = reg.borrow_mut();
+                            let seq = r.alloc_popup_seq();
+                            r.popups.push(PopupSlot {
+                                handle: any_handle,
+                                view,
+                                hwnd,
+                                pinned: false,
+                                normalized_source,
+                                seq,
+                            });
+                            r.sync_popup_bridge_state();
+                        }
+                        evict_excess_popups(&reg, MAX_OPEN_POPUPS, cx);
+                    } else {
+                        reg.borrow().sync_popup_bridge_state();
+                    }
+                    let _ = cx.update_window(any_handle, |_, window, cx| {
+                        window.bounds_changed(cx);
+                        window.refresh();
+                    });
                 });
-            });
+            }
+            Err(_) => {
+                cx.update(|_| {
+                    let is_empty = {
+                        let r = reg.borrow();
+                        r.sync_popup_bridge_state();
+                        r.popups.is_empty()
+                    };
+                    if is_empty {
+                        on_popup_closed_side_effects(&rt_open);
+                    }
+                });
+            }
         }
     })
     .detach();
 }
 
-fn close_popup_if_open(registry: &Rc<RefCell<WindowRegistry>>, rt: &Arc<AppRuntime>, cx: &mut App) {
-    let handle = registry.borrow_mut().popup.take();
-    if let Some(h) = handle {
-        speech::stop();
-        let _ = cx.update_window(h, |_, window, _| {
-            window.remove_window();
-        });
+/// Esc 一次性关闭全部未钉住浮窗（保留已钉住浮窗不动），仅当最后一个浮窗也关闭时才触发模型卸载
+fn close_unpinned_popups(registry: &Rc<RefCell<WindowRegistry>>, rt: &Arc<AppRuntime>, cx: &mut App) {
+    let (to_close, now_empty) = {
+        let mut reg = registry.borrow_mut();
+        reg.prune_dead_popups();
+        let mut kept = Vec::with_capacity(reg.popups.len());
+        let mut removed = Vec::new();
+        for slot in reg.popups.drain(..) {
+            if slot.pinned {
+                kept.push(slot);
+            } else {
+                removed.push(slot);
+            }
+        }
+        reg.popups = kept;
+        reg.sync_popup_bridge_state();
+        (removed, reg.popups.is_empty())
+    };
+    for slot in to_close {
+        close_popup_slot_window(slot, cx);
     }
-    win_bridge::set_popup_open_flag(false);
+    if now_empty {
+        on_popup_closed_side_effects(rt);
+    }
+}
+
+/// 托盘右键「关闭全部浮窗 (N)」：一次性关闭所有浮窗（含已钉住的）
+fn close_all_popups(registry: &Rc<RefCell<WindowRegistry>>, rt: &Arc<AppRuntime>, cx: &mut App) {
+    let to_close = {
+        let mut reg = registry.borrow_mut();
+        let removed: Vec<PopupSlot> = reg.popups.drain(..).collect();
+        reg.sync_popup_bridge_state();
+        removed
+    };
+    if !to_close.is_empty() {
+        speech::stop();
+        for slot in to_close {
+            let _ = cx.update_window(slot.handle, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
     on_popup_closed_side_effects(rt);
 }
 
@@ -548,13 +857,23 @@ fn on_popup_closed_side_effects(rt: &Arc<AppRuntime>) {
         && rt.engine.is_ready()
         && !rt.engine.is_translate_lease_active()
     {
-        let (is_vision, model_name) = rt.engine.loaded_model_toast_label();
+        // 关浮窗即卸载统一静默释放显存，不弹胶囊提示
         rt.engine.unload_background();
-        if cfg.model_unload_toast_enabled {
-            let dark = AppRuntime::style_from_config(&cfg).dark;
-            let msg = crate::state::format_unload_toast(is_vision, &model_name, true);
-            toast::show_toast(msg, cfg.model_unload_toast_seconds, dark);
-        }
+    }
+}
+
+fn on_replace_translate_finished(rt: &Arc<AppRuntime>, cfg: &crate::core::config::AppConfig) {
+    rt.engine.end_translate_lease();
+    let policy = cfg.active_unload_policy();
+    if !rt.engine.is_popup_open()
+        && !cfg.prewarm_model
+        && policy.eq_ignore_ascii_case("onPopupClose")
+        && rt.engine.is_ready()
+        && !rt.engine.is_translate_lease_active()
+    {
+        rt.engine.unload_background();
+    } else if policy.eq_ignore_ascii_case("afterMinutes") {
+        rt.engine.mark_used();
     }
 }
 
@@ -792,15 +1111,21 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
             let cfg_now = rt_bg.config_snapshot();
             let dark = AppRuntime::style_from_config(&cfg_now).dark;
             let target = translator::resolve_target(&text, &cfg_now, None);
+            let is_api = cfg_now.engine.eq_ignore_ascii_case("api");
+            let _local_guard = if is_api {
+                None
+            } else {
+                Some(rt_bg.local_infer_lock.lock().await)
+            };
             rt_bg.engine.begin_translate_lease(15 * 60);
 
-            let local_url = if cfg_now.engine.eq_ignore_ascii_case("api") {
+            let local_url = if is_api {
                 String::new()
             } else {
                 match rt_bg.ensure_local_engine().await {
                     Ok((u, _)) => u,
                     Err(err) => {
-                        rt_bg.engine.end_translate_lease();
+                        on_replace_translate_finished(&rt_bg, &cfg_now);
                         toast::show_toast(format!("替换翻译失败：{err}"), 2.5, dark);
                         return;
                     }
@@ -818,7 +1143,7 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
                 tx,
             )
             .await;
-            rt_bg.engine.end_translate_lease();
+            on_replace_translate_finished(&rt_bg, &cfg_now);
 
             let mut out = String::new();
             let mut err_msg = None;
@@ -864,6 +1189,16 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
 }
 
 fn main() {
+    // 优先拦截 --ocr-worker 子进程模式（不创建单实例 Mutex、不初始化 GPUI，仅按需动态加载 onnxruntime.dll）
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--ocr-worker"))
+    {
+        let code = crate::engine::ocr_runtime::run_cli(&raw_args);
+        std::process::exit(code);
+    }
+
     // 显式启用 PerMonitorV2 DPI 感知（与 gpui-pre 内置 manifest 双保险，确保桥接线程/原生弹窗也处于 PerMonitorV2）
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
@@ -873,7 +1208,7 @@ fn main() {
 
     updater::cleanup_old_exe();
 
-    let startup_args = StartupArgs::parse(std::env::args().skip(1));
+    let startup_args = StartupArgs::parse(&raw_args);
 
     let _single_instance = match acquire_single_instance_mutex() {
         Some(h) => h,
@@ -983,8 +1318,9 @@ fn main() {
             // 监听窗口关闭：同步清理句柄、释放浮窗状态、触发按需卸载与 60s 防抖空闲内存回收
             let reg_closed = registry.clone();
             let rt_closed = rt_app.clone();
-            cx.on_window_closed(move |_cx, closed_id| {
-                let mut popup_was_closed = false;
+            cx.on_window_closed(move |cx, closed_id| {
+                let mut closed_popup: Option<PopupSlot> = None;
+                let mut popups_now_empty = false;
                 let all_closed = {
                     let mut reg = reg_closed.borrow_mut();
                     if reg.settings.is_some_and(|h| h.window_id() == closed_id) {
@@ -1003,16 +1339,26 @@ fn main() {
                     if reg.tray_menu.is_some_and(|h| h.window_id() == closed_id) {
                         reg.tray_menu = None;
                     }
-                    if reg.popup.is_some_and(|h| h.window_id() == closed_id) {
-                        reg.popup = None;
-                        win_bridge::set_popup_open_flag(false);
-                        popup_was_closed = true;
+                    if let Some(pos) = reg
+                        .popups
+                        .iter()
+                        .position(|s| s.handle.window_id() == closed_id)
+                    {
+                        let slot = reg.popups.remove(pos);
+                        reg.sync_popup_bridge_state();
+                        popups_now_empty = reg.popups.is_empty();
+                        closed_popup = Some(slot);
                     }
                     reg.all_closed()
                 };
-                if popup_was_closed {
-                    speech::stop();
-                    on_popup_closed_side_effects(&rt_closed);
+                if let Some(slot) = closed_popup {
+                    if slot.view.read(cx).is_speaking() {
+                        speech::stop();
+                    }
+                    // 仅当最后一个浮窗也关闭时才触发静默卸载本地模型
+                    if popups_now_empty {
+                        on_popup_closed_side_effects(&rt_closed);
+                    }
                 }
                 if all_closed {
                     schedule_idle_memory_trim(&rt_closed);
@@ -1080,6 +1426,9 @@ fn main() {
                         }
                         NativeEvent::TriggerOcrTranslate => {
                             handle_trigger_ocr_translate(reg_ev.clone(), rt_ev.clone(), cx);
+                        }
+                        NativeEvent::TriggerDelayedOcrTranslate { delay_secs } => {
+                            schedule_delayed_ocr_translate(rt_ev.clone(), delay_secs);
                         }
                         NativeEvent::TriggerOcrCopy => {
                             handle_trigger_ocr_copy(rt_ev.clone());
@@ -1156,9 +1505,64 @@ fn main() {
                                 );
                             }
                         }
+                        NativeEvent::TrayAllowFullscreenApp(proc_name, display_name) => {
+                            let norm = dnd::normalize_process_name(&proc_name);
+                            if !norm.is_empty() {
+                                let cfg = rt_ev.update_config(|c| {
+                                    if !c.dnd_fullscreen_whitelist.iter().any(|x| x == &norm) {
+                                        c.dnd_fullscreen_whitelist.push(norm.clone());
+                                    }
+                                });
+                                let dark = AppRuntime::style_from_config(&cfg).dark;
+                                let shown = if display_name.trim().is_empty() {
+                                    norm
+                                } else {
+                                    display_name
+                                };
+                                toast::show_toast(
+                                    i18n::format("Str_MsgFullscreenAllowedFmt", &[&shown]),
+                                    2.2,
+                                    dark,
+                                );
+                            }
+                        }
+                        NativeEvent::PopupPinChanged { hwnd, pinned } => {
+                            let mut reg = reg_ev.borrow_mut();
+                            if let Some(slot) = reg.popups.iter_mut().find(|s| s.hwnd == hwnd) {
+                                slot.pinned = pinned;
+                            }
+                            reg.sync_popup_bridge_state();
+                        }
+                        NativeEvent::PopupSourceChanged {
+                            hwnd,
+                            normalized_source,
+                        } => {
+                            let mut reg = reg_ev.borrow_mut();
+                            if let Some(slot) = reg.popups.iter_mut().find(|s| s.hwnd == hwnd) {
+                                slot.normalized_source = normalized_source;
+                            }
+                        }
+                        NativeEvent::PopupSpeakStarted { hwnd } => {
+                            let others: Vec<Entity<TranslatePopup>> = {
+                                let reg = reg_ev.borrow();
+                                reg.popups
+                                    .iter()
+                                    .filter(|s| s.hwnd != hwnd)
+                                    .map(|s| s.view.clone())
+                                    .collect()
+                            };
+                            for view in others {
+                                view.update(cx, |v, cx| v.stop_speaking_state(cx));
+                            }
+                        }
+                        NativeEvent::CloseAllPopups => {
+                            close_tray_menu_if_open(&reg_ev, cx);
+                            close_all_popups(&reg_ev, &rt_ev, cx);
+                        }
                         NativeEvent::EscapePressed => {
                             close_tray_menu_if_open(&reg_ev, cx);
-                            close_popup_if_open(&reg_ev, &rt_ev, cx);
+                            let _ = cancel_delayed_ocr_if_active(&rt_ev);
+                            close_unpinned_popups(&reg_ev, &rt_ev, cx);
                         }
                         NativeEvent::QuitApp => {
                             logger::log("QuitApp requested: shutting down engine, OCR worker, and Win32 bridge");

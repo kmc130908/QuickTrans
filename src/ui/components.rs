@@ -18,11 +18,10 @@ use crate::styles::AppStyleState;
 use crate::ui::motion;
 use crate::win_bridge;
 
-const TAB_KINDS: [&str; 4] = ["engine", "model", "ocr-model", "vision-model"];
+const TAB_KINDS: [&str; 3] = ["model", "ocr-model", "vision-model"];
 
 fn tab_label(kind: &str) -> String {
     match kind {
-        "engine" => i18n::t("Str_NavModel"),
         "model" => i18n::t("Str_P1SecModels"),
         "ocr-model" => i18n::t("Str_P1SecOcr"),
         "vision-model" => i18n::t("Str_P1SecVision"),
@@ -83,7 +82,7 @@ fn format_variant_option_label(item: &ComponentItem, installed: bool) -> String 
         format!("{base} ({})", item.size_text())
     };
     if installed {
-        format!("{text} ✓")
+        format!("{text} · 已安装")
     } else {
         text
     }
@@ -428,13 +427,7 @@ impl ComponentWindow {
         let filtered: Vec<ComponentItem> = self
             .items
             .iter()
-            .filter(|c| {
-                if tab_kind == "engine" {
-                    c.kind == "engine" || c.kind == "ocr-engine"
-                } else {
-                    c.kind == tab_kind
-                }
-            })
+            .filter(|c| c.kind == tab_kind)
             .cloned()
             .collect();
 
@@ -488,6 +481,20 @@ impl ComponentWindow {
         }
 
         groups
+    }
+
+    /// 下载模型时静默检查对应底层运行时是否缺失，缺失则后台顺带补下（不在 UI 暴露引擎页）
+    fn ensure_runtime_for_kind(&self, kind: &str, src: &str) {
+        let handle = self.rt.tokio.handle();
+        if (kind == "model" || kind == "vision-model") && !self.rt.engine.engine_ready() {
+            self.rt
+                .downloader
+                .start_or_resume("engine-vulkan", src, handle);
+        } else if kind == "ocr-model" && !ocr_worker::is_worker_installed(&self.rt.base_dir) {
+            self.rt
+                .downloader
+                .start_or_resume("ocr-engine", src, handle);
+        }
     }
 
     fn uninstall_component(&mut self, item: ComponentItem, cx: &mut Context<Self>) {
@@ -689,20 +696,18 @@ impl Render for ComponentWindow {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(tab_kind != "engine", |row| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(pal.text_muted)
-                                                .child(i18n::t("Str_P1SortLabel")),
-                                        )
-                                        .child(
-                                            Select::new(&self.sort_select)
-                                                .small()
-                                                .w(px(155.0)),
-                                        )
-                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child(i18n::t("Str_P1SortLabel")),
+                                    )
+                                    .child(
+                                        Select::new(&self.sort_select)
+                                            .small()
+                                            .w(px(155.0)),
+                                    )
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -757,9 +762,45 @@ impl Render for ComponentWindow {
                                     .flex_col()
                                     .gap(pal.row_gap)
                                     .on_scroll(self.scroll_handle.wheel_listener(cx.entity_id()))
+                                    .when(tab_kind == "ocr-model", |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(pal.card_radius)
+                                                .bg(pal.accent_soft)
+                                                .border_1()
+                                                .border_color(pal.accent.opacity(0.32))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.accent)
+                                                        .child("为什么推荐离线 PP-OCR？"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(pal.text_secondary)
+                                                        .line_height(relative(1.45))
+                                                        .child("相比 Windows 自带 OCR：免装系统语言包，对游戏界面、漫画、艺术字及复杂背景识别更准，纯 CPU 秒出结果。选型建议：日常首选 Small（31MB），看日漫选日漫专精，高精度选 Medium。"),
+                                                ),
+                                        )
+                                    })
                                     .children(self.cached_groups.iter().enumerate().map(|(idx, group)| {
                                         let item = group.variants[group.selected_idx].clone();
                                         let installed = self.is_installed_cached(&item.id);
+                                        let installed_in_group = group
+                                            .variants
+                                            .iter()
+                                            .filter(|v| self.is_installed_cached(&v.id))
+                                            .count();
+                                        let any_installed = installed_in_group > 0;
                                         let snap = self.snapshot_for(&item.id).cloned();
                                         let has_part = self.has_part_cached(&item.id);
                                         let confirm_uninst = self
@@ -767,15 +808,23 @@ impl Render for ComponentWindow {
                                             .as_deref()
                                             == Some(item.id.as_str());
                                         let id_start = item.id.clone();
+                                        let kind_start = item.kind.clone();
                                         let id_pause = item.id.clone();
                                         let id_cancel = item.id.clone();
                                         let id_uninst = item.id.clone();
                                         let item_for_uninst = item.clone();
                                         let has_variants = group.variants.len() > 1;
                                         let gkey = group.group_key.clone();
+                                        let installed_badge_text = if has_variants {
+                                            format!("已装 {installed_in_group} 项")
+                                        } else {
+                                            i18n::t("Str_CompExists")
+                                        };
 
                                         div()
                                             .id(("comp-card", idx))
+                                            .relative()
+                                            .overflow_hidden()
                                             .flex_shrink_0()
                                             .w_full()
                                             .min_w_0()
@@ -785,8 +834,23 @@ impl Render for ComponentWindow {
                                             .p(pal.card_pad)
                                             .bg(pal.card_bg)
                                             .border_1()
-                                            .border_color(pal.border)
+                                            .border_color(if any_installed {
+                                                pal.success.opacity(0.45)
+                                            } else {
+                                                pal.border
+                                            })
                                             .rounded(pal.card_radius)
+                                            .when(any_installed, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left_0()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .w(px(3.0))
+                                                        .bg(pal.success),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .flex()
@@ -827,7 +891,7 @@ impl Render for ComponentWindow {
                                                                             )
                                                                             .child(item.size_text()),
                                                                     )
-                                                                    .when(installed, |el| {
+                                                                    .when(any_installed, |el| {
                                                                         el.child(
                                                                             div()
                                                                                 .px_2()
@@ -835,12 +899,15 @@ impl Render for ComponentWindow {
                                                                                 .rounded(
                                                                                     pal.pill_radius,
                                                                                 )
-                                                                                .bg(pal.accent_soft)
+                                                                                .bg(pal.success.opacity(0.16))
+                                                                                .border_1()
+                                                                                .border_color(pal.success.opacity(0.45))
                                                                                 .text_xs()
+                                                                                .font_weight(FontWeight::SEMIBOLD)
                                                                                 .text_color(
                                                                                     pal.success,
                                                                                 )
-                                                                                .child(i18n::t("Str_CompExists")),
+                                                                                .child(installed_badge_text),
                                                                         )
                                                                     }),
                                                             )
@@ -1008,6 +1075,10 @@ impl Render for ComponentWindow {
                                                                                         .rt
                                                                                         .config_snapshot()
                                                                                         .download_source;
+                                                                                    this.ensure_runtime_for_kind(
+                                                                                        &kind_start,
+                                                                                        &src,
+                                                                                    );
                                                                                     this.rt
                                                                                         .downloader
                                                                                         .start_or_resume(

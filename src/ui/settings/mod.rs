@@ -35,7 +35,8 @@ use widgets::{
     auto_close_sec_key, bind_select, bind_slider_input, build_api_type_options,
     build_auto_close_sec_options, build_grab_mode_options, build_history_max_options,
     build_idle_trim_options, build_model_sort_options, build_ocr_idle_options,
-    build_ocr_mode_options, build_secondary_lang_options, build_target_lang_options,
+    build_ocr_mode_options, build_popup_multi_mode_options, build_secondary_lang_options,
+    build_target_lang_options,
     build_theme_options, build_timed_close_sec_options, build_toast_seconds_options,
     build_ui_lang_options, build_unload_policy_options, build_unload_seconds_options,
     decode_icon_preview, history_max_key, idle_trim_key, normalize_api_type, normalize_model_sort,
@@ -52,13 +53,24 @@ const NAV_TAB_KEYS: [&str; 6] = [
     "Str_NavAbout",
 ];
 
-/// 正式版 6 分页数据驱动设置中心（完整绑定 AppConfig + 快照保存/取消回滚）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum AutoSaveState {
+    Idle,
+    Pending,
+    JustSaved,
+    Undone,
+}
+
+/// 正式版 6 分页数据驱动设置中心（完整绑定 AppConfig + 即时自动保存 + 撤销本次修改）
 pub struct SettingsWindow {
     rt: Arc<AppRuntime>,
     active_nav: usize,
-    snapshot: AppConfig,
+    initial_snapshot: AppConfig,
+    last_saved: AppConfig,
     draft: AppConfig,
-    dirty: bool,
+    save_state: AutoSaveState,
+    debounce_gen: u64,
+    saved_badge_gen: u64,
     suppress_input_dirty: bool,
     selects_dirty: bool,
     tts_selects_dirty: bool,
@@ -82,7 +94,9 @@ pub struct SettingsWindow {
     voices: Vec<speech::VoiceEntry>,
     voices_refreshing: bool,
     tts_natural_fallback_notice: bool,
-    running_apps: Vec<(String, String)>,
+    running_apps: Vec<dnd::RunningAppInfo>,
+    running_app_icons: HashMap<String, Arc<RenderImage>>,
+    running_apps_scroll: motion::SmoothScroll,
 
     // 文本输入框状态
     hk_translate: Entity<InputState>,
@@ -114,6 +128,7 @@ pub struct SettingsWindow {
     tts_lang_select: Entity<SelectState<Vec<SettingOption>>>,
     tts_voice_select: Entity<SelectState<Vec<SettingOption>>>,
     theme_select: Entity<SelectState<Vec<SettingOption>>>,
+    popup_multi_mode_select: Entity<SelectState<Vec<SettingOption>>>,
     auto_close_sec_select: Entity<SelectState<Vec<SettingOption>>>,
     timed_close_sec_select: Entity<SelectState<Vec<SettingOption>>>,
 
@@ -244,7 +259,6 @@ impl SettingsWindow {
                 {
                     this.draft.quick_languages = i18n::default_quick_languages_for_ui(code);
                 }
-                this.dirty = true;
                 this.sync_all_selects(window, cx);
                 this.rt.refresh_tray();
                 cx.refresh_windows();
@@ -265,7 +279,6 @@ impl SettingsWindow {
                     this.draft.auto_direction = false;
                 }
                 this.sync_secondary_lang_select(window, cx);
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -284,7 +297,6 @@ impl SettingsWindow {
                     this.draft.secondary_target_language = lang.clone();
                     this.draft.auto_direction = true;
                 }
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -297,7 +309,6 @@ impl SettingsWindow {
             &mut subs,
             |this, mode, _, cx| {
                 this.draft.grab_mode = mode.clone();
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -312,7 +323,6 @@ impl SettingsWindow {
                 if let Ok(n) = val.parse::<i32>() {
                     this.draft.history_max_items =
                         crate::core::config::norm_history_max_items(n);
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -328,7 +338,6 @@ impl SettingsWindow {
                 if let Ok(sec) = val.parse::<i32>() {
                     this.draft.idle_memory_trim_seconds =
                         crate::core::config::norm_idle_trim_seconds(sec);
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -363,7 +372,6 @@ impl SettingsWindow {
                 } else {
                     this.draft.unload_policy = policy.clone();
                 }
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -384,7 +392,6 @@ impl SettingsWindow {
                         this.draft.unload_seconds = norm;
                         this.draft.unload_minutes = norm as f64 / 60.0;
                     }
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -399,7 +406,6 @@ impl SettingsWindow {
             |this, val, _, cx| {
                 if let Ok(sec) = val.parse::<f64>() {
                     this.draft.model_unload_toast_seconds = sec;
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -419,7 +425,6 @@ impl SettingsWindow {
                     this.draft.model_sort_order = order.clone();
                     gguf::sort_models(&mut this.text_models, order);
                 }
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -433,7 +438,6 @@ impl SettingsWindow {
             |this, order, _, cx| {
                 this.draft.ocr_model_sort_order = order.clone();
                 ocr_worker::sort_ocr_models(&mut this.ocr_models, order);
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -446,7 +450,6 @@ impl SettingsWindow {
             &mut subs,
             |this, val, _, cx| {
                 this.draft.api_type = val.clone();
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -469,7 +472,6 @@ impl SettingsWindow {
                     return;
                 }
                 this.draft.ocr_engine_mode = val.clone();
-                this.dirty = true;
                 cx.notify();
             },
         );
@@ -483,7 +485,6 @@ impl SettingsWindow {
             |this, val, _, cx| {
                 if let Ok(sec) = val.parse::<i32>() {
                     this.draft.ocr_idle_unload_seconds = sec;
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -498,7 +499,6 @@ impl SettingsWindow {
             |this, val, _, cx| {
                 if let Ok(sec) = val.parse::<f64>() {
                     this.draft.ocr_copy_toast_seconds = sec;
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -530,7 +530,6 @@ impl SettingsWindow {
                 if !voice_name.is_empty() {
                     let lang = this.tts_selected_lang.clone();
                     this.draft.set_tts_voice(&lang, voice_name);
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -544,8 +543,19 @@ impl SettingsWindow {
             &mut subs,
             |this, theme, window, cx| {
                 this.draft.theme = theme.clone();
-                this.dirty = true;
                 this.apply_visual_preview(window, cx);
+                cx.notify();
+            },
+        );
+
+        let popup_multi_mode_select = bind_select(
+            build_popup_multi_mode_options(),
+            &cfg.popup_multi_mode,
+            window,
+            cx,
+            &mut subs,
+            |this, mode, _, cx| {
+                this.draft.popup_multi_mode = mode.clone();
                 cx.notify();
             },
         );
@@ -559,7 +569,6 @@ impl SettingsWindow {
             |this, val, _, cx| {
                 if let Ok(sec) = val.parse::<i32>() {
                     this.draft.popup_auto_close_seconds = sec;
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -574,7 +583,6 @@ impl SettingsWindow {
             |this, val, _, cx| {
                 if let Ok(sec) = val.parse::<i32>() {
                     this.draft.popup_timed_close_seconds = sec;
-                    this.dirty = true;
                     cx.notify();
                 }
             },
@@ -614,7 +622,6 @@ impl SettingsWindow {
                 let v = (pct as f64 / 100.0).clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX);
                 if (this.draft.popup_opacity - v).abs() > 1e-4 {
                     this.draft.popup_opacity = v;
-                    this.dirty = true;
                     cx.global_mut::<AppStyleState>().opacity = v as f32;
                     cx.refresh_windows();
                 }
@@ -636,7 +643,6 @@ impl SettingsWindow {
             |this, val, _| {
                 if (this.draft.popup_width - val as f64).abs() > 0.5 {
                     this.draft.popup_width = val as f64;
-                    this.dirty = true;
                 }
             },
             |this, cx| this.sync_preview_popup(cx),
@@ -657,7 +663,6 @@ impl SettingsWindow {
                 let v = val as i32;
                 if this.draft.tts_rate_percent != v {
                     this.draft.tts_rate_percent = v;
-                    this.dirty = true;
                 }
             },
             |_, _| {},
@@ -678,7 +683,6 @@ impl SettingsWindow {
                 let scale = (pct / 100.0) as f64;
                 if (this.draft.ui_font_scale - scale).abs() > 1e-4 {
                     this.draft.ui_font_scale = scale;
-                    this.dirty = true;
                     let (preset, dark) = {
                         let st = cx.global_mut::<AppStyleState>();
                         st.font_scale = scale as f32;
@@ -705,7 +709,6 @@ impl SettingsWindow {
             |this, val, _| {
                 if (this.draft.popup_source_max_height - val as f64).abs() > 0.5 {
                     this.draft.popup_source_max_height = val as f64;
-                    this.dirty = true;
                 }
             },
             |this, cx| this.sync_preview_popup(cx),
@@ -725,24 +728,33 @@ impl SettingsWindow {
             |this, val, _| {
                 if (this.draft.popup_result_max_height - val as f64).abs() > 0.5 {
                     this.draft.popup_result_max_height = val as f64;
-                    this.dirty = true;
                 }
             },
             |this, cx| this.sync_preview_popup(cx),
         );
 
-        // P1-21: 订阅全部文本 InputState 变更，实时标脏并刷新热键冲突提示
+        // 订阅全部文本 InputState 变更：停手 350ms 防抖或失焦/回车立即自动保存
         for hk_entity in [&hk_translate, &hk_ocr, &hk_ocr_copy, &hk_replace] {
-            subs.push(cx.subscribe(hk_entity, |this, _, ev: &InputEvent, cx| {
-                if this.suppress_input_dirty {
-                    return;
-                }
-                if matches!(ev, InputEvent::Change) {
-                    this.hotkey_probe_cache.borrow_mut().clear();
-                    this.dirty = true;
-                    cx.notify();
-                }
-            }));
+            subs.push(cx.subscribe_in(
+                hk_entity,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if this.suppress_input_dirty {
+                        return;
+                    }
+                    match ev {
+                        InputEvent::Change => {
+                            this.hotkey_probe_cache.borrow_mut().clear();
+                            this.schedule_debounced_save(cx);
+                        }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.hotkey_probe_cache.borrow_mut().clear();
+                            this.commit_auto_save(Some(window), cx);
+                        }
+                        _ => {}
+                    }
+                },
+            ));
         }
         for txt_entity in [
             &blacklist_input,
@@ -751,15 +763,24 @@ impl SettingsWindow {
             &api_key,
             &api_model,
         ] {
-            subs.push(cx.subscribe(txt_entity, |this, _, ev: &InputEvent, cx| {
-                if this.suppress_input_dirty {
-                    return;
-                }
-                if matches!(ev, InputEvent::Change) {
-                    this.dirty = true;
-                    cx.notify();
-                }
-            }));
+            subs.push(cx.subscribe_in(
+                txt_entity,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if this.suppress_input_dirty {
+                        return;
+                    }
+                    match ev {
+                        InputEvent::Change => {
+                            this.schedule_debounced_save(cx);
+                        }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.commit_auto_save(Some(window), cx);
+                        }
+                        _ => {}
+                    }
+                },
+            ));
         }
 
         // P2-3: 延迟并异步化 3 类模型扫描、系统 TTS 音色枚举与运行中进程枚举（遵循 §6.24，开窗零阻塞）
@@ -797,7 +818,7 @@ impl SettingsWindow {
                 view.vision_models = vm;
                 view.ocr_models = om;
                 view.voices = voices;
-                view.running_apps = apps;
+                view.set_running_apps(apps);
                 view.tts_selects_dirty = true;
                 cx.notify();
             });
@@ -808,16 +829,9 @@ impl SettingsWindow {
         window.on_window_should_close(cx, move |_window, cx| {
             let _ = weak_close.update(cx, |view, cx| {
                 view.close_preview_popup(cx);
-                // 若有未保存的外观草稿，关闭设置页时自动恢复已保存样式，保证原配置不受影响
-                if view.dirty {
-                    let style = AppRuntime::style_from_config(&view.snapshot);
-                    *cx.global_mut::<AppStyleState>() = style.clone();
-                    AppStyleState::apply_to_gpui_theme(style.preset, style.dark, cx);
-                    win_bridge::set_active_app_icon(
-                        view.snapshot.tray_icon_style,
-                        &view.snapshot.custom_tray_icon_path,
-                    );
-                    cx.refresh_windows();
+                // 关闭设置页前立即刷盘尚未落盘的防抖输入改动
+                if view.save_state == AutoSaveState::Pending {
+                    view.commit_auto_save(None, cx);
                 }
             });
             true
@@ -827,9 +841,12 @@ impl SettingsWindow {
         Self {
             rt,
             active_nav: 0,
-            snapshot: cfg.clone(),
+            initial_snapshot: cfg.clone(),
+            last_saved: cfg.clone(),
             draft: cfg,
-            dirty: false,
+            save_state: AutoSaveState::Idle,
+            debounce_gen: 0,
+            saved_badge_gen: 0,
             suppress_input_dirty: false,
             selects_dirty: false,
             tts_selects_dirty: false,
@@ -852,6 +869,8 @@ impl SettingsWindow {
             voices_refreshing: false,
             tts_natural_fallback_notice: false,
             running_apps: Vec::new(),
+            running_app_icons: HashMap::new(),
+            running_apps_scroll: motion::SmoothScroll::new(),
             hk_translate,
             hk_ocr,
             hk_ocr_copy,
@@ -879,6 +898,7 @@ impl SettingsWindow {
             tts_lang_select,
             tts_voice_select,
             theme_select,
+            popup_multi_mode_select,
             auto_close_sec_select,
             timed_close_sec_select,
             builtin_icon_previews,
@@ -1076,7 +1096,6 @@ impl SettingsWindow {
             && !target_val.is_empty()
         {
             self.draft.set_tts_voice(&lang, &target_val);
-            self.dirty = true;
         }
 
         self.suppress_input_dirty = true;
@@ -1186,6 +1205,13 @@ impl SettingsWindow {
             s.set_selected_value(&theme_val, window, cx);
         });
 
+        let multi_opts = build_popup_multi_mode_options();
+        let multi_val = self.draft.popup_multi_mode.clone();
+        self.popup_multi_mode_select.update(cx, |s, cx| {
+            s.set_items(multi_opts, window, cx);
+            s.set_selected_value(&multi_val, window, cx);
+        });
+
         let auto_close = auto_close_sec_key(self.draft.popup_auto_close_seconds);
         self.auto_close_sec_select
             .update(cx, |s, cx| s.set_selected_value(&auto_close, window, cx));
@@ -1215,6 +1241,20 @@ impl SettingsWindow {
         self.draft.api_base_url = self.api_base_url.read(cx).value().trim().to_string();
         self.draft.api_key = self.api_key.read(cx).value().trim().to_string();
         self.draft.api_model = self.api_model.read(cx).value().trim().to_string();
+        let edited_prof_name = self.api_profile_name.read(cx).value().trim().to_string();
+        if !self.draft.active_profile.is_empty()
+            && edited_prof_name == self.draft.active_profile
+            && let Some(active) = self
+                .draft
+                .api_profiles
+                .iter_mut()
+                .find(|p| p.name == self.draft.active_profile)
+        {
+            active.api_type = self.draft.api_type.clone();
+            active.base_url = self.draft.api_base_url.clone();
+            active.api_key = self.draft.api_key.clone();
+            active.model = self.draft.api_model.clone();
+        }
 
         // 兜底提交所有滑块数值输入框中未失焦的编辑
         if let Some(v) = parse_numeric_text(self.opacity_input.read(cx).value().as_ref()) {
@@ -1292,6 +1332,7 @@ impl SettingsWindow {
             self.vision_models.len(),
             self.ocr_models.len()
         )));
+        self.commit_auto_save(None, cx);
         cx.notify();
     }
 
@@ -1305,61 +1346,172 @@ impl SettingsWindow {
         self.sync_preview_popup(cx);
     }
 
-    fn save_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn schedule_debounced_save(&mut self, cx: &mut Context<Self>) {
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        let my_gen = self.debounce_gen;
+        self.save_state = AutoSaveState::Pending;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.debounce_gen == my_gen {
+                    view.commit_auto_save(None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn commit_auto_save(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
         self.pull_inputs_into_draft(cx);
-        let saved = self.rt.save_full_config(self.draft.clone());
-        self.snapshot = saved.clone();
+        let mut candidate = self.draft.clone();
+        candidate.normalize();
+        if candidate == self.last_saved {
+            if self.save_state == AutoSaveState::Pending {
+                self.save_state = AutoSaveState::Idle;
+                cx.notify();
+            }
+            return;
+        }
+
+        let prev = self.last_saved.clone();
+        let saved = self.rt.save_full_config(candidate);
+        self.last_saved = saved.clone();
         self.draft = saved;
-        self.dirty = false;
         self.hotkey_probe_cache.borrow_mut().clear();
-        self.apply_visual_preview(window, cx);
-        win_bridge::set_active_app_icon(
-            self.draft.tray_icon_style,
-            &self.draft.custom_tray_icon_path,
-        );
-        cx.refresh_windows();
-        self.status_hint = Some(SharedString::from(i18n::t("Str_MsgSaved")));
+
+        let visual_changed = prev.theme != self.draft.theme
+            || prev.ui_skin != self.draft.ui_skin
+            || (prev.popup_opacity - self.draft.popup_opacity).abs() > 1e-4
+            || (prev.ui_font_scale - self.draft.ui_font_scale).abs() > 1e-4;
+        if visual_changed {
+            let style = AppRuntime::style_from_config(&self.draft);
+            *cx.global_mut::<AppStyleState>() = style.clone();
+            AppStyleState::apply_to_gpui_theme(style.preset, style.dark, cx);
+            if let Some(w) = window
+                && let Some(hwnd) = win_bridge::extract_hwnd(w)
+            {
+                win_bridge::apply_win11_dwm(hwnd, style.dark);
+            }
+            cx.refresh_windows();
+        }
+        self.sync_preview_popup(cx);
+
+        self.save_state = AutoSaveState::JustSaved;
+        self.saved_badge_gen = self.saved_badge_gen.wrapping_add(1);
+        let my_badge_gen = self.saved_badge_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.saved_badge_gen == my_badge_gen
+                    && view.save_state == AutoSaveState::JustSaved
+                {
+                    view.save_state = AutoSaveState::Idle;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    fn cancel_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_preview_popup(cx);
-        self.draft = self.snapshot.clone();
-        let snap = self.snapshot.clone();
+    pub(super) fn mark_external_saved(&mut self, cx: &mut Context<Self>) {
+        self.last_saved = self.draft.clone();
+        self.save_state = AutoSaveState::JustSaved;
+        self.saved_badge_gen = self.saved_badge_gen.wrapping_add(1);
+        let my_badge_gen = self.saved_badge_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.saved_badge_gen == my_badge_gen
+                    && view.save_state == AutoSaveState::JustSaved
+                {
+                    view.save_state = AutoSaveState::Idle;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn changed_fields_count(&self) -> usize {
+        let cur = if self.save_state == AutoSaveState::Pending {
+            &self.draft
+        } else {
+            &self.last_saved
+        };
+        let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) = (
+            serde_json::to_value(&self.initial_snapshot),
+            serde_json::to_value(cur),
+        ) else {
+            return usize::from(cur != &self.initial_snapshot);
+        };
+        let mut diff = 0usize;
+        for (k, va) in &a {
+            if b.get(k) != Some(va) {
+                diff += 1;
+            }
+        }
+        diff
+    }
+
+    fn has_session_changes(&self) -> bool {
+        self.last_saved != self.initial_snapshot || self.draft != self.initial_snapshot
+    }
+
+    fn undo_session_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        let snap = self.initial_snapshot.clone();
+        let restored = self.rt.save_full_config(snap.clone());
+        self.last_saved = restored.clone();
+        self.draft = restored.clone();
+
         self.suppress_input_dirty = true;
         self.hk_translate
-            .update(cx, |s, cx| s.set_value(snap.hotkey.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(restored.hotkey.clone(), window, cx));
         self.hk_ocr
-            .update(cx, |s, cx| s.set_value(snap.ocr_hotkey.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(restored.ocr_hotkey.clone(), window, cx));
         self.hk_ocr_copy.update(cx, |s, cx| {
-            s.set_value(snap.ocr_copy_hotkey.clone(), window, cx);
+            s.set_value(restored.ocr_copy_hotkey.clone(), window, cx);
         });
         self.hk_replace.update(cx, |s, cx| {
-            s.set_value(snap.replace_hotkey.clone(), window, cx);
+            s.set_value(restored.replace_hotkey.clone(), window, cx);
         });
         self.blacklist_input.update(cx, |s, cx| {
-            s.set_value(snap.dnd_blacklist_processes.join(", "), window, cx);
+            s.set_value(restored.dnd_blacklist_processes.join(", "), window, cx);
         });
         self.api_profile_name.update(cx, |s, cx| {
-            s.set_value(snap.active_profile.clone(), window, cx);
+            s.set_value(restored.active_profile.clone(), window, cx);
         });
         self.api_base_url
-            .update(cx, |s, cx| s.set_value(snap.api_base_url.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(restored.api_base_url.clone(), window, cx));
         self.api_key
-            .update(cx, |s, cx| s.set_value(snap.api_key.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(restored.api_key.clone(), window, cx));
         self.api_model
-            .update(cx, |s, cx| s.set_value(snap.api_model.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(restored.api_model.clone(), window, cx));
 
-        let op_pct = (snap.popup_opacity * 100.0).round() as f32;
+        let op_pct = (restored.popup_opacity * 100.0).round() as f32;
         sync_slider_input(&self.opacity_slider, &self.opacity_input, op_pct, window, cx);
 
-        let w = snap.popup_width.clamp(460.0, 840.0) as f32;
+        let w = restored.popup_width.clamp(460.0, 840.0) as f32;
         sync_slider_input(&self.width_slider, &self.width_input, w, window, cx);
 
-        let rate = snap.tts_rate_percent.clamp(-50, 100) as f32;
+        let rate = restored.tts_rate_percent.clamp(-50, 100) as f32;
         sync_slider_input(&self.tts_rate_slider, &self.tts_rate_input, rate, window, cx);
 
-        let font_pct = (snap.ui_font_scale * 100.0).round().clamp(85.0, 135.0) as f32;
+        let font_pct = (restored.ui_font_scale * 100.0).round().clamp(85.0, 135.0) as f32;
         sync_slider_input(
             &self.font_scale_slider,
             &self.font_scale_input,
@@ -1368,17 +1520,16 @@ impl SettingsWindow {
             cx,
         );
 
-        let src_h = snap.popup_source_max_height.clamp(80.0, 360.0) as f32;
+        let src_h = restored.popup_source_max_height.clamp(80.0, 360.0) as f32;
         sync_slider_input(&self.src_max_h_slider, &self.src_max_h_input, src_h, window, cx);
 
-        let res_h = snap.popup_result_max_height.clamp(180.0, 640.0) as f32;
+        let res_h = restored.popup_result_max_height.clamp(180.0, 640.0) as f32;
         sync_slider_input(&self.res_max_h_slider, &self.res_max_h_input, res_h, window, cx);
         self.suppress_input_dirty = false;
 
         i18n::apply(&self.draft.ui_language);
         self.sync_all_selects(window, cx);
         self.rescan_models_keep_hidden();
-        self.dirty = false;
         self.hotkey_probe_cache.borrow_mut().clear();
         self.apply_visual_preview(window, cx);
         win_bridge::set_active_app_icon(
@@ -1386,7 +1537,24 @@ impl SettingsWindow {
             &self.draft.custom_tray_icon_path,
         );
         cx.refresh_windows();
-        self.status_hint = Some(SharedString::from(i18n::t("Str_MsgUndone")));
+
+        self.status_hint = None;
+        self.save_state = AutoSaveState::Undone;
+        self.saved_badge_gen = self.saved_badge_gen.wrapping_add(1);
+        let my_badge_gen = self.saved_badge_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.saved_badge_gen == my_badge_gen && view.save_state == AutoSaveState::Undone
+                {
+                    view.save_state = AutoSaveState::Idle;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 }
@@ -1397,6 +1565,7 @@ impl Render for SettingsWindow {
         self.scroll_handle.advance(view_id, window);
         self.model_list_scroll.advance(view_id, window);
         self.ocr_list_scroll.advance(view_id, window);
+        self.running_apps_scroll.advance(view_id, window);
         let style = cx.global::<AppStyleState>().clone();
         style.apply_window_font_scale(window);
         let pal = style.palette();
@@ -1650,8 +1819,88 @@ impl Render for SettingsWindow {
                                 )
                             })
                     })
-                    // 底部保存 / 取消动作栏
-                    .child(
+                    // 底部自动保存状态胶囊 + 撤销本次修改
+                    .child({
+                        let has_changes = self.has_session_changes();
+                        let changed_n = self.changed_fields_count();
+                        let (cap_bg, cap_border, dot_color, cap_fg, cap_icon, cap_text): (
+                            Hsla,
+                            Hsla,
+                            Hsla,
+                            Hsla,
+                            Option<&'static str>,
+                            String,
+                        ) = match self.save_state {
+                            AutoSaveState::JustSaved => (
+                                pal.success.opacity(0.12),
+                                pal.success.opacity(0.42),
+                                pal.success,
+                                pal.success,
+                                Some("✓"),
+                                i18n::t("Str_AutoSaveJustSaved"),
+                            ),
+                            AutoSaveState::Pending => {
+                                let amber: Hsla = if style.dark {
+                                    rgb(0xFBBF24).into()
+                                } else {
+                                    rgb(0xD97706).into()
+                                };
+                                (
+                                    amber.opacity(0.14),
+                                    amber.opacity(0.45),
+                                    amber,
+                                    amber,
+                                    None,
+                                    i18n::t("Str_AutoSaveSaving"),
+                                )
+                            }
+                            AutoSaveState::Undone => (
+                                pal.accent_soft,
+                                pal.accent.opacity(0.42),
+                                pal.accent,
+                                pal.accent,
+                                Some("↺"),
+                                i18n::t("Str_AutoSaveUndone"),
+                            ),
+                            AutoSaveState::Idle => {
+                                let label = if changed_n > 0 {
+                                    i18n::format(
+                                        "Str_AutoSaveIdleChangedFmt",
+                                        &[&changed_n.to_string()],
+                                    )
+                                } else {
+                                    i18n::t("Str_AutoSaveIdle")
+                                };
+                                (
+                                    pal.pill_bg.opacity(0.75),
+                                    pal.divider,
+                                    pal.text_muted.opacity(0.75),
+                                    pal.text_secondary,
+                                    None,
+                                    label,
+                                )
+                            }
+                        };
+
+                        let undo_btn = if has_changes {
+                            toolbar_primary_btn(
+                                "set-undo",
+                                i18n::t("Str_BtnUndoSession"),
+                                cx.listener(|this, _, window, cx| {
+                                    this.undo_session_changes(window, cx);
+                                }),
+                            )
+                        } else {
+                            toolbar_outline_btn(
+                                "set-undo",
+                                i18n::t("Str_BtnUndoSession"),
+                                cx.listener(|this, _, window, cx| {
+                                    this.undo_session_changes(window, cx);
+                                }),
+                            )
+                            .disabled(true)
+                        };
+
                         div()
                             .flex_shrink_0()
                             .flex()
@@ -1659,7 +1908,7 @@ impl Render for SettingsWindow {
                             .justify_between()
                             .gap_3()
                             .px_5()
-                            .py_3()
+                            .py_2p5()
                             .bg(pal.sidebar_bg)
                             .border_t_1()
                             .border_color(pal.divider)
@@ -1667,49 +1916,60 @@ impl Render for SettingsWindow {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(if self.dirty {
-                                        pal.accent
-                                    } else {
-                                        pal.text_muted
-                                    })
-                                    .child(self.status_hint.clone().unwrap_or_else(|| {
-                                        if self.dirty {
-                                            SharedString::from(i18n::t("Str_MsgUnsaved"))
-                                        } else {
-                                            SharedString::from(i18n::t("Str_MsgSaved"))
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_2p5()
                                     .child(
-                                        toolbar_outline_btn(
-                                            "set-cancel",
-                                            i18n::t("Str_Cancel"),
-                                            cx.listener(|this, _, window, cx| {
-                                                this.cancel_changes(window, cx);
-                                            }),
-                                        )
-                                        .disabled(!self.dirty),
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(cap_bg)
+                                            .border_1()
+                                            .border_color(cap_border)
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(if let Some(icon) = cap_icon {
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(dot_color)
+                                                    .child(icon)
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color)
+                                                    .into_any_element()
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(cap_fg)
+                                                    .child(cap_text),
+                                            ),
                                     )
-                                    .child(
-                                        toolbar_primary_btn(
-                                            "set-save",
-                                            i18n::t("Str_Save"),
-                                            cx.listener(|this, _, window, cx| {
-                                                this.save_changes(window, cx);
-                                            }),
+                                    .when_some(self.status_hint.clone(), |el, hint| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(pal.text_muted)
+                                                .child(hint),
                                         )
-                                        .disabled(!self.dirty),
-                                    ),
-                            ),
-                    ),
+                                    }),
+                            )
+                            .child(div().flex_shrink_0().child(undo_btn))
+                    }),
             )
     }
 }

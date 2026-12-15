@@ -387,6 +387,175 @@ pub fn stop() {
     }
 }
 
+const SPEECH_SKIP_LABELS: &[&str] = &[
+    "音标",
+    "音標",
+    "读音",
+    "讀音",
+    "词性",
+    "詞性",
+    "part of speech",
+    "pronunciation",
+    "phonetics",
+    "phonetic",
+    "ipa",
+    "pos",
+    "発音",
+    "品詞",
+    "발음",
+    "품사",
+];
+
+const SPEECH_STRIP_LABELS: &[&str] = &[
+    "释义",
+    "釋義",
+    "词义",
+    "詞義",
+    "含义",
+    "含義",
+    "例句",
+    "示例",
+    "meanings",
+    "meaning",
+    "definitions",
+    "definition",
+    "examples",
+    "example",
+    "意味",
+    "例文",
+    "의미",
+    "예문",
+];
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let p_len = prefix.len();
+    if s.len() < p_len || !s.is_char_boundary(p_len) {
+        return None;
+    }
+    if s[..p_len].eq_ignore_ascii_case(prefix) {
+        Some(&s[p_len..])
+    } else {
+        None
+    }
+}
+
+fn strip_leading_decorators(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let prev = s;
+        s = s.trim_start();
+        for p in ["- ", "* ", "• ", "· ", "> ", "#", "**", "__", "`", "【", "["] {
+            if let Some(rest) = s.strip_prefix(p) {
+                s = rest.trim_start();
+            }
+        }
+        if let Some(rest) = s.strip_prefix('*')
+            && !rest.is_empty()
+        {
+            s = rest.trim_start();
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn match_line_label<'a>(line: &'a str, labels: &[&str], require_colon: bool) -> Option<&'a str> {
+    let s = strip_leading_decorators(line);
+    if s.is_empty() {
+        return None;
+    }
+    for &label in labels {
+        let Some(mut rest) = strip_prefix_ignore_ascii_case(s, label) else {
+            continue;
+        };
+        loop {
+            let prev = rest;
+            for close in ["**", "__", "*", "`", "】", "]"] {
+                if let Some(r) = rest.strip_prefix(close) {
+                    rest = r;
+                }
+            }
+            if rest == prev {
+                break;
+            }
+        }
+        rest = rest.trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) {
+            let mut body = after_colon.trim_start();
+            for close in ["**", "__", "*", "`"] {
+                if let Some(r) = body.strip_prefix(close) {
+                    body = r.trim_start();
+                }
+            }
+            return Some(body);
+        }
+        if !require_colon
+            && (rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('[')
+                || s[label.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace()))
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn clean_markdown_and_spaces(s: &str) -> String {
+    let mut cleaned = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if matches!(ch, '*' | '`') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+/// 判断文本是否包含词典模式结构（音标/词性/释义/例句等）
+pub fn has_dictionary_structure(text: &str) -> bool {
+    text.lines().any(|line| {
+        match_line_label(line, SPEECH_SKIP_LABELS, false).is_some()
+            || match_line_label(line, SPEECH_STRIP_LABELS, true).is_some()
+    })
+}
+
+/// 朗读前清洗文本：
+/// - 整行跳过音标/读音/词性等不适合朗读的元数据行
+/// - 剥离「释义：」「例句：」「Meaning:」「Example:」等行首字段标签仅保留正文
+/// - 清除残余 Markdown 符号（`**`、`*`、`` ` ``）并合并多余空白
+pub fn sanitize_for_speech(text: &str) -> String {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if match_line_label(line, SPEECH_SKIP_LABELS, false).is_some() {
+            continue;
+        }
+        let raw_body = match_line_label(line, SPEECH_STRIP_LABELS, true).unwrap_or(line);
+        let cleaned = clean_markdown_and_spaces(raw_body);
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+    }
+    lines.join("\n")
+}
+
 /// 异步朗读文本（优先匹配用户为该语种指定的音色，未指定时按 `lang_code` 自动匹配系统 WinRT/SAPI5 音色）
 pub fn speak_async_for_lang(
     text: String,
@@ -903,5 +1072,34 @@ mod tests {
             "Huihui Desktop · Simplified"
         );
         assert_eq!(format_voice_short_label("Microsoft Zira"), "Zira");
+    }
+
+    #[test]
+    fn sanitize_for_speech_cleans_dictionary_and_markdown() {
+        let zh_dict = "\
+- **音标**：/ˌɪmplɪmenˈteɪʃən/
+**词性**：n.
+- **释义**：实现；执行；`implementation`
+例句：The **implementation** of the plan took months.（该计划的实施花了几个月。）";
+        assert!(has_dictionary_structure(zh_dict));
+        assert_eq!(
+            sanitize_for_speech(zh_dict),
+            "实现；执行；implementation\nThe implementation of the plan took months.（该计划的实施花了几个月。）"
+        );
+
+        let en_dict = "\
+IPA: /ˈæp.əl/
+Part of speech: noun
+Meaning: a   *round* fruit
+Example: She ate an `apple`.";
+        assert!(has_dictionary_structure(en_dict));
+        assert_eq!(
+            sanitize_for_speech(en_dict),
+            "a round fruit\nShe ate an apple."
+        );
+
+        let plain = "你好，**世界**！  这是测试。";
+        assert!(!has_dictionary_structure(plain));
+        assert_eq!(sanitize_for_speech(plain), "你好，世界！ 这是测试。");
     }
 }

@@ -612,6 +612,20 @@ impl TrayMenuWindow {
                 },
             ))
             .child(self.render_action_row(
+                "tray-act-ocr-delayed",
+                i18n::t("Str_TrayOcrDelayed"),
+                Some(SharedString::from(i18n::t("Str_TrayOcrDelayedSub"))),
+                false,
+                pal,
+                cx,
+                |this, window, _| {
+                    this.dispatch_and_close(
+                        NativeEvent::TriggerDelayedOcrTranslate { delay_secs: 3 },
+                        window,
+                    );
+                },
+            ))
+            .child(self.render_action_row(
                 "tray-act-ocr-copy",
                 i18n::t("Str_TrayOcrCopyShort"),
                 ocr_copy_hk,
@@ -664,6 +678,47 @@ impl TrayMenuWindow {
             ))
             .child(Self::render_divider(pal))
             // === 窗口与底部区 ===
+            .when_some(
+                self.snap.last_fullscreen_blocked.clone(),
+                |el, (proc_name, display_name)| {
+                    let shown = if display_name.trim().is_empty() {
+                        proc_name.clone()
+                    } else {
+                        display_name.clone()
+                    };
+                    el.child(self.render_action_row(
+                        "tray-act-allow-fs-app",
+                        i18n::format("Str_TrayAllowFullscreenAppFmt", &[&shown]),
+                        None,
+                        false,
+                        pal,
+                        cx,
+                        move |this, window, _| {
+                            this.dispatch_and_close(
+                                NativeEvent::TrayAllowFullscreenApp(
+                                    proc_name.clone(),
+                                    display_name.clone(),
+                                ),
+                                window,
+                            );
+                        },
+                    ))
+                },
+            )
+            .when(self.snap.open_popup_count >= 2, |el| {
+                let count_str = self.snap.open_popup_count.to_string();
+                el.child(self.render_action_row(
+                    "tray-act-close-all-popups",
+                    i18n::format("Str_TrayCloseAllPopupsFmt", &[&count_str]),
+                    None,
+                    false,
+                    pal,
+                    cx,
+                    |this, window, _| {
+                        this.dispatch_and_close(NativeEvent::CloseAllPopups, window);
+                    },
+                ))
+            })
             .child(self.render_action_row(
                 "tray-act-settings",
                 i18n::t("Str_SetWinTitle"),

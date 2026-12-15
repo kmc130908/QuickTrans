@@ -1,4 +1,5 @@
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -6,10 +7,22 @@ use gpui_kit::*;
 use crate::core::i18n;
 use crate::platform::{dnd, hotkey};
 
-use super::widgets::compact_outline_btn;
+use super::widgets::{compact_outline_btn, rgba_24_to_render_image};
 use super::SettingsWindow;
 
 impl SettingsWindow {
+    pub(super) fn set_running_apps(&mut self, apps: Vec<dnd::RunningAppInfo>) {
+        for app in &apps {
+            if !self.running_app_icons.contains_key(&app.process_name)
+                && let Some(rgba) = app.icon_rgba.as_deref()
+                && let Some(render_img) = rgba_24_to_render_image(rgba)
+            {
+                self.running_app_icons
+                    .insert(app.process_name.clone(), render_img);
+            }
+        }
+        self.running_apps = apps;
+    }
     fn hotkey_hint(
         &self,
         spec: &str,
@@ -47,10 +60,10 @@ impl SettingsWindow {
 
         let spec_owned = trimmed.to_string();
         let own_owned = [
-            self.snapshot.hotkey.clone(),
-            self.snapshot.ocr_hotkey.clone(),
-            self.snapshot.ocr_copy_hotkey.clone(),
-            self.snapshot.replace_hotkey.clone(),
+            self.last_saved.hotkey.clone(),
+            self.last_saved.ocr_hotkey.clone(),
+            self.last_saved.ocr_copy_hotkey.clone(),
+            self.last_saved.replace_hotkey.clone(),
         ];
         cx.spawn(async move |this, cx| {
             let probed = cx
@@ -126,10 +139,9 @@ impl SettingsWindow {
                             &[(true, "本地大模型"), (false, "在线接口 API")],
                             is_local,
                             pal,
-                            |this, local, _, cx| {
+                            |this, local, window, cx| {
                                 this.draft.engine = if local { "local" } else { "api" }.into();
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             },
                             cx,
                         ),
@@ -238,10 +250,9 @@ impl SettingsWindow {
                         i18n::t("Str_Tip_DoubleCtrlC"),
                         Switch::new("cfg-double-c")
                             .checked(self.draft.double_ctrl_c_enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                 this.draft.double_ctrl_c_enabled = *checked;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -305,7 +316,7 @@ impl SettingsWindow {
                                                     pal.text_secondary
                                                 })
                                                 .child(i18n::lang_display_name(lang))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     if let Some(pos) = this
                                                         .draft
                                                         .quick_languages
@@ -314,15 +325,13 @@ impl SettingsWindow {
                                                     {
                                                         if this.draft.quick_languages.len() > 1 {
                                                             this.draft.quick_languages.remove(pos);
-                                                            this.dirty = true;
-                                                            cx.notify();
+                                                            this.commit_auto_save(Some(window), cx);
                                                         }
                                                     } else {
                                                         this.draft
                                                             .quick_languages
                                                             .push(lang.into());
-                                                        this.dirty = true;
-                                                        cx.notify();
+                                                        this.commit_auto_save(Some(window), cx);
                                                     }
                                                 }))
                                         },
@@ -332,13 +341,12 @@ impl SettingsWindow {
                                 div().flex().justify_end().child(compact_outline_btn(
                                     "cfg-qlang-reset",
                                     "恢复默认",
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(|this, _, window, cx| {
                                         this.draft.quick_languages =
                                             i18n::default_quick_languages_for_ui(
                                                 &this.draft.ui_language,
                                             );
-                                        this.dirty = true;
-                                        cx.notify();
+                                        this.commit_auto_save(Some(window), cx);
                                     }),
                                 )),
                             )
@@ -358,10 +366,9 @@ impl SettingsWindow {
                         "自动拼接 PDF/文档断行与英文连字符，保留自然空行段落",
                         Switch::new("cfg-join")
                             .checked(self.draft.smart_join_lines)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.smart_join_lines = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -372,10 +379,9 @@ impl SettingsWindow {
                         "划选英文单词时自动输出音标、词性与例句",
                         Switch::new("cfg-dict")
                             .checked(self.draft.word_dict_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.word_dict_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -386,10 +392,9 @@ impl SettingsWindow {
                         "在本地保存最近的翻译记录，便于随时回查",
                         Switch::new("cfg-hist")
                             .checked(self.draft.history_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.history_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -417,10 +422,9 @@ impl SettingsWindow {
                         "登录 Windows 时静默启动并驻留系统托盘",
                         Switch::new("cfg-autostart")
                             .checked(self.draft.auto_start)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.auto_start = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -431,10 +435,9 @@ impl SettingsWindow {
                         "手动打开应用时显示设置窗口；关闭后将直接静默驻留托盘",
                         Switch::new("cfg-startup-win")
                             .checked(self.draft.show_settings_on_startup)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.show_settings_on_startup = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -445,10 +448,9 @@ impl SettingsWindow {
                         i18n::t("Str_Tip_IdleMemTrim"),
                         Switch::new("cfg-idle-trim")
                             .checked(self.draft.idle_memory_trim_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.idle_memory_trim_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -478,10 +480,9 @@ impl SettingsWindow {
                         "全屏游戏运行在前台时自动暂停翻译热键",
                         Switch::new("cfg-dnd-game")
                             .checked(self.draft.dnd_fullscreen_game)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.dnd_fullscreen_game = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -492,24 +493,104 @@ impl SettingsWindow {
                         i18n::t("Str_Tip_DndVideo"),
                         Switch::new("cfg-dnd-video")
                             .checked(self.draft.dnd_fullscreen_video)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.dnd_fullscreen_video = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
                     ))
+                    .when(
+                        self.draft.dnd_fullscreen_game
+                            || self.draft.dnd_fullscreen_video
+                            || !self.draft.dnd_fullscreen_whitelist.is_empty(),
+                        |el| {
+                            let wl_items = self.draft.dnd_fullscreen_whitelist.clone();
+                            el.child(self.render_stacked_row(
+                                "dnd-fs-whitelist",
+                                i18n::t("Str_P4FullscreenWhitelistTitle"),
+                                i18n::t("Str_Tip_FullscreenWhitelist"),
+                                if wl_items.is_empty() {
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.text_muted)
+                                        .child(i18n::t("Str_P4FullscreenWhitelistEmpty"))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(wl_items.into_iter().enumerate().map(
+                                            |(idx, proc_name)| {
+                                                let remove_name = proc_name.clone();
+                                                let hover_bg: Hsla = rgba(0xEF444422).into();
+                                                let hover_fg: Hsla = rgb(0xDC2626).into();
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .pl_2p5()
+                                                    .pr_1p5()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(pal.success.opacity(0.12))
+                                                    .border_1()
+                                                    .border_color(pal.success.opacity(0.38))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.success)
+                                                            .child(proc_name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("dnd-fs-wl-rm", idx))
+                                                            .cursor_pointer()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .text_color(pal.text_secondary)
+                                                            .hover(move |s| {
+                                                                s.bg(hover_bg).text_color(hover_fg)
+                                                            })
+                                                            .child("×")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.draft
+                                                                        .dnd_fullscreen_whitelist
+                                                                        .retain(|x| {
+                                                                            x != &remove_name
+                                                                        });
+                                                                    this.commit_auto_save(
+                                                                        Some(window),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                            },
+                                        ))
+                                        .into_any_element()
+                                },
+                                pal,
+                            ))
+                        },
+                    )
                     .child(self.render_row(
                         "dnd-bl",
                         "启用应用黑名单",
                         "黑名单中的进程处于前台时自动忽略翻译热键",
                         Switch::new("cfg-dnd-bl")
                             .checked(self.draft.dnd_blacklist_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.dnd_blacklist_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -547,7 +628,7 @@ impl SettingsWindow {
                                                     .spawn(async { dnd::get_running_apps() })
                                                     .await;
                                                 let _ = this.update(cx, |view, cx| {
-                                                    view.running_apps = apps;
+                                                    view.set_running_apps(apps);
                                                     view.status_hint = Some(SharedString::from(
                                                         i18n::t("Str_MsgAppsRefreshed"),
                                                     ));
@@ -573,58 +654,426 @@ impl SettingsWindow {
                                     .map(dnd::normalize_process_name)
                                     .filter(|s| !s.is_empty())
                                     .collect();
+                                let cur_fs_wl = self.draft.dnd_fullscreen_whitelist.clone();
+                                let recent_fs_blocked = dnd::recent_fullscreen_blocked_set();
+                                let view_id = cx.entity_id();
+                                let list_h = ((self.running_apps.len() as f32) * 38.0 + 10.0)
+                                    .min(200.0);
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .children(self.running_apps.iter().enumerate().map(
-                                        |(i, (proc_name, _title))| {
-                                            let in_bl = cur_bl.iter().any(|x| x == proc_name);
-                                            let pname = proc_name.clone();
-                                            div()
-                                                .id(("dnd-app-pill", i))
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(pal.pill_radius)
-                                                .text_xs()
-                                                .bg(if in_bl { pal.accent } else { pal.pill_bg })
-                                                .text_color(if in_bl {
-                                                    pal.accent_fg
-                                                } else {
-                                                    pal.text_secondary
-                                                })
-                                                .child(proc_name.clone())
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        let mut list: Vec<String> = this
-                                                            .blacklist_input
-                                                            .read(cx)
-                                                            .value()
-                                                            .split([',', '，', ';', '\n'])
-                                                            .map(dnd::normalize_process_name)
-                                                            .filter(|s| !s.is_empty())
-                                                            .collect();
-                                                        if let Some(pos) =
-                                                            list.iter().position(|x| x == &pname)
-                                                        {
-                                                            list.remove(pos);
-                                                        } else {
-                                                            list.push(pname.clone());
-                                                        }
-                                                        let joined = list.join(", ");
-                                                        this.draft.dnd_blacklist_processes = list;
-                                                        this.suppress_input_dirty = true;
-                                                        this.blacklist_input.update(cx, |s, cx| {
-                                                            s.set_value(joined, window, cx);
-                                                        });
-                                                        this.suppress_input_dirty = false;
-                                                        this.dirty = true;
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                        },
-                                    ))
+                                    .relative()
+                                    .w_full()
+                                    .h(px(list_h))
+                                    .max_h(px(200.0))
+                                    .overflow_hidden()
+                                    .rounded(pal.card_radius)
+                                    .bg(pal.window_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    .vertical_scrollbar(self.running_apps_scroll.handle())
+                                    .child(
+                                        div()
+                                            .id("dnd-running-apps-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(self.running_apps_scroll.handle())
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_h_full()
+                                                    .p_1()
+                                                    .pr_2p5()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .on_scroll(
+                                                        self.running_apps_scroll
+                                                            .wheel_listener(view_id),
+                                                    )
+                                                    .children(
+                                                        self.running_apps.iter().enumerate().map(
+                                                            |(i, app)| {
+                                                                let in_bl = cur_bl
+                                                                    .iter()
+                                                                    .any(|x| x == &app.process_name);
+                                                                let in_fs_wl = cur_fs_wl
+                                                                    .iter()
+                                                                    .any(|x| x == &app.process_name);
+                                                                let was_fs_blocked = recent_fs_blocked
+                                                                    .contains(&app.process_name);
+                                                                let show_fs_controls =
+                                                                    in_fs_wl || was_fs_blocked;
+                                                                let pname = app.process_name.clone();
+                                                                let pname_fs =
+                                                                    app.process_name.clone();
+                                                                let show_proc_sub = !app
+                                                                    .display_name
+                                                                    .eq_ignore_ascii_case(
+                                                                        &app.process_name,
+                                                                    );
+                                                                let icon_opt = self
+                                                                    .running_app_icons
+                                                                    .get(&app.process_name)
+                                                                    .cloned();
+                                                                let fallback_ch: String = app
+                                                                    .display_name
+                                                                    .chars()
+                                                                    .next()
+                                                                    .unwrap_or('A')
+                                                                    .to_uppercase()
+                                                                    .collect();
+                                                                let hover_bg = if in_bl {
+                                                                    pal.success.opacity(0.14)
+                                                                } else {
+                                                                    pal.accent_soft
+                                                                };
+                                                                let row_bg = if in_bl {
+                                                                    pal.success.opacity(0.08)
+                                                                } else {
+                                                                    gpui::transparent_black()
+                                                                };
+                                                                let accent_border = pal.accent;
+                                                                let group_name: SharedString =
+                                                                    format!("dnd-app-row-{i}").into();
+
+                                                                let icon_el: AnyElement =
+                                                                    if let Some(render_img) = icon_opt
+                                                                    {
+                                                                        img(render_img)
+                                                                            .w(px(22.0))
+                                                                            .h(px(22.0))
+                                                                            .flex_shrink_0()
+                                                                            .into_any_element()
+                                                                    } else {
+                                                                        div()
+                                                                            .w(px(22.0))
+                                                                            .h(px(22.0))
+                                                                            .flex_shrink_0()
+                                                                            .rounded(px(5.0))
+                                                                            .bg(pal.pill_bg)
+                                                                            .border_1()
+                                                                            .border_color(pal.divider)
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                pal.text_secondary,
+                                                                            )
+                                                                            .child(fallback_ch)
+                                                                            .into_any_element()
+                                                                    };
+
+                                                                let checkbox_el: AnyElement = if in_bl {
+                                                                    div()
+                                                                        .w(px(18.0))
+                                                                        .h(px(18.0))
+                                                                        .flex_shrink_0()
+                                                                        .rounded(px(5.0))
+                                                                        .bg(pal.accent)
+                                                                        .border_1()
+                                                                        .border_color(pal.accent)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(pal.accent_fg)
+                                                                        .child("✓")
+                                                                        .into_any_element()
+                                                                } else {
+                                                                    div()
+                                                                        .w(px(18.0))
+                                                                        .h(px(18.0))
+                                                                        .flex_shrink_0()
+                                                                        .rounded(px(5.0))
+                                                                        .bg(gpui::transparent_black())
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            pal.text_muted
+                                                                                .opacity(0.65),
+                                                                        )
+                                                                        .group_hover(
+                                                                            group_name.clone(),
+                                                                            move |s| {
+                                                                                s.border_color(
+                                                                                    accent_border,
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .into_any_element()
+                                                                };
+
+                                                                div()
+                                                                    .id(("dnd-app-row", i))
+                                                                    .group(group_name)
+                                                                    .cursor_pointer()
+                                                                    .w_full()
+                                                                    .h(px(36.0))
+                                                                    .px_2()
+                                                                    .rounded(px(7.0))
+                                                                    .bg(row_bg)
+                                                                    .hover(move |s| s.bg(hover_bg))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap_2()
+                                                                            .child(icon_el)
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .flex()
+                                                                                    .items_baseline()
+                                                                                    .gap_1p5()
+                                                                                    .overflow_hidden()
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .min_w_0()
+                                                                                            .truncate()
+                                                                                            .text_sm()
+                                                                                            .font_weight(
+                                                                                                FontWeight::MEDIUM,
+                                                                                            )
+                                                                                            .text_color(
+                                                                                                pal.text_primary,
+                                                                                            )
+                                                                                            .child(
+                                                                                                app.display_name
+                                                                                                    .clone(),
+                                                                                            ),
+                                                                                    )
+                                                                                    .when(
+                                                                                        show_proc_sub,
+                                                                                        |el| {
+                                                                                            el.child(
+                                                                                                div()
+                                                                                                    .flex_shrink_0()
+                                                                                                    .text_xs()
+                                                                                                    .text_color(
+                                                                                                        pal.text_muted,
+                                                                                                    )
+                                                                                                    .child(
+                                                                                                        app.process_name
+                                                                                                            .clone(),
+                                                                                                    ),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                    .when(
+                                                                                        show_fs_controls,
+                                                                                        |el| {
+                                                                                            let (bg, border, fg, label): (
+                                                                                                Hsla,
+                                                                                                Hsla,
+                                                                                                Hsla,
+                                                                                                String,
+                                                                                            ) = if in_fs_wl
+                                                                                            {
+                                                                                                (
+                                                                                                    pal.success.opacity(0.14),
+                                                                                                    pal.success.opacity(0.42),
+                                                                                                    pal.success,
+                                                                                                    i18n::t("Str_P4BadgeFullscreenAllowed"),
+                                                                                                )
+                                                                                            } else {
+                                                                                                let amber: Hsla = rgb(0xD97706).into();
+                                                                                                (
+                                                                                                    amber.opacity(0.14),
+                                                                                                    amber.opacity(0.42),
+                                                                                                    amber,
+                                                                                                    i18n::t("Str_P4BadgeFullscreenBlocked"),
+                                                                                                )
+                                                                                            };
+                                                                                            el.child(
+                                                                                                div()
+                                                                                                    .flex_shrink_0()
+                                                                                                    .px_1p5()
+                                                                                                    .py_0p5()
+                                                                                                    .rounded_full()
+                                                                                                    .bg(bg)
+                                                                                                    .border_1()
+                                                                                                    .border_color(border)
+                                                                                                    .text_xs()
+                                                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                                                    .text_color(fg)
+                                                                                                    .child(label),
+                                                                                            )
+                                                                                        },
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap_2()
+                                                                            .when(
+                                                                                show_fs_controls,
+                                                                                |el| {
+                                                                                    let btn_bg = pal.pill_bg;
+                                                                                    let hover_bg = pal.accent_soft;
+                                                                                    let hover_fg = pal.accent;
+                                                                                    let btn_label = if in_fs_wl {
+                                                                                        i18n::t("Str_P4BtnRevokeFullscreen")
+                                                                                    } else {
+                                                                                        i18n::t("Str_P4BtnAllowFullscreen")
+                                                                                    };
+                                                                                    el.child(
+                                                                                        div()
+                                                                                            .id(("dnd-app-fs-btn", i))
+                                                                                            .cursor_pointer()
+                                                                                            .px_2()
+                                                                                            .py_0p5()
+                                                                                            .rounded(pal.pill_radius.min(px(6.0)))
+                                                                                            .bg(btn_bg)
+                                                                                            .border_1()
+                                                                                            .border_color(pal.border)
+                                                                                            .text_xs()
+                                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                                            .text_color(pal.text_secondary)
+                                                                                            .hover(move |s| {
+                                                                                                s.bg(hover_bg)
+                                                                                                    .text_color(hover_fg)
+                                                                                            })
+                                                                                            .on_mouse_down(
+                                                                                                MouseButton::Left,
+                                                                                                |_, _, cx| cx.stop_propagation(),
+                                                                                            )
+                                                                                            .on_click(cx.listener(
+                                                                                                move |this, _, window, cx| {
+                                                                                                    cx.stop_propagation();
+                                                                                                    if let Some(pos) = this
+                                                                                                        .draft
+                                                                                                        .dnd_fullscreen_whitelist
+                                                                                                        .iter()
+                                                                                                        .position(|x| x == &pname_fs)
+                                                                                                    {
+                                                                                                        this.draft
+                                                                                                            .dnd_fullscreen_whitelist
+                                                                                                            .remove(pos);
+                                                                                                    } else {
+                                                                                                        this.draft
+                                                                                                            .dnd_fullscreen_whitelist
+                                                                                                            .push(pname_fs.clone());
+                                                                                                    }
+                                                                                                    this.commit_auto_save(
+                                                                                                        Some(window),
+                                                                                                        cx,
+                                                                                                    );
+                                                                                                },
+                                                                                            ))
+                                                                                            .child(btn_label),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .when(in_bl, |el| {
+                                                                                el.child(
+                                                                                    div()
+                                                                                        .px_1p5()
+                                                                                        .py_0p5()
+                                                                                        .rounded(
+                                                                                            pal.pill_radius,
+                                                                                        )
+                                                                                        .bg(pal
+                                                                                            .success
+                                                                                            .opacity(
+                                                                                                0.16,
+                                                                                            ))
+                                                                                        .border_1()
+                                                                                        .border_color(
+                                                                                            pal.success
+                                                                                                .opacity(
+                                                                                                    0.45,
+                                                                                                ),
+                                                                                        )
+                                                                                        .text_xs()
+                                                                                        .font_weight(
+                                                                                            FontWeight::SEMIBOLD,
+                                                                                        )
+                                                                                        .text_color(
+                                                                                            pal.success,
+                                                                                        )
+                                                                                        .child(
+                                                                                            "已屏蔽",
+                                                                                        ),
+                                                                                )
+                                                                            })
+                                                                            .child(checkbox_el),
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            let mut list: Vec<
+                                                                                String,
+                                                                            > = this
+                                                                                .blacklist_input
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .split([
+                                                                                    ',', '，', ';',
+                                                                                    '\n',
+                                                                                ])
+                                                                                .map(
+                                                                                    dnd::normalize_process_name,
+                                                                                )
+                                                                                .filter(|s| {
+                                                                                    !s.is_empty()
+                                                                                })
+                                                                                .collect();
+                                                                            if let Some(pos) = list
+                                                                                .iter()
+                                                                                .position(|x| {
+                                                                                    x == &pname
+                                                                                })
+                                                                            {
+                                                                                list.remove(pos);
+                                                                            } else {
+                                                                                list.push(
+                                                                                    pname.clone(),
+                                                                                );
+                                                                            }
+                                                                            let joined =
+                                                                                list.join(", ");
+                                                                            this.draft
+                                                                                .dnd_blacklist_processes =
+                                                                                list;
+                                                                            this.suppress_input_dirty =
+                                                                                true;
+                                                                            this.blacklist_input
+                                                                                .update(
+                                                                                    cx,
+                                                                                    |s, cx| {
+                                                                                        s.set_value(
+                                                                                            joined,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            this.suppress_input_dirty =
+                                                                                false;
+                                                                            this.commit_auto_save(
+                                                                                Some(window),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            },
+                                                        ),
+                                                    ),
+                                            ),
+                                    )
                                     .into_any_element()
                             }),
                     )

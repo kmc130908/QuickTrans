@@ -494,7 +494,7 @@ pub fn default_components() -> Vec<ComponentItem> {
             sha256: "68DDC5EAB3F5EBBE9787D7E1C040FC4773FF40EB5908C04EADCA51BAC14F6F33".into(),
             target: "ocr-engine".into(),
             archive_kind: "zip".into(),
-            check_file: "QuickTrans.OcrWorker.exe".into(),
+            check_file: "onnxruntime.dll".into(),
             ..Default::default()
         },
         ComponentItem {

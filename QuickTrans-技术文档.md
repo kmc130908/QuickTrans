@@ -1,22 +1,22 @@
-# QuickTrans 技术文档（v3.0.0 Rust + GPUI 原生架构）
+# QuickTrans 技术文档（v3.1.0 Rust + GPUI 原生架构）
 
-> 最后更新：2026-12-13 ｜ 适用版本：3.0.0 ｜ 作者：kmc130908
-> 源码：`D:\QuickTrans-Dev\rust-gpui`（离线 OCR 工作进程：`D:\QuickTrans-Dev\src-ocr`） ｜ 安装目录：`D:\QuickTrans` ｜ 公开仓库：https://github.com/kmc130908/QuickTrans
-> 历史变更见 `CHANGELOG.md`；用户说明见 `README.md`。v3.0.0 由原 v2.6.2（C# / .NET 8 / WPF）完整重写为 **Rust + GPUI** 原生单文件程序，100% 兼容旧版 `config.json`、`history.json`、`ocr_history.json` 与已下载模型目录。
+> 最后更新：2026-12-15 ｜ 适用版本：3.1.0 ｜ 作者：kmc130908
+> 源码：`D:\QuickTrans-Dev\rust-gpui` ｜ 安装目录：`D:\QuickTrans` ｜ 公开仓库：https://github.com/kmc130908/QuickTrans
+> 历史变更见 `CHANGELOG.md`；用户说明见 `README.md`。v3.1.0 在 v3.0.0 Rust + GPUI 原生架构基础上，以纯 Rust `ort` 内置离线 OCR 工作进程彻底移除 `.NET 8` 依赖，并新增冻结桌面截屏与 3 秒延时截图翻译、多浮窗与去重高亮、几何遮挡失焦关闭、微信 `Esc` 防穿透、全屏永久放行白名单联动、隐藏原文框纯译文模式、润色/解释可开关与模型能力识别，以及设置页即时自动保存胶囊与一键撤销。
 
 ---
 
 ## 0. 架构速览与核心特性
 
-- **技术栈**：Rust 2024 + `gpui-kit` 0.13（Direct3D 11 / DirectComposition 硬件加速）+ `tokio` + `reqwest` (`rustls-tls`) + `windows` 0.61 Win32/WinRT/COM 原生绑定 + `tray-icon`。
-- **零运行时单文件部署**：`cargo build --release` 产出单个原生 `QuickTrans.exe`（约 26 MB，`opt-level = "s"` + `lto = "thin"` + `strip = "symbols"`），彻底移除 `.NET 8 桌面运行时` 依赖；版本号统一取自 `Cargo.toml`（`3.0.0`，纯数字 SemVer，兼容旧版 C# `Version.TryParse` 无缝在线升级）。
+- **技术栈**：Rust 2024 + `gpui-kit` 0.13（Direct3D 11 / DirectComposition 硬件加速）+ `ort` 2.0（动态加载 `onnxruntime.dll` 离线 PP-OCR）+ `tokio` + `reqwest` (`rustls-tls`) + `windows` 0.61 Win32/WinRT/COM 原生绑定 + `tray-icon`。
+- **零 .NET 运行时部署**：`cargo build --release` 产出原生 `QuickTrans.exe`（`opt-level = "s"` + `lto = "thin"` + `strip = "symbols"`），离线 OCR 由 `QuickTrans.exe --ocr-worker` 子进程动态加载 `onnxruntime.dll` 完成，彻底摆脱 `.NET 8` 依赖；版本号统一取自 `Cargo.toml`（`3.1.0`，纯数字 SemVer，兼容旧版 C# `Version.TryParse` 无缝在线升级）。
 - **单进程多窗口 + 闲置内存回收**：主进程按需创建/销毁 GPUI 窗口（翻译浮窗、设置中心、历史记录、组件下载中心、首次引导、GPUI 自绘托盘菜单），所有窗口关闭后按配置延迟（默认 60 秒，支持立即/10s/30s/1m/5m）自动执行 `SetProcessWorkingSetSizeEx` 回收工作集内存，待机工作集可回落至 1 MB 以下。
 - **本地推理与多模态调度**：
   - 内置 `llama-server` 生命周期管理（绑定 Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 防孤儿进程），支持 Vulkan GPU 自动加速（NVIDIA / AMD / Intel）与 CPU 兜底；`probe_gpu()` 带 4 秒超时与设备行解析（型号 + 可用显存）。
-  - 三目录隔离：`text-models\`（9 款推荐纯文本模型）、`vision-models\`（11 款 `.gguf + mmproj` 视觉一体模型）、`ocr-models\`（9 款纯 CPU 离线 PP-OCRv5/v6 模型，由 `QuickTrans.OcrWorker.exe` 托管）。
+  - 三目录隔离：`text-models\`（9 款推荐纯文本模型）、`vision-models\`（11 款 `.gguf + mmproj` 视觉一体模型）、`ocr-models\`（9 款纯 CPU 离线 PP-OCRv5/v6 模型，由内置 `QuickTrans.exe --ocr-worker` + `ort` 托管）。
   - 支持「纯文本 + OCR」与「视觉一体」双工作模式切换、模型秒切（延迟按需加载）与两种模式各自独立的卸载策略（常驻 / 关浮窗即卸载 / 闲置定时卸载）及翻译忙租约保护。
 - **GPUI 自绘托盘菜单**：移除 Win32 `TrackPopupMenuEx` / `muda`，右键托盘时弹出无边框透明 GPUI 窗口（剥离 `WS_CAPTION`/`WS_THICKFRAME` + `WS_POPUP` + `WS_EX_TOOLWINDOW` + `DWMNCRP_DISABLED`），自动检测鼠标所在屏幕工作区与 DPI 避让任务栏与边缘，跟随当前皮肤（Win11 Fluent / Shadcn 现代 / 柔雾胶囊）、深浅主题与浮窗透明度，失焦 / `Esc` / 点击即销毁。
-- **交互与动效引擎**：内置 Chromium 风格 `SmoothScroll` 物理阻尼惯性滚动与高刷 VSync 同步；翻译浮窗支持智能置顶让位（辅助窗在前台或打开保护期内临时让出 `HWND_TOPMOST` 与 `WS_EX_NOACTIVATE`，关闭后自动恢复）、`WS_EX_NOACTIVATE` + IME 分离不抢焦点、真透明分层不透明度。
+- **交互与动效引擎**：内置 Chromium 风格 `SmoothScroll` 物理阻尼惯性滚动与高刷 VSync 同步；翻译浮窗支持多浮窗（`pin_to_multi` / `auto_multi`）与去重高亮、隐藏原文框纯译文模式、润色/解释可开关与模型能力自动识别、几何遮挡失焦关闭、微信 `Esc` 防穿透、智能置顶让位、`WS_EX_NOACTIVATE` + IME 分离不抢焦点、真透明分层不透明度；截屏框选支持冻结桌面画面与 3 秒延时截图翻译；设置页采用即时自动保存胶囊反馈与一键撤销本次会话修改。
 - **安全与隐私**：API Key（顶层 `api_key` 及 `api_profiles` 内全部密钥）在写入 `config.json` 时使用 Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`）加密为 `dpapi:<base64>`；读取时自动解密到内存，向下兼容旧版明文并在下次保存时自动升级；换机或重装解密失败时仅置空对应密钥并记日志，不崩溃、不重置其余配置。
 - **语音朗读与历史管理**：同时枚举 WinRT OneCore 与 SAPI5 COM（`ISpObjectTokenCategory::EnumTokens`）+ 注册表兜底，完整识别 `NaturalVoiceSAPIAdapter` 桥接的 Win11 离线自然语音；支持「仅显示自然语音」过滤（无自然语音时自动回退）、去噪短名 + 原始全名 tooltip、实时刷新列表、中英混排 SSML；翻译历史与 OCR 历史共享可配置保留上限（50 / 100 / 200 / 500 / 1000 条），调低保存时自动裁切。
 
@@ -40,7 +40,8 @@
 | `engine/translator.rs` | 2042 | Prompt 模板（含 Sakura/PLaMo/词典/润色/解释）、本地与视觉多模态 SSE 流式翻译、`<think>` 过滤、重复熔断、OpenAI/百度/有道/谷歌接口 |
 | `engine/gguf.rs` | 1064 | 高速 GGUF 头部解析、`text-models\`/`vision-models\` 扫描、`mmproj` 自动配对与常见模型目录自动发现 |
 | `engine/llama.rs` | 901 | `llama-server` 进程池与 Job Object 托管、Vulkan/CUDA/ROCm/CPU 探测与 VRAM 行解析、忙租约与闲置卸载 |
-| `engine/ocr_worker.rs` | 552 | 纯 CPU `QuickTrans.OcrWorker.exe` 命名管道客户端、`ocr-models\` 扫描与闲置自动退出 |
+| `engine/ocr_runtime.rs` | — | 纯 Rust `ort` 动态加载 `onnxruntime.dll` 实现 PP-OCRv5/v6（Det/Cls/Rec）本地推理与 `--ocr-worker` 入口 |
+| `engine/ocr_worker.rs` | — | 离线 OCR 命名管道客户端（拉起 `QuickTrans.exe --ocr-worker`）、`ocr-models\` 扫描与闲置自动退出 |
 | `engine/ocr.rs` | 321 | WinRT 系统 OCR + 离线 PP-OCR 策略调度（`system`/`smart`/`offline`）、大图降采样与行文本清洗 |
 | `platform/speech.rs` | 907 | WinRT OneCore + SAPI5 COM 动态语音枚举与播放、自然语音识别/短名格式化、中英混排 SSML 与 8 秒起播超时 |
 | `platform/toast.rs` | 484 | 原生 Win32 分层胶囊 Toast（鼠标穿透、零常驻、同类型刷新、最多 2 条垂直堆叠） |
@@ -82,4 +83,4 @@ cargo build --release
 & "C:\Users\20330\AppData\Local\Programs\Inno Setup 6\ISCC.exe" "D:\QuickTrans-Dev\installer-vulkan-lite.iss"
 ```
 
-发版顺序：升 `rust-gpui/Cargo.toml` 与 `installer-vulkan-lite.iss` 版本号 → `cargo test` & `cargo build --release` → 打包 `QuickTrans-v<ver>-win64.zip` + 安装包 → 推源码 → `gh release create v<ver> -R kmc130908/QuickTrans` 上传资产 → 更新 `version.json` 并推送 → purge jsDelivr 缓存。
+发版顺序：升 `rust-gpui/Cargo.toml` 与 `installer-vulkan-lite.iss` 版本号 → `cargo test` & `cargo build --release` → 打包 `QuickTrans-<ver>-win-x64.zip` + `QuickTrans-Setup-<ver>.exe` → 推源码 → `gh release create v<ver> -R kmc130908/QuickTrans` 上传资产 → 更新 `version.json` 并推送 → purge jsDelivr 缓存。

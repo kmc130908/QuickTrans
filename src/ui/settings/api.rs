@@ -278,7 +278,7 @@ impl SettingsWindow {
                                                             );
                                                         });
                                                         this.suppress_input_dirty = false;
-                                                        this.dirty = true;
+                                                        this.commit_auto_save(Some(window), cx);
                                                         this.show_capsule_toast(
                                                             i18n::format(
                                                                 "Str_MsgFilledPresetFmt",
@@ -414,7 +414,7 @@ impl SettingsWindow {
                                     .child(toolbar_primary_btn(
                                         "api-save-profile",
                                         "保存为接口配置",
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(|this, _, window, cx| {
                                             this.pull_inputs_into_draft(cx);
                                             let name = this
                                                 .api_profile_name
@@ -446,11 +446,9 @@ impl SettingsWindow {
                                             }
                                             this.draft.active_profile = name;
                                             this.draft.sync_active_profile_to_top_level();
-                                            this.dirty = true;
-                                            this.status_hint = Some(
-                                                "已更新接口配置列表，点击底部「保存」生效".into(),
-                                            );
-                                            cx.notify();
+                                            this.status_hint =
+                                                Some("已保存接口配置并立即生效".into());
+                                            this.commit_auto_save(Some(window), cx);
                                         }),
                                     )),
                             ),
@@ -489,8 +487,7 @@ impl SettingsWindow {
                                     this.draft.active_profile = name_use.clone();
                                     this.draft.sync_active_profile_to_top_level();
                                     this.sync_api_inputs(window, cx);
-                                    this.dirty = true;
-                                    cx.notify();
+                                    this.commit_auto_save(Some(window), cx);
                                 }),
                             )
                             .into_any_element();
@@ -514,8 +511,7 @@ impl SettingsWindow {
                                         this.draft.sync_active_profile_to_top_level();
                                         this.sync_api_inputs(window, cx);
                                     }
-                                    this.dirty = true;
-                                    cx.notify();
+                                    this.commit_auto_save(Some(window), cx);
                                 }))
                                 .into_any_element();
 

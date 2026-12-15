@@ -79,13 +79,14 @@ impl SettingsWindow {
                         this.rt.switch_model_instant(&m_name, is_vision);
                         if is_vision {
                             this.draft.selected_vision_model = m_name.clone();
-                            this.snapshot.selected_vision_model = m_name.clone();
                         } else {
                             this.draft.selected_model = m_name.clone();
-                            this.snapshot.selected_model = m_name.clone();
                         }
+                        this.draft.engine = "local".into();
+                        this.draft.local_work_mode =
+                            if is_vision { "vision" } else { "text_ocr" }.into();
                         this.status_hint = Some(SharedString::from(format!("已切换至 {m_name}")));
-                        cx.notify();
+                        this.mark_external_saved(cx);
                     }))
                     .into_any_element();
                 let hide_btn = Button::new(("model-hide", idx))
@@ -111,12 +112,11 @@ impl SettingsWindow {
                             this.draft.hidden_text_models.push(m_hide.clone());
                         }
                         this.rescan_models_keep_hidden();
-                        this.dirty = true;
                         this.status_hint = Some(SharedString::from(i18n::format(
                             "Str_MsgRemovedModelFmt",
                             &[&m_hide],
                         )));
-                        cx.notify();
+                        this.commit_auto_save(None, cx);
                     }))
                     .into_any_element();
 
@@ -143,20 +143,18 @@ impl SettingsWindow {
                     .flex_col()
                     .gap_1()
                     .child(self.render_row(
-                        "eng-workmode",
-                        "本地工作模式",
-                        "纯文本+OCR 显存占用更低更稳定；视觉一体由多模态模型直接识图直译",
+                        "eng-variant",
+                        i18n::t("Str_P1LblVariant"),
+                        i18n::t("Str_Tip_Variant"),
                         self.render_pill_group(
-                            "eng-workmode-pill",
-                            &[(false, "纯文本 + OCR"), (true, "视觉一体模型")],
-                            is_vision,
+                            "eng-variant-pill",
+                            &[(false, "Vulkan / GPU"), (true, "CPU")],
+                            is_cpu_variant,
                             pal,
-                            |this, vis, window, cx| {
-                                this.draft.local_work_mode =
-                                    if vis { "vision" } else { "text_ocr" }.into();
-                                this.sync_engine_mode_selects(window, cx);
-                                this.dirty = true;
-                                cx.notify();
+                            |this, cpu, window, cx| {
+                                this.draft.engine_variant =
+                                    if cpu { "cpu" } else { "vulkan" }.into();
+                                this.commit_auto_save(Some(window), cx);
                             },
                             cx,
                         ),
@@ -174,10 +172,9 @@ impl SettingsWindow {
                             .child(
                                 Switch::new("eng-use-gpu")
                                     .checked(self.draft.use_gpu)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    .on_click(cx.listener(|this, v: &bool, window, cx| {
                                         this.draft.use_gpu = *v;
-                                        this.dirty = true;
-                                        cx.notify();
+                                        this.commit_auto_save(Some(window), cx);
                                     })),
                             )
                             .child(compact_outline_btn(
@@ -224,19 +221,19 @@ impl SettingsWindow {
                         pal,
                     ))
                     .child(self.render_row(
-                        "eng-variant",
-                        i18n::t("Str_P1LblVariant"),
-                        i18n::t("Str_Tip_Variant"),
+                        "eng-workmode",
+                        "本地工作模式",
+                        "纯文本+OCR 显存占用更低更稳定；视觉一体由多模态模型直接识图直译",
                         self.render_pill_group(
-                            "eng-variant-pill",
-                            &[(false, "Vulkan / GPU"), (true, "CPU")],
-                            is_cpu_variant,
+                            "eng-workmode-pill",
+                            &[(false, "纯文本 + OCR"), (true, "视觉一体模型")],
+                            is_vision,
                             pal,
-                            |this, cpu, _, cx| {
-                                this.draft.engine_variant =
-                                    if cpu { "cpu" } else { "vulkan" }.into();
-                                this.dirty = true;
-                                cx.notify();
+                            |this, vis, window, cx| {
+                                this.draft.local_work_mode =
+                                    if vis { "vision" } else { "text_ocr" }.into();
+                                this.sync_engine_mode_selects(window, cx);
+                                this.commit_auto_save(Some(window), cx);
                             },
                             cx,
                         ),
@@ -248,10 +245,9 @@ impl SettingsWindow {
                         i18n::t("Str_Tip_Prewarm"),
                         Switch::new("eng-prewarm-sw")
                             .checked(self.draft.prewarm_model)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            .on_click(cx.listener(|this, v: &bool, window, cx| {
                                 this.draft.prewarm_model = *v;
-                                this.dirty = true;
-                                cx.notify();
+                                this.commit_auto_save(Some(window), cx);
                             }))
                             .into_any_element(),
                         pal,
@@ -275,22 +271,21 @@ impl SettingsWindow {
                             Self::render_select_box(&self.unload_seconds_select, 200.0, false),
                             pal,
                         ))
+                        .child(self.render_row(
+                            "eng-unload-toast",
+                            i18n::t("Str_P1UnloadToast"),
+                            i18n::t("Str_P1UnloadToastHint"),
+                            Switch::new("eng-unload-toast-sw")
+                                .checked(self.draft.model_unload_toast_enabled)
+                                .on_click(cx.listener(|this, v: &bool, window, cx| {
+                                    this.draft.model_unload_toast_enabled = *v;
+                                    this.commit_auto_save(Some(window), cx);
+                                }))
+                                .into_any_element(),
+                            pal,
+                        ))
                     })
-                    .child(self.render_row(
-                        "eng-unload-toast",
-                        i18n::t("Str_P1UnloadToast"),
-                        i18n::t("Str_P1UnloadToastHint"),
-                        Switch::new("eng-unload-toast-sw")
-                            .checked(self.draft.model_unload_toast_enabled)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                this.draft.model_unload_toast_enabled = *v;
-                                this.dirty = true;
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        pal,
-                    ))
-                    .when(self.draft.model_unload_toast_enabled, |el| {
+                    .when(is_after_minutes && self.draft.model_unload_toast_enabled, |el| {
                         el.child(self.render_row(
                             "eng-unload-toast-sec",
                             "卸载提示显示时长",
@@ -375,19 +370,19 @@ impl SettingsWindow {
                                                             }
                                                         }
                                                         if added > 0 {
-                                                            view.dirty = true;
                                                             view.rescan_models_keep_hidden();
                                                             view.status_hint =
                                                                 Some(SharedString::from(format!(
                                                                     "自动发现新增 {added} 个本地 GGUF 模型"
                                                                 )));
+                                                            view.commit_auto_save(None, cx);
                                                         } else {
                                                             view.status_hint = Some(
                                                                 "常见模型目录未发现新 GGUF 模型"
                                                                     .into(),
                                                             );
+                                                            cx.notify();
                                                         }
-                                                        cx.notify();
                                                     });
                                                 })
                                                 .detach();
@@ -398,15 +393,14 @@ impl SettingsWindow {
                                         row.child(toolbar_outline_btn(
                                             "eng-restore-hidden",
                                             format!("恢复隐藏({hidden_count})"),
-                                            cx.listener(move |this, _, _, cx| {
+                                            cx.listener(move |this, _, window, cx| {
                                                 if is_vision {
                                                     this.draft.hidden_vision_models.clear();
                                                 } else {
                                                     this.draft.hidden_text_models.clear();
                                                 }
                                                 this.rescan_models_keep_hidden();
-                                                this.dirty = true;
-                                                cx.notify();
+                                                this.commit_auto_save(Some(window), cx);
                                             }),
                                         ))
                                     })

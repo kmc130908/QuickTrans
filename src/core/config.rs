@@ -95,6 +95,7 @@ pub struct AppConfig {
     pub dnd_fullscreen_video: bool,
     pub dnd_blacklist_enabled: bool,
     pub dnd_blacklist_processes: Vec<String>,
+    pub dnd_fullscreen_whitelist: Vec<String>,
 
     // ---------- 引擎与模型 ----------
     pub engine: String,
@@ -157,6 +158,9 @@ pub struct AppConfig {
     pub popup_timed_close_seconds: i32,
     pub popup_opacity: f64,
     pub popup_isolate_process: bool,
+    pub popup_multi_mode: String,
+    pub popup_hide_source: bool,
+    pub popup_show_mode_tabs: bool,
 
     // ---------- 启动与引导 ----------
     pub component_hint_shown: bool,
@@ -204,6 +208,7 @@ impl Default for AppConfig {
             dnd_fullscreen_video: false,
             dnd_blacklist_enabled: true,
             dnd_blacklist_processes: Vec::new(),
+            dnd_fullscreen_whitelist: Vec::new(),
             engine: "local".into(),
             local_work_mode: "text_ocr".into(),
             selected_model: String::new(),
@@ -261,6 +266,9 @@ impl Default for AppConfig {
             popup_timed_close_seconds: 30,
             popup_opacity: 1.0,
             popup_isolate_process: true,
+            popup_multi_mode: "pin_to_multi".into(),
+            popup_hide_source: false,
+            popup_show_mode_tabs: false,
             component_hint_shown: false,
             show_settings_on_startup: true,
             welcome_shown: false,
@@ -472,6 +480,20 @@ impl AppConfig {
             self.popup_opacity
                 .clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX)
         };
+        self.popup_multi_mode = if self.popup_multi_mode.eq_ignore_ascii_case("auto_multi") {
+            "auto_multi".into()
+        } else {
+            "pin_to_multi".into()
+        };
+        // 全屏放行白名单归一化为小写无 .exe 进程名并去重，永不因开关切换或重启被清空
+        let mut norm_wl = Vec::with_capacity(self.dnd_fullscreen_whitelist.len());
+        for raw in &self.dnd_fullscreen_whitelist {
+            let p = crate::platform::dnd::normalize_process_name(raw);
+            if !p.is_empty() && !norm_wl.iter().any(|x| x == &p) {
+                norm_wl.push(p);
+            }
+        }
+        self.dnd_fullscreen_whitelist = norm_wl;
         if !self.auto_direction
             && (self.secondary_target_language.trim().is_empty()
                 || self.secondary_target_language == "英语")
@@ -1138,5 +1160,45 @@ mod tests {
         assert_eq!(recovered.api_profiles[0].base_url, "https://api.deepseek.com/v1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn popup_multi_mode_defaults_and_normalizes_compatibly() {
+        let mut legacy = parse_app_config_json(r#"{"Hotkey":"Ctrl+Q"}"#).unwrap();
+        legacy.normalize();
+        assert_eq!(legacy.popup_multi_mode, "pin_to_multi");
+
+        let mut auto = parse_app_config_json(r#"{"PopupMultiMode":"AUTO_MULTI"}"#).unwrap();
+        auto.normalize();
+        assert_eq!(auto.popup_multi_mode, "auto_multi");
+
+        let mut invalid = parse_app_config_json(r#"{"PopupMultiMode":"weird"}"#).unwrap();
+        invalid.normalize();
+        assert_eq!(invalid.popup_multi_mode, "pin_to_multi");
+    }
+
+    #[test]
+    fn wave7_config_fields_default_normalize_and_preserve_whitelist() {
+        let mut legacy = parse_app_config_json(r#"{"Hotkey":"Ctrl+Q"}"#).unwrap();
+        legacy.normalize();
+        assert!(legacy.dnd_fullscreen_whitelist.is_empty());
+        assert!(!legacy.popup_hide_source);
+        assert!(!legacy.popup_show_mode_tabs);
+
+        let mut cfg = parse_app_config_json(
+            r#"{
+                "DndFullscreenGame": false,
+                "DndFullscreenVideo": false,
+                "DndFullscreenWhitelist": ["  C:\\Games\\YuanShen.EXE ", "yuanshen", "Chrome.exe", "", "chrome"],
+                "PopupHideSource": true,
+                "PopupShowModeTabs": true
+            }"#,
+        )
+        .unwrap();
+        cfg.normalize();
+        // 关闭全屏开关后白名单依然完整保留、归一化且去重
+        assert_eq!(cfg.dnd_fullscreen_whitelist, vec!["yuanshen", "chrome"]);
+        assert!(cfg.popup_hide_source);
+        assert!(cfg.popup_show_mode_tabs);
     }
 }

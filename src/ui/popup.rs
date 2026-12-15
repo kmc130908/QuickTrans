@@ -173,6 +173,7 @@ fn popup_root_shell(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .size_full()
         .flex()
         .flex_col()
@@ -183,6 +184,27 @@ fn popup_root_shell(
         .border_color(pal.border)
         .rounded(pal.card_radius)
         .overflow_hidden()
+}
+
+/// 顶栏右上角模型来源胶囊（低饱和单行省略，绝不挤压左侧语种或右侧钉住/关闭按钮）
+fn popup_model_badge(id: &'static str, label: SharedString, pal: &Palette) -> AnyElement {
+    let tip_text = label.clone();
+    div()
+        .id(id)
+        .min_w_0()
+        .max_w(px(156.0))
+        .px_2()
+        .py_0p5()
+        .rounded(pal.pill_radius.min(px(8.0)))
+        .bg(pal.pill_bg.opacity(0.75))
+        .border_1()
+        .border_color(pal.divider)
+        .text_xs()
+        .text_color(pal.text_secondary)
+        .truncate()
+        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        .into_any_element()
 }
 
 fn popup_header_bar(
@@ -265,6 +287,7 @@ fn popup_source_card(
 #[allow(clippy::too_many_arguments)]
 fn popup_result_card(
     title: impl Into<SharedString>,
+    title_extra: Option<AnyElement>,
     actions: AnyElement,
     scroll_id: &'static str,
     max_h: Option<f32>,
@@ -292,17 +315,29 @@ fn popup_result_card(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .px_3()
                 .pt_2p5()
                 .pb_1()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.accent)
-                        .child(title.into()),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent)
+                                .child(title.into()),
+                        )
+                        .when_some(title_extra, |el, extra| el.child(extra)),
                 )
-                .child(actions),
+                .child(div().flex_shrink_0().child(actions)),
         )
         .child(
             div()
@@ -353,6 +388,11 @@ fn popup_footer_bar(bar_bg: Hsla, pal: &Palette, left: AnyElement, right: AnyEle
         .text_color(pal.text_muted)
         .child(left)
         .child(right)
+}
+
+/// 归一化原文文本用于多浮窗同文判重：去除首尾空白并合并连续空白为单个空格
+pub fn normalize_source_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Clone, Debug)]
@@ -408,6 +448,7 @@ pub struct TranslatePopup {
     supports_modes: bool,
     no_activate: bool,
     editing_source: bool,
+    temp_show_source: bool,
     source_before_edit: String,
     last_ocr_png: Option<Vec<u8>>,
     re_ocr_running: bool,
@@ -425,6 +466,8 @@ pub struct TranslatePopup {
     source_scroll: motion::SmoothScroll,
     result_scroll: motion::SmoothScroll,
     drawer_anim_gen: u64,
+    flash_highlight: bool,
+    flash_gen: u64,
     job_gen: u64,
     opened_at: Instant,
     lost_focus_since: Option<Instant>,
@@ -501,6 +544,7 @@ impl TranslatePopup {
             supports_modes,
             no_activate: !is_manual,
             editing_source: is_manual,
+            temp_show_source: is_manual,
             source_before_edit: initial_source.clone(),
             last_ocr_png,
             re_ocr_running: false,
@@ -526,6 +570,8 @@ impl TranslatePopup {
             source_scroll: motion::SmoothScroll::new(),
             result_scroll: motion::SmoothScroll::new(),
             drawer_anim_gen: 0,
+            flash_highlight: false,
+            flash_gen: 0,
             job_gen: 0,
             opened_at: Instant::now(),
             lost_focus_since: None,
@@ -562,8 +608,8 @@ impl TranslatePopup {
             });
         }
 
-        // 启动自动关闭与智能退让守卫（每 150ms 检查前台窗口 + 定时关闭，推理/朗读/悬停/辅助窗激活时自动暂停 §6.21）
-        this.start_auto_close_guard(cx);
+        // 启动自动关闭与智能退让守卫（每 150ms 检查前台窗口几何覆盖 + 定时关闭，推理/朗读/悬停/辅助窗激活时自动暂停 §6.21）
+        this.start_auto_close_guard(window, cx);
 
         if let Some(png) = vision_png {
             this.start_vision_job(png, cx);
@@ -574,8 +620,149 @@ impl TranslatePopup {
         this
     }
 
-    fn is_speaking(&self) -> bool {
+    pub fn popup_hwnd(&self) -> isize {
+        self.popup_hwnd
+    }
+
+    pub fn is_speaking(&self) -> bool {
         self.speaking_role.is_some()
+    }
+
+    /// 其他浮窗开始朗读时，立即清理本浮窗的朗读按钮高亮与状态（不中断新朗读）
+    pub fn stop_speaking_state(&mut self, cx: &mut Context<Self>) {
+        if self.speaking_role.is_some() {
+            self.speak_job_gen = self.speak_job_gen.wrapping_add(1);
+            self.speaking_role = None;
+            self.opened_at = Instant::now();
+            self.lost_focus_since = None;
+            self.lost_focus_ticks = 0;
+            cx.notify();
+        }
+    }
+
+    /// 同文判重命中时，触发约 500ms 边框高亮闪烁提示并重置计时
+    pub fn trigger_highlight_flash(&mut self, cx: &mut Context<Self>) {
+        self.flash_gen = self.flash_gen.wrapping_add(1);
+        let my_gen = self.flash_gen;
+        self.flash_highlight = true;
+        self.opened_at = Instant::now();
+        self.lost_focus_since = None;
+        self.lost_focus_ticks = 0;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(520))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.flash_gen == my_gen {
+                    view.flash_highlight = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 在「钉住后多开」模式下原地复用当前未钉住浮窗展示新内容，避免销毁重建闪烁
+    pub fn reload_launch(
+        &mut self,
+        launch: PopupLaunch,
+        placement: win_bridge::PopupPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_speaking() {
+            self.speak_job_gen = self.speak_job_gen.wrapping_add(1);
+            speech::stop();
+            self.speaking_role = None;
+        }
+
+        let cfg = self.rt.config_snapshot();
+        self.supports_modes = translator::supports_prompt_modes(&cfg);
+        self.quick_langs = cfg.quick_languages.clone();
+        self.quick_langs_draft = self.quick_langs.clone();
+        self.editing_quick_langs = false;
+        self.engine_label = SharedString::from(self.rt.engine_display_label(&cfg));
+        self.mode = "translate".into();
+        self.re_ocr_running = false;
+        self.flash_highlight = false;
+        self.pending_source_sync = None;
+        self.opened_at = Instant::now();
+        self.lost_focus_since = None;
+        self.lost_focus_ticks = 0;
+        self.source_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.result_scroll.set_offset(point(px(0.0), px(0.0)));
+
+        let (initial_source, source_hwnd, is_manual, vision_png, last_ocr_png, should_run_text) =
+            match launch {
+                PopupLaunch::TranslateText {
+                    source,
+                    source_hwnd,
+                    auto_translate,
+                    ocr_png,
+                } => (source, source_hwnd, false, None, ocr_png, auto_translate),
+                PopupLaunch::ManualInput => (String::new(), 0, true, None, None, false),
+                PopupLaunch::VisionImage {
+                    png_bytes,
+                    source_hwnd,
+                } => (
+                    "正在识别图片中的文字…".to_string(),
+                    source_hwnd,
+                    false,
+                    Some(png_bytes.clone()),
+                    Some(png_bytes),
+                    false,
+                ),
+            };
+
+        self.source_hwnd = source_hwnd;
+        self.last_ocr_png = last_ocr_png;
+        self.source_before_edit = initial_source.clone();
+        self.editing_source = is_manual;
+        self.temp_show_source = is_manual;
+        self.no_activate = !is_manual;
+        self.target_lang = if initial_source.trim().is_empty() || vision_png.is_some() {
+            cfg.target_language.clone()
+        } else {
+            translator::resolve_target(&initial_source, &cfg, None)
+        };
+        self.input_state.update(cx, |s, cx| {
+            s.set_value(initial_source.clone(), window, cx);
+        });
+        self.result_text = SharedString::from(if is_manual {
+            i18n::t("Str_PopupSubmitTip")
+        } else {
+            i18n::t("Str_PopupTranslating")
+        });
+        self.status_text = SharedString::from(if is_manual {
+            i18n::t("Str_TrayInput")
+        } else {
+            i18n::t("Str_PopupCloseTip")
+        });
+
+        if let Some(hwnd) = win_bridge::extract_hwnd(window) {
+            win_bridge::set_window_no_activate(hwnd, !is_manual);
+            win_bridge::apply_popup_window_rect(hwnd, placement, !is_manual);
+            window.bounds_changed(cx);
+            if is_manual {
+                if !win_bridge::bring_window_to_front(hwnd) {
+                    window.activate_window();
+                }
+                self.input_state.update(cx, |s, cx| s.focus(window, cx));
+            }
+            window.refresh();
+        }
+
+        if let Some(png) = vision_png {
+            self.start_vision_job(png, cx);
+        } else if should_run_text && !initial_source.trim().is_empty() {
+            self.start_text_job(None, cx);
+        } else {
+            // 切回手动输入时递增 job_gen 终止旧流式任务
+            self.job_gen = self.job_gen.wrapping_add(1);
+            self.streaming = false;
+            cx.notify();
+        }
     }
 
     fn begin_opening_aux_window(&mut self) {
@@ -586,7 +773,8 @@ impl TranslatePopup {
         self.lost_focus_ticks = 0;
     }
 
-    fn start_auto_close_guard(&self, cx: &mut Context<Self>) {
+    fn start_auto_close_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -599,17 +787,16 @@ impl TranslatePopup {
                         let fg = win_bridge::get_foreground_hwnd();
                         let any_aux_open = win_bridge::has_any_aux_window_open();
                         let in_grace = win_bridge::in_aux_opening_grace();
-                        let fg_is_aux =
-                            win_bridge::is_quicktrans_aux_foreground(fg, view.popup_hwnd);
+                        let fg_is_aux = win_bridge::is_quicktrans_aux_foreground(fg);
                         let aux_active = fg_is_aux || in_grace;
                         let yielded_now = win_bridge::is_popup_topmost_yielded();
                         let keep_yielded_for_popup_focus =
-                            yielded_now && any_aux_open && fg == view.popup_hwnd;
+                            yielded_now && any_aux_open && win_bridge::is_popup_window_hwnd(fg);
 
                         // 严格对齐老版 PopupWindow.CheckForeground 的「智能退让置顶」状态机：
                         // - 前台切换到本软件辅助窗或处于刚打开保护期：临时降级非置顶并放开 WS_EX_NOACTIVATE，暂停失焦自动关闭
-                        // - 降级期间点击浮窗自身且辅助窗仍开启：保持普通可激活态置前显示并暂停失焦自动关闭
-                        // - 切回外部软件或关掉所有自家辅助窗：自动恢复置顶，非编辑态同步恢复 WS_EX_NOACTIVATE
+                        // - 降级期间点击任意自家浮窗且辅助窗仍开启：保持普通可激活态置前显示并暂停失焦自动关闭
+                        // - 切回外部软件或关掉所有自家辅助窗：自动恢复本浮窗置顶，非编辑态同步恢复 WS_EX_NOACTIVATE
                         if view.popup_hwnd != 0 {
                             if aux_active {
                                 if fg_is_aux && in_grace {
@@ -635,8 +822,12 @@ impl TranslatePopup {
                                 if !any_aux_open {
                                     win_bridge::clear_aux_opening_grace();
                                 }
+                                win_bridge::clear_popup_topmost_yielded();
                                 let restore_no_act = !view.editing_source;
-                                win_bridge::restore_popup_topmost(restore_no_act);
+                                win_bridge::restore_popup_topmost_hwnd(
+                                    windows::Win32::Foundation::HWND(view.popup_hwnd as *mut _),
+                                    restore_no_act,
+                                );
                                 view.topmost_yielded = false;
                                 view.no_activate = restore_no_act;
                             }
@@ -663,7 +854,7 @@ impl TranslatePopup {
                             return true;
                         }
 
-                        // 2. 切走前台窗口自动关闭（解决浮窗长期压在其他窗口上的问题）
+                        // 2. 失焦几何完全覆盖（≥95%）才自动关闭（在原软件内操作或分屏/副屏/未完全遮挡时保持开启）
                         if !cfg.popup_auto_close {
                             view.lost_focus_since = None;
                             view.lost_focus_ticks = 0;
@@ -685,11 +876,19 @@ impl TranslatePopup {
 
                         let is_own_or_source = fg == 0
                             || fg == view.popup_hwnd
+                            || win_bridge::is_popup_window_hwnd(fg)
                             || aux_active
                             || win_bridge::is_same_window_family(fg, view.source_hwnd)
                             || win_bridge::is_same_window_family(fg, view.popup_hwnd);
 
                         if is_own_or_source {
+                            view.lost_focus_since = None;
+                            view.lost_focus_ticks = 0;
+                            return false;
+                        }
+
+                        // 仅当其他外部应用窗口完全覆盖浮窗（可见区域交集 ≥ 95%）时，才启动失焦防抖与倒计时
+                        if !win_bridge::is_popup_covered_by_window(view.popup_hwnd, fg, 0.95) {
                             view.lost_focus_since = None;
                             view.lost_focus_ticks = 0;
                             return false;
@@ -710,10 +909,13 @@ impl TranslatePopup {
 
                 if should_close {
                     let _ = this.update(cx, |view, _| {
-                        let _ = view
-                            .rt
-                            .native_tx
-                            .try_send(win_bridge::NativeEvent::EscapePressed);
+                        if view.is_speaking() {
+                            speech::stop();
+                            view.speaking_role = None;
+                        }
+                    });
+                    let _ = cx.update_window(win_handle, |_, window, _| {
+                        window.remove_window();
                     });
                     return;
                 }
@@ -767,6 +969,16 @@ impl TranslatePopup {
     fn submit_source_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_source = false;
         self.set_no_activate(true, window, cx);
+        let norm = normalize_source_text(self.input_state.read(cx).value().as_ref());
+        if self.popup_hwnd != 0 {
+            let _ = self
+                .rt
+                .native_tx
+                .try_send(NativeEvent::PopupSourceChanged {
+                    hwnd: self.popup_hwnd,
+                    normalized_source: norm,
+                });
+        }
         self.start_text_job(None, cx);
     }
 
@@ -805,8 +1017,18 @@ impl TranslatePopup {
                     view.re_ocr_running = false;
                     match res {
                         Ok(txt) if !txt.trim().is_empty() => {
+                            let norm = normalize_source_text(&txt);
                             view.pending_source_sync = Some(txt.clone());
                             view.source_before_edit = txt;
+                            if view.popup_hwnd != 0 {
+                                let _ = view
+                                    .rt
+                                    .native_tx
+                                    .try_send(NativeEvent::PopupSourceChanged {
+                                        hwnd: view.popup_hwnd,
+                                        normalized_source: norm,
+                                    });
+                            }
                             view.start_text_job(None, cx);
                         }
                         Ok(_) => {
@@ -856,8 +1078,26 @@ impl TranslatePopup {
         let (tx, rx) = mpsc::unbounded_channel::<TranslateEvent>();
 
         rt.tokio.spawn(async move {
+            let is_api = cfg.engine.eq_ignore_ascii_case("api");
+            let _local_guard = if is_api {
+                None
+            } else {
+                let guard = match rt_bg.local_infer_lock.try_lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let _ = tx.send(TranslateEvent::Queued);
+                        rt_bg.local_infer_lock.lock().await
+                    }
+                };
+                if tx.is_closed() {
+                    return;
+                }
+                let _ = tx.send(TranslateEvent::Started);
+                Some(guard)
+            };
+
             rt_bg.engine.begin_translate_lease(15 * 60);
-            let local_url = if cfg.engine.eq_ignore_ascii_case("api") {
+            let local_url = if is_api {
                 String::new()
             } else {
                 match rt_bg.ensure_local_engine().await {
@@ -903,6 +1143,18 @@ impl TranslatePopup {
         let data_url = ocr::png_bytes_to_data_url(&png_bytes);
 
         rt.tokio.spawn(async move {
+            let _local_guard = match rt_bg.local_infer_lock.try_lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = tx.send(TranslateEvent::Queued);
+                    rt_bg.local_infer_lock.lock().await
+                }
+            };
+            if tx.is_closed() {
+                return;
+            }
+            let _ = tx.send(TranslateEvent::Started);
+
             rt_bg.engine.begin_translate_lease(15 * 60);
             match rt_bg.ensure_local_engine().await {
                 Ok((url, _)) => {
@@ -935,6 +1187,28 @@ impl TranslatePopup {
             loop {
                 let maybe_ev = rx.try_recv();
                 match maybe_ev {
+                    Ok(TranslateEvent::Queued) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if view.job_gen == my_gen {
+                                let msg = SharedString::from(i18n::t("Str_PopupQueued"));
+                                view.status_text = msg.clone();
+                                if view.result_text.is_empty() {
+                                    view.result_text = msg;
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Ok(TranslateEvent::Started) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if view.job_gen == my_gen {
+                                view.status_text =
+                                    SharedString::from(i18n::t("Str_PopupTranslating"));
+                                view.result_text = SharedString::from("");
+                                cx.notify();
+                            }
+                        });
+                    }
                     Ok(TranslateEvent::SourceProgress(src)) => {
                         final_source = src.clone();
                         let _ = this.update(cx, |view, cx| {
@@ -952,7 +1226,16 @@ impl TranslatePopup {
                         let _ = this.update(cx, |view, cx| {
                             if view.job_gen == my_gen {
                                 if !src.is_empty() {
+                                    let norm = normalize_source_text(&src);
                                     view.pending_source_sync = Some(src);
+                                    if view.popup_hwnd != 0 {
+                                        let _ = view.rt.native_tx.try_send(
+                                            NativeEvent::PopupSourceChanged {
+                                                hwnd: view.popup_hwnd,
+                                                normalized_source: norm,
+                                            },
+                                        );
+                                    }
                                 }
                                 view.status_text = "正在生成译文…".into();
                                 cx.notify();
@@ -964,12 +1247,17 @@ impl TranslatePopup {
                         dirty = true;
                     }
                     Ok(TranslateEvent::Done) => {
-                        let cleaned = translator::strip_preamble(&acc);
+                        let cleaned_raw = translator::strip_preamble(&acc);
                         let src_for_hist = final_source.clone();
                         let _ = this.update(cx, |view, cx| {
                             if view.job_gen != my_gen {
                                 return;
                             }
+                            let cleaned = if view.mode == "polish" || view.mode == "explain" {
+                                translator::strip_markdown_bold(&cleaned_raw)
+                            } else {
+                                cleaned_raw.clone()
+                            };
                             view.streaming = false;
                             // 推理结束后重计时，防止长推理完成后被定时关闭立刻关掉（§6.21）
                             view.opened_at = Instant::now();
@@ -1023,8 +1311,14 @@ impl TranslatePopup {
                                 view.streaming = false;
                                 view.opened_at = Instant::now();
                                 if !acc.is_empty() {
-                                    view.result_text =
-                                        SharedString::from(translator::strip_preamble(&acc));
+                                    let stripped = translator::strip_preamble(&acc);
+                                    let final_txt =
+                                        if view.mode == "polish" || view.mode == "explain" {
+                                            translator::strip_markdown_bold(&stripped)
+                                        } else {
+                                            stripped
+                                        };
+                                    view.result_text = SharedString::from(final_txt);
                                 }
                                 cx.notify();
                             }
@@ -1033,13 +1327,18 @@ impl TranslatePopup {
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {
                         if dirty && last_flush.elapsed() >= Duration::from_millis(80) {
-                            let snap = SharedString::from(acc.clone());
+                            let acc_snap = acc.clone();
                             let keep = this
                                 .update(cx, |view, cx| {
                                     if view.job_gen != my_gen {
                                         return false;
                                     }
-                                    view.result_text = snap;
+                                    let disp = if view.mode == "polish" || view.mode == "explain" {
+                                        translator::strip_markdown_bold(&acc_snap)
+                                    } else {
+                                        acc_snap
+                                    };
+                                    view.result_text = SharedString::from(disp);
                                     view.result_scroll.scroll_to_bottom();
                                     view.status_text = SharedString::from(i18n::t("Str_PopupTranslating"));
                                     cx.notify();
@@ -1085,12 +1384,26 @@ impl TranslatePopup {
                 (s, code, "正在朗读原文…")
             }
             SpeakRole::Result => {
-                let s = self.result_text.to_string();
-                if s.trim().is_empty() {
+                let raw = self.result_text.to_string();
+                if raw.trim().is_empty() {
                     return;
                 }
+                let sanitized = speech::sanitize_for_speech(&raw);
+                let body = if sanitized.is_empty() {
+                    raw.trim().to_string()
+                } else {
+                    sanitized
+                };
+                let source_word = self.input_state.read(cx).value().trim().to_string();
+                let speak_text = if translator::is_single_english_word(&source_word)
+                    && speech::has_dictionary_structure(&raw)
+                {
+                    format!("{source_word}. {body}")
+                } else {
+                    body
+                };
                 let code = target_lang_to_tts_code(&self.target_lang);
-                (s, code, "正在朗读译文…")
+                (speak_text, code, "正在朗读译文…")
             }
         };
 
@@ -1099,7 +1412,15 @@ impl TranslatePopup {
         let en_voice = cfg.get_tts_voice("en").to_string();
         let rate = cfg.tts_rate_percent;
 
-        // 递增朗读代次：与另一侧朗读互斥，切换时自动停止旧朗读且防止旧回调清掉新高亮
+        // 递增朗读代次：通知其他浮窗清除朗读态，并与本浮窗另一侧朗读互斥
+        if self.popup_hwnd != 0 {
+            let _ = self
+                .rt
+                .native_tx
+                .try_send(NativeEvent::PopupSpeakStarted {
+                    hwnd: self.popup_hwnd,
+                });
+        }
         self.speak_job_gen = self.speak_job_gen.wrapping_add(1);
         let my_gen = self.speak_job_gen;
         self.speaking_role = Some(role);
@@ -1170,6 +1491,16 @@ impl Render for TranslatePopup {
         let can_replace =
             self.source_hwnd != 0 && !self.streaming && !self.result_text.trim().is_empty();
         let has_ocr_png = self.last_ocr_png.is_some();
+        let show_source = !cfg.popup_hide_source || self.temp_show_source || self.editing_source;
+        let show_mode_tabs = cfg.popup_show_mode_tabs && self.supports_modes;
+        let viewport_w = f32::from(window.viewport_size().width);
+        let eff_w = if viewport_w > 100.0 {
+            viewport_w
+        } else {
+            cfg.popup_width as f32
+        };
+        // 窄宽自适应：同时显示模式胶囊与「替换」按钮且浮窗宽 < 520px 时，原文与译文卡头同步缩写「朗读 / 复制」
+        let compact_action_labels = show_mode_tabs && can_replace && eff_w < 520.0;
 
         let header_left = div()
             .flex_shrink_0()
@@ -1216,45 +1547,6 @@ impl Render for TranslatePopup {
                 })),
             )
             .into_any_element();
-
-        let header_center = self.supports_modes.then(|| {
-            let modes = div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1()
-                .children(
-                    [
-                        ("translate", i18n::t("Str_PopupModeTranslate")),
-                        ("polish", i18n::t("Str_PopupModePolish")),
-                        ("explain", i18n::t("Str_PopupModeExplain")),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, (m_key, m_label))| {
-                        let active = self.mode == m_key;
-                        popup_btn(
-                            ("popup-mode", idx),
-                            m_label,
-                            if active {
-                                PopupBtnVariant::Primary
-                            } else {
-                                PopupBtnVariant::Secondary
-                            },
-                            &pal,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.mode != m_key {
-                                this.mode = m_key.to_string();
-                                let cur_t = this.target_lang.clone();
-                                this.start_text_job(Some(cur_t), cx);
-                            }
-                        }))
-                    }),
-                )
-                .into_any_element();
-            (modes, "popup-drag-zone-right")
-        });
 
         let header_right = {
             let icon_radius = pal.pill_radius.min(px(8.0));
@@ -1322,6 +1614,12 @@ impl Render for TranslatePopup {
                     } else {
                         this.opened_at = Instant::now();
                     }
+                    if this.popup_hwnd != 0 {
+                        let _ = this.rt.native_tx.try_send(NativeEvent::PopupPinChanged {
+                            hwnd: this.popup_hwnd,
+                            pinned: this.pinned,
+                        });
+                    }
                     this.status_text = SharedString::from(if this.pinned {
                         i18n::t("Str_PopupUnpinTip")
                     } else {
@@ -1335,12 +1633,24 @@ impl Render for TranslatePopup {
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
+                .child(popup_model_badge(
+                    "popup-model-badge",
+                    self.engine_label.clone(),
+                    &pal,
+                ))
                 .child(pin_btn)
-                .child(popup_close_btn("popup-close-x", &pal, |_, window, _| {
-                    speech::stop();
-                    window.remove_window();
-                }))
+                .child(popup_close_btn(
+                    "popup-close-x",
+                    &pal,
+                    cx.listener(|this, _, window, _| {
+                        if this.is_speaking() {
+                            speech::stop();
+                            this.speaking_role = None;
+                        }
+                        window.remove_window();
+                    }),
+                ))
                 .into_any_element()
         };
 
@@ -1367,14 +1677,21 @@ impl Render for TranslatePopup {
             })
             .when(cfg.tts_enabled, |row| {
                 let speaking_src = self.speaking_role == Some(SpeakRole::Source);
+                let label = if speaking_src {
+                    if compact_action_labels {
+                        i18n::t("Str_PopupStopShort")
+                    } else {
+                        i18n::t("Str_PopupSpeakStopTip")
+                    }
+                } else if compact_action_labels {
+                    i18n::t("Str_PopupSpeakShort")
+                } else {
+                    i18n::t("Str_PopupSpeakSourceTip")
+                };
                 row.child(
                     popup_btn(
                         "btn-popup-speak-src",
-                        if speaking_src {
-                            i18n::t("Str_PopupSpeakStopTip")
-                        } else {
-                            i18n::t("Str_PopupSpeakSourceTip")
-                        },
+                        label,
                         if speaking_src {
                             PopupBtnVariant::Primary
                         } else {
@@ -1390,7 +1707,11 @@ impl Render for TranslatePopup {
             .child(
                 popup_btn(
                     "btn-copy-src",
-                    i18n::t("Str_PopupCopySourceTip"),
+                    if compact_action_labels {
+                        i18n::t("Str_PopupCopy")
+                    } else {
+                        i18n::t("Str_PopupCopySourceTip")
+                    },
                     PopupBtnVariant::Secondary,
                     &pal,
                 )
@@ -1480,38 +1801,171 @@ impl Render for TranslatePopup {
                                         }
                                     }),
                                 )
-                                .child(src_preview),
+                                .child(src_preview.clone()),
                         ),
                 )
                 .into_any_element()
         };
 
-        let result_title = format!(
-            "{} · {}{}",
-            match self.mode.as_str() {
-                "polish" => i18n::t("Str_PopupKindPolish"),
-                "explain" => i18n::t("Str_PopupKindExplain"),
-                _ => i18n::t("Str_PopupKindTrans"),
-            },
-            i18n::lang_display_name(&self.target_lang),
-            if self.streaming { "…" } else { "" }
-        );
+        let dict_word_ctx = if !show_source
+            && cfg.word_dict_enabled
+            && self.supports_modes
+            && self.mode == "translate"
+            && translator::is_single_english_word(src_preview.as_ref())
+        {
+            Some(src_preview.trim().to_string())
+        } else {
+            None
+        };
+
+        let result_title = if let Some(word) = dict_word_ctx {
+            format!(
+                "{} · {} · {}{}",
+                i18n::t("Str_PopupKindTrans"),
+                i18n::lang_display_name(&self.target_lang),
+                word,
+                if self.streaming { "…" } else { "" }
+            )
+        } else {
+            format!(
+                "{} · {}{}",
+                match self.mode.as_str() {
+                    "polish" => i18n::t("Str_PopupKindPolish"),
+                    "explain" => i18n::t("Str_PopupKindExplain"),
+                    _ => i18n::t("Str_PopupKindTrans"),
+                },
+                i18n::lang_display_name(&self.target_lang),
+                if self.streaming { "…" } else { "" }
+            )
+        };
+
+        let toggle_source_btn: Option<AnyElement> =
+            (cfg.popup_hide_source && !self.editing_source).then(|| {
+                let delta_h = (cfg.popup_source_max_height.clamp(80.0, 220.0) as f32) * 0.72 + 46.0;
+                let hover_bg = pal.accent_soft;
+                let hover_fg = pal.accent;
+                div()
+                    .id("popup-toggle-source-btn")
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(pal.pill_radius.min(px(6.0)))
+                    .bg(pal.pill_bg.opacity(0.65))
+                    .border_1()
+                    .border_color(pal.divider)
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                    .child(if show_source {
+                        i18n::t("Str_PopupHideSourceBtn")
+                    } else {
+                        i18n::t("Str_PopupShowSourceBtn")
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.temp_show_source = !this.temp_show_source;
+                        if let Some(hwnd) = win_bridge::extract_hwnd(window) {
+                            let d = if this.temp_show_source {
+                                delta_h
+                            } else {
+                                -delta_h
+                            };
+                            win_bridge::adjust_popup_height(hwnd, d);
+                            window.bounds_changed(cx);
+                            window.refresh();
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            });
 
         let result_actions = div()
             .flex()
             .items_center()
             .gap_1()
+            .when(show_mode_tabs, |row| {
+                let seg_radius = pal.pill_radius.min(px(6.0));
+                let outer_radius = pal.pill_radius.min(px(8.0));
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .p(px(2.0))
+                        .rounded(outer_radius)
+                        .bg(pal.pill_bg.opacity(0.85))
+                        .border_1()
+                        .border_color(pal.divider)
+                        .children(
+                            [
+                                ("translate", i18n::t("Str_PopupModeTranslate")),
+                                ("polish", i18n::t("Str_PopupModePolish")),
+                                ("explain", i18n::t("Str_PopupModeExplain")),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (m_key, m_label))| {
+                                let active = self.mode == m_key;
+                                let hover_bg = pal.accent_soft;
+                                let hover_fg = pal.accent;
+                                div()
+                                    .id(("popup-mode", idx))
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(seg_radius)
+                                    .text_xs()
+                                    .line_height(relative(1.15))
+                                    .whitespace_nowrap()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if active {
+                                        pal.accent
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .text_color(if active {
+                                        pal.accent_fg
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .when(!active, move |el| {
+                                        el.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                                    })
+                                    .child(m_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.mode != m_key {
+                                            this.mode = m_key.to_string();
+                                            let cur_t = this.target_lang.clone();
+                                            this.start_text_job(Some(cur_t), cx);
+                                        }
+                                    }))
+                            }),
+                        ),
+                )
+            })
             .when(cfg.tts_enabled, |el| {
                 // 朗读按钮高对比保活（§6.27）
                 let speaking = self.speaking_role == Some(SpeakRole::Result);
+                let label = if speaking {
+                    if compact_action_labels {
+                        i18n::t("Str_PopupStopShort")
+                    } else {
+                        i18n::t("Str_PopupSpeakStopTip")
+                    }
+                } else if compact_action_labels {
+                    i18n::t("Str_PopupSpeakShort")
+                } else {
+                    i18n::t("Str_PopupSpeakStartTip")
+                };
                 el.child(
                     popup_btn(
                         "btn-popup-speak",
-                        if speaking {
-                            i18n::t("Str_PopupSpeakStopTip")
-                        } else {
-                            i18n::t("Str_PopupSpeakStartTip")
-                        },
+                        label,
                         if speaking {
                             PopupBtnVariant::Primary
                         } else {
@@ -1543,7 +1997,10 @@ impl Render for TranslatePopup {
                                 let _ = grabber::replace_selection_in_window(hwnd, &text);
                             })
                             .detach();
-                        speech::stop();
+                        if this.is_speaking() {
+                            speech::stop();
+                            this.speaking_role = None;
+                        }
                         window.remove_window();
                     })),
                 )
@@ -1551,7 +2008,11 @@ impl Render for TranslatePopup {
             .child(
                 popup_btn(
                     "btn-copy-tgt",
-                    i18n::t("Str_PopupCopyTip"),
+                    if compact_action_labels {
+                        i18n::t("Str_PopupCopy")
+                    } else {
+                        i18n::t("Str_PopupCopyTip")
+                    },
                     PopupBtnVariant::Primary,
                     &pal,
                 )
@@ -1577,7 +2038,7 @@ impl Render for TranslatePopup {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(format!("{} · {}", self.status_text, self.engine_label)),
+                    .child(self.status_text.clone()),
             )
             .into_any_element();
 
@@ -1626,17 +2087,17 @@ impl Render for TranslatePopup {
             )
             .into_any_element();
 
-        popup_root_shell("translate-popup-root", &surfaces, &pal)
+        let root = popup_root_shell("translate-popup-root", &surfaces, &pal)
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 this.hovered = *hovered;
             }))
-            // ---------- 顶栏：左侧语种胶囊 + 中间模式切换 + 右侧钉住/关闭 ----------
+            // ---------- 顶栏：左侧语种胶囊 + 宽敞居中拖拽区 + 右侧模型标识/钉住/关闭 ----------
             .child(popup_header_bar(
                 surfaces.bar_bg,
                 &pal,
                 header_left,
                 "popup-drag-zone-left",
-                header_center,
+                None,
                 header_right,
             ))
             // ---------- 快捷语种内联编辑抽屉（带过渡展开动画） ----------
@@ -1736,18 +2197,21 @@ impl Render for TranslatePopup {
                         ),
                 )
             })
-            // ---------- 主体：原文区 + 译文滚动区 ----------
+            // ---------- 主体：原文区（纯译文模式可隐藏） + 译文滚动区 ----------
             .child(
                 popup_body_shell()
-                    .child(popup_source_card(
-                        "原文",
-                        source_actions,
-                        source_body,
-                        surfaces.src_bg,
-                        &pal,
-                    ))
+                    .when(show_source, |body| {
+                        body.child(popup_source_card(
+                            "原文",
+                            source_actions,
+                            source_body,
+                            surfaces.src_bg,
+                            &pal,
+                        ))
+                    })
                     .child(popup_result_card(
                         result_title,
+                        toggle_source_btn,
                         result_actions,
                         "popup-result-scroll",
                         None,
@@ -1765,6 +2229,105 @@ impl Render for TranslatePopup {
                 footer_left,
                 footer_right,
             ))
+            // ---------- 四边与四角内部外沿临时缩放热区（零外框、不写回配置） ----------
+            .children(self.render_resize_handles(cx));
+
+        if self.flash_highlight {
+            let accent = pal.accent;
+            let flash_gen = self.flash_gen;
+            root.border_2()
+                .with_animation(
+                    ("popup-flash-border", flash_gen),
+                    Animation::new(Duration::from_millis(500)),
+                    move |el, delta| {
+                        let pulse = (delta * std::f32::consts::PI * 3.0).sin().abs();
+                        el.border_color(accent.opacity(0.35 + 0.65 * pulse))
+                    },
+                )
+                .into_any_element()
+        } else {
+            root.into_any_element()
+        }
+    }
+}
+
+impl TranslatePopup {
+    fn render_resize_handles(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        const EDGE: f32 = 5.0;
+        const CORNER: f32 = 10.0;
+
+        let make_handle = |id: &'static str,
+                           edge: ResizeEdge,
+                           cursor: CursorStyle,
+                           position: Box<dyn FnOnce(Stateful<Div>) -> Stateful<Div>>|
+         -> AnyElement {
+            position(div().id(id).absolute().cursor(cursor))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.opened_at = Instant::now();
+                        this.hovered = true;
+                        this.lost_focus_since = None;
+                        this.lost_focus_ticks = 0;
+                        cx.stop_propagation();
+                        window.start_window_resize(edge);
+                    }),
+                )
+                .into_any_element()
+        };
+
+        vec![
+            // 四边 5px 热区（顶部紧贴最外沿 ≤5px，不遮挡顶栏拖动与按钮）
+            make_handle(
+                "popup-resize-top",
+                ResizeEdge::Top,
+                CursorStyle::ResizeUpDown,
+                Box::new(|d| d.top_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE))),
+            ),
+            make_handle(
+                "popup-resize-bottom",
+                ResizeEdge::Bottom,
+                CursorStyle::ResizeUpDown,
+                Box::new(|d| d.bottom_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE))),
+            ),
+            make_handle(
+                "popup-resize-left",
+                ResizeEdge::Left,
+                CursorStyle::ResizeLeftRight,
+                Box::new(|d| d.left_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE))),
+            ),
+            make_handle(
+                "popup-resize-right",
+                ResizeEdge::Right,
+                CursorStyle::ResizeLeftRight,
+                Box::new(|d| d.right_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE))),
+            ),
+            // 四角 10×10px 热区（右上角/左上角位于顶栏外沿 padding 12px 之外，不遮挡钉住/关闭按钮）
+            make_handle(
+                "popup-resize-top-left",
+                ResizeEdge::TopLeft,
+                CursorStyle::ResizeUpLeftDownRight,
+                Box::new(|d| d.top_0().left_0().w(px(CORNER)).h(px(CORNER))),
+            ),
+            make_handle(
+                "popup-resize-top-right",
+                ResizeEdge::TopRight,
+                CursorStyle::ResizeUpRightDownLeft,
+                Box::new(|d| d.top_0().right_0().w(px(CORNER)).h(px(CORNER))),
+            ),
+            make_handle(
+                "popup-resize-bottom-left",
+                ResizeEdge::BottomLeft,
+                CursorStyle::ResizeUpRightDownLeft,
+                Box::new(|d| d.bottom_0().left_0().w(px(CORNER)).h(px(CORNER))),
+            ),
+            make_handle(
+                "popup-resize-bottom-right",
+                ResizeEdge::BottomRight,
+                CursorStyle::ResizeUpLeftDownRight,
+                Box::new(|d| d.bottom_0().right_0().w(px(CORNER)).h(px(CORNER))),
+            ),
+        ]
     }
 }
 
@@ -1778,14 +2341,22 @@ pub struct PopupPreviewSpec {
     pub font_scale: f32,
     pub preset: crate::styles::StylePreset,
     pub dark: bool,
+    pub hide_source: bool,
+    pub show_mode_tabs: bool,
+    pub engine_label: String,
 }
 
 impl PopupPreviewSpec {
     pub fn window_height(&self) -> f32 {
-        let src_h = self.source_max_height.clamp(80.0, 360.0);
         let res_h = self.result_max_height.clamp(180.0, 640.0);
-        // 顶部栏 + 原文卡头 + 译文卡头 + 底部状态栏 + 间距约 186px
-        (src_h + res_h + 186.0).clamp(360.0, 760.0)
+        if self.hide_source {
+            // 纯译文模式：顶部栏 + 译文卡头 + 底部状态栏 + 间距约 132px
+            (res_h + 132.0).clamp(280.0, 680.0)
+        } else {
+            let src_h = self.source_max_height.clamp(80.0, 360.0);
+            // 顶部栏 + 原文卡头 + 译文卡头 + 底部状态栏 + 间距约 186px
+            (src_h + res_h + 186.0).clamp(360.0, 760.0)
+        }
     }
 }
 
@@ -1856,7 +2427,8 @@ impl PopupPreviewWindow {
     ) {
         let size_changed = (self.spec.width - spec.width).abs() > 0.5
             || (self.spec.source_max_height - spec.source_max_height).abs() > 0.5
-            || (self.spec.result_max_height - spec.result_max_height).abs() > 0.5;
+            || (self.spec.result_max_height - spec.result_max_height).abs() > 0.5
+            || self.spec.hide_source != spec.hide_source;
         let w = spec.width.clamp(460.0, 840.0);
         let h = spec.window_height();
         self.spec = spec;
@@ -1891,6 +2463,7 @@ impl Render for PopupPreviewWindow {
         let surfaces = compute_popup_surfaces(self.spec.opacity, &pal);
         let src_max_h = self.spec.source_max_height.clamp(80.0, 360.0);
         let res_max_h = self.spec.result_max_height.clamp(180.0, 640.0);
+        let compact_labels = self.spec.show_mode_tabs && self.spec.width < 520.0;
 
         let header_left = div()
             .flex_shrink_0()
@@ -1912,35 +2485,43 @@ impl Render for PopupPreviewWindow {
             ))
             .into_any_element();
 
-        let header_center = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(popup_btn(
-                "prev-mode-t",
-                i18n::t("Str_PopupModeTranslate"),
-                PopupBtnVariant::Primary,
-                &pal,
-            ))
-            .child(popup_btn(
-                "prev-mode-p",
-                i18n::t("Str_PopupModePolish"),
-                PopupBtnVariant::Secondary,
-                &pal,
-            ))
-            .child(popup_btn(
-                "prev-mode-e",
-                i18n::t("Str_PopupModeExplain"),
-                PopupBtnVariant::Secondary,
-                &pal,
-            ))
-            .into_any_element();
-
-        let header_right = popup_close_btn("prev-close-x", &pal, |_, window, _| {
-            window.remove_window();
-        })
-        .into_any_element();
+        let header_right = {
+            let icon_radius = pal.pill_radius.min(px(8.0));
+            let pin_preview = div()
+                .flex_shrink_0()
+                .w(px(26.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(icon_radius)
+                .border_1()
+                .bg(pal.pill_bg.opacity(0.85))
+                .border_color(pal.border)
+                .child(
+                    svg()
+                        .data(PIN_ICON_SVG)
+                        .flex_shrink_0()
+                        .size(px(13.0))
+                        .text_color(pal.text_secondary),
+                );
+            let badge_text = if self.spec.engine_label.trim().is_empty() {
+                SharedString::from("本地 · 预览模型")
+            } else {
+                SharedString::from(self.spec.engine_label.clone())
+            };
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(popup_model_badge("prev-model-badge", badge_text, &pal))
+                .child(pin_preview)
+                .child(popup_close_btn("prev-close-x", &pal, |_, window, _| {
+                    window.remove_window();
+                }))
+                .into_any_element()
+        };
 
         let source_actions = div()
             .flex()
@@ -1948,13 +2529,21 @@ impl Render for PopupPreviewWindow {
             .gap_1()
             .child(popup_btn(
                 "prev-spk-src",
-                i18n::t("Str_PopupSpeakSourceTip"),
+                if compact_labels {
+                    i18n::t("Str_PopupSpeakShort")
+                } else {
+                    i18n::t("Str_PopupSpeakSourceTip")
+                },
                 PopupBtnVariant::Secondary,
                 &pal,
             ))
             .child(popup_btn(
                 "prev-copy-src",
-                i18n::t("Str_PopupCopySourceTip"),
+                if compact_labels {
+                    i18n::t("Str_PopupCopy")
+                } else {
+                    i18n::t("Str_PopupCopySourceTip")
+                },
                 PopupBtnVariant::Secondary,
                 &pal,
             ))
@@ -1992,50 +2581,127 @@ impl Render for PopupPreviewWindow {
             )
             .into_any_element();
 
+        let preview_toggle_src = self.spec.hide_source.then(|| {
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded(pal.pill_radius.min(px(6.0)))
+                .bg(pal.pill_bg.opacity(0.65))
+                .border_1()
+                .border_color(pal.divider)
+                .text_xs()
+                .text_color(pal.text_secondary)
+                .child(i18n::t("Str_PopupShowSourceBtn"))
+                .into_any_element()
+        });
+
         let result_actions = div()
             .flex()
             .items_center()
             .gap_1()
+            .when(self.spec.show_mode_tabs, |row| {
+                let seg_radius = pal.pill_radius.min(px(6.0));
+                let outer_radius = pal.pill_radius.min(px(8.0));
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .p(px(2.0))
+                        .rounded(outer_radius)
+                        .bg(pal.pill_bg.opacity(0.85))
+                        .border_1()
+                        .border_color(pal.divider)
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(seg_radius)
+                                .bg(pal.accent)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .child(i18n::t("Str_PopupModeTranslate")),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(seg_radius)
+                                .text_xs()
+                                .text_color(pal.text_secondary)
+                                .child(i18n::t("Str_PopupModePolish")),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(seg_radius)
+                                .text_xs()
+                                .text_color(pal.text_secondary)
+                                .child(i18n::t("Str_PopupModeExplain")),
+                        ),
+                )
+            })
             .child(popup_btn(
                 "prev-spk-res",
-                i18n::t("Str_PopupSpeakStartTip"),
+                if compact_labels {
+                    i18n::t("Str_PopupSpeakShort")
+                } else {
+                    i18n::t("Str_PopupSpeakStartTip")
+                },
+                PopupBtnVariant::Secondary,
+                &pal,
+            ))
+            .child(popup_btn(
+                "prev-replace-res",
+                i18n::t("Str_PopupReplaceTitle"),
                 PopupBtnVariant::Secondary,
                 &pal,
             ))
             .child(popup_btn(
                 "prev-copy-res",
-                i18n::t("Str_PopupCopyTip"),
+                if compact_labels {
+                    i18n::t("Str_PopupCopy")
+                } else {
+                    i18n::t("Str_PopupCopyTip")
+                },
                 PopupBtnVariant::Primary,
                 &pal,
             ))
             .into_any_element();
 
         popup_root_shell("preview-popup-root", &surfaces, &pal)
-            // 顶栏
+            // 顶栏（居中宽敞拖拽区 + 右侧模型标识/钉住/关闭）
             .child(popup_header_bar(
                 surfaces.bar_bg,
                 &pal,
                 header_left,
                 "preview-drag-left",
-                Some((header_center, "preview-drag-right")),
+                None,
                 header_right,
             ))
-            // 主体：示例原文 + 示例译文
+            // 主体：按纯译文模式动态隐藏/显示原文卡
             .child(
                 popup_body_shell()
-                    .child(popup_source_card(
-                        format!("原文 · 上限 {:.0} px", src_max_h),
-                        source_actions,
-                        source_body,
-                        surfaces.src_bg,
-                        &pal,
-                    ))
+                    .when(!self.spec.hide_source, |body| {
+                        body.child(popup_source_card(
+                            format!("原文 · 上限 {:.0} px", src_max_h),
+                            source_actions,
+                            source_body,
+                            surfaces.src_bg,
+                            &pal,
+                        ))
+                    })
                     .child(popup_result_card(
                         format!(
                             "{} · 简体中文 · 上限 {:.0} px",
                             i18n::t("Str_PopupKindTrans"),
                             res_max_h
                         ),
+                        preview_toggle_src,
                         result_actions,
                         "preview-result-scroll",
                         Some(res_max_h),
@@ -2046,19 +2712,59 @@ impl Render for PopupPreviewWindow {
                         &pal,
                     )),
             )
-            // 底部状态栏
+            // 底部状态栏（左侧简洁状态，右侧辅助入口）
             .child(popup_footer_bar(
                 surfaces.bar_bg,
                 &pal,
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .child(format!(
-                        "外观预览 · 宽 {:.0}px · 不透明度 {:.0}% · 字体 {:.0}%",
+                        "外观预览 · 宽 {:.0}px · {:.0}%",
                         self.spec.width,
-                        surfaces.alpha * 100.0,
-                        self.spec.font_scale * 100.0
+                        surfaces.alpha * 100.0
                     ))
                     .into_any_element(),
-                div().child("拖动设置滑块实时生效").into_any_element(),
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(popup_btn(
+                        "prev-foot-ocr",
+                        i18n::t("Str_PopupOcrTitle"),
+                        PopupBtnVariant::Secondary,
+                        &pal,
+                    ))
+                    .child(popup_btn(
+                        "prev-foot-hist",
+                        i18n::t("Str_HistoryTabTranslate"),
+                        PopupBtnVariant::Secondary,
+                        &pal,
+                    ))
+                    .child(popup_btn(
+                        "prev-foot-set",
+                        i18n::t("Str_PopupSettingsTip"),
+                        PopupBtnVariant::Secondary,
+                        &pal,
+                    ))
+                    .into_any_element(),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_source_text;
+
+    #[test]
+    fn normalize_source_text_trims_and_collapses_whitespace() {
+        assert_eq!(
+            normalize_source_text("  Hello   world \n\t QuickTrans  "),
+            "Hello world QuickTrans"
+        );
+        assert_eq!(normalize_source_text("   \t\r\n  "), "");
+        assert_eq!(normalize_source_text("你好\u{3000}世界"), "你好 世界");
     }
 }

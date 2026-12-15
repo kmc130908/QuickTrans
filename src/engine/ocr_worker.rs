@@ -16,7 +16,7 @@ use crate::core::config::AppConfig;
 use crate::core::logger;
 
 pub const PIPE_NAME: &str = "QuickTrans_OcrWorker_v1";
-const WORKER_EXE_NAME: &str = "QuickTrans.OcrWorker.exe";
+const ORT_DLL_NAME: &str = "onnxruntime.dll";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_PING_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -58,8 +58,8 @@ impl OcrModelSetInfo {
     }
 }
 
-pub fn worker_exe_path(base_dir: &Path) -> PathBuf {
-    base_dir.join("ocr-engine").join(WORKER_EXE_NAME)
+pub fn onnxruntime_dll_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("ocr-engine").join(ORT_DLL_NAME)
 }
 
 pub fn ocr_models_root(base_dir: &Path) -> PathBuf {
@@ -67,7 +67,7 @@ pub fn ocr_models_root(base_dir: &Path) -> PathBuf {
 }
 
 pub fn is_worker_installed(base_dir: &Path) -> bool {
-    worker_exe_path(base_dir).is_file()
+    onnxruntime_dll_path(base_dir).is_file()
 }
 
 pub fn sort_ocr_models(models: &mut [OcrModelSetInfo], order: &str) {
@@ -228,16 +228,18 @@ pub fn is_ready(base_dir: &Path, cfg: &AppConfig) -> bool {
     is_worker_installed(base_dir) && resolve_selected_ocr_model(base_dir, cfg).is_some()
 }
 
-/// 识别 PNG 图片字节流（与现版 C# OfflineOcrClient 协议 100% 兼容）
+/// 识别 PNG 图片字节流（通过自拉起 `--ocr-worker` 纯 Rust 子进程执行 ONNX 推理，零 .NET 依赖）
 pub async fn recognize_png_bytes(
     png_bytes: &[u8],
     base_dir: &Path,
     cfg: &AppConfig,
 ) -> Result<String, String> {
-    let worker = worker_exe_path(base_dir);
-    if !worker.is_file() {
-        return Err("未安装离线 OCR 引擎（ocr-engine/QuickTrans.OcrWorker.exe）".into());
+    let ort_dll = onnxruntime_dll_path(base_dir);
+    if !ort_dll.is_file() {
+        return Err("未找到离线 OCR 运行时（ocr-engine/onnxruntime.dll），请重新安装或补全组件".into());
     }
+    let worker_exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取当前程序路径以启动 OCR 子进程：{e}"))?;
     let model = resolve_selected_ocr_model(base_dir, cfg)
         .ok_or_else(|| "未找到离线 OCR 模型，请先在下载中心安装 PP-OCR 模型".to_string())?;
 
@@ -251,11 +253,12 @@ pub async fn recognize_png_bytes(
 
     let eff_idle = effective_idle_seconds(cfg);
     let res = if eff_idle == 0 {
-        run_once(&worker, &model.dir_path, cfg.ocr_use_cls, &temp_img).await
+        run_once(&worker_exe, &ort_dll, &model.dir_path, cfg.ocr_use_cls, &temp_img).await
     } else {
         let pipe_idle = if eff_idle < 0 { 0 } else { eff_idle };
         run_via_pipe(
-            &worker,
+            &worker_exe,
+            &ort_dll,
             &model.dir_path,
             cfg.ocr_use_cls,
             pipe_idle,
@@ -274,19 +277,22 @@ pub async fn recognize_png_bytes(
 
 async fn run_once(
     worker_exe: &Path,
+    ort_dll: &Path,
     model_dir: &Path,
     use_cls: bool,
     img_path: &Path,
 ) -> Result<String, String> {
     let use_cls_arg = if use_cls { "1" } else { "0" };
     let mut cmd = tokio::process::Command::new(worker_exe);
-    cmd.current_dir(worker_exe.parent().unwrap_or_else(|| Path::new(".")))
+    cmd.current_dir(ort_dll.parent().unwrap_or_else(|| Path::new(".")))
         .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .args([
-            "--once",
+            "--ocr-worker",
+            "--run-once",
+            &format!("--ort-dll={}", ort_dll.display()),
             &format!("--model-dir={}", model_dir.display()),
             &format!("--use-cls={use_cls_arg}"),
             &format!("--image={}", img_path.display()),
@@ -299,7 +305,7 @@ async fn run_once(
     let out = match tokio::time::timeout(RUN_ONCE_TIMEOUT, child.wait_with_output()).await {
         Ok(res) => res.map_err(|e| format!("等待离线 OCR 子进程失败：{e}"))?,
         Err(_) => {
-            logger::log("QuickTrans.OcrWorker --once timed out after 30s");
+            logger::log("Rust --ocr-worker --run-once timed out after 30s");
             return Err("离线 OCR 识别超时（30 秒）".into());
         }
     };
@@ -322,6 +328,7 @@ async fn run_once(
 
 async fn run_via_pipe(
     worker_exe: &Path,
+    ort_dll: &Path,
     model_dir: &Path,
     use_cls: bool,
     idle_seconds: i32,
@@ -358,12 +365,14 @@ async fn run_via_pipe(
 
     if !ping_ok {
         let spawn_res = Command::new(worker_exe)
-            .current_dir(worker_exe.parent().unwrap_or_else(|| Path::new(".")))
+            .current_dir(ort_dll.parent().unwrap_or_else(|| Path::new(".")))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .args([
+                "--ocr-worker",
+                &format!("--ort-dll={}", ort_dll.display()),
                 &format!("--pipe={PIPE_NAME}"),
                 &format!("--idle-seconds={idle_seconds}"),
                 &format!("--model-dir={}", model_dir.display()),
@@ -371,7 +380,7 @@ async fn run_via_pipe(
             ])
             .spawn();
         if let Err(e) = spawn_res {
-            logger::log(format!("Failed to spawn QuickTrans.OcrWorker: {e}"));
+            logger::log(format!("Failed to spawn Rust --ocr-worker: {e}"));
             return Err(format!("无法启动离线 OCR 子进程：{e}"));
         }
     }
@@ -390,7 +399,7 @@ async fn run_via_pipe(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    logger::log("QuickTrans.OcrWorker named pipe response timed out");
+    logger::log("Rust --ocr-worker named pipe response timed out");
     Err("离线 OCR 子进程响应超时".into())
 }
 
@@ -400,10 +409,13 @@ pub async fn prewarm_worker(base_dir: &Path, cfg: &AppConfig) {
     if eff_idle == 0 {
         return;
     }
-    let worker = worker_exe_path(base_dir);
-    if !worker.is_file() {
+    let ort_dll = onnxruntime_dll_path(base_dir);
+    if !ort_dll.is_file() {
         return;
     }
+    let Ok(worker_exe) = std::env::current_exe() else {
+        return;
+    };
     let Some(model) = resolve_selected_ocr_model(base_dir, cfg) else {
         return;
     };
@@ -419,13 +431,15 @@ pub async fn prewarm_worker(base_dir: &Path, cfg: &AppConfig) {
         return;
     }
     let pipe_idle = if eff_idle < 0 { 0 } else { eff_idle };
-    let _ = Command::new(&worker)
-        .current_dir(worker.parent().unwrap_or_else(|| Path::new(".")))
+    let _ = Command::new(&worker_exe)
+        .current_dir(ort_dll.parent().unwrap_or_else(|| Path::new(".")))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .args([
+            "--ocr-worker",
+            &format!("--ort-dll={}", ort_dll.display()),
             &format!("--pipe={PIPE_NAME}"),
             &format!("--idle-seconds={pipe_idle}"),
             &format!("--model-dir={}", model.dir_path.display()),

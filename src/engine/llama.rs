@@ -229,6 +229,10 @@ impl LlamaEngineManager {
         }
     }
 
+    pub fn is_popup_open(&self) -> bool {
+        self.popup_open.load(Ordering::Acquire)
+    }
+
     pub fn mark_used(&self) {
         self.last_used_epoch_ms
             .store(now_epoch_ms(), Ordering::Release);

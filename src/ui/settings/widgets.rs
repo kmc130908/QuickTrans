@@ -30,7 +30,7 @@ pub(super) fn open_dir_in_explorer(dir: &std::path::Path) {
 }
 
 const UI_LANG_OPTS: [(&str, &str); 6] = [
-    ("auto", "跟随系统"),
+    ("auto", "跟随 Windows 系统"),
     ("zh-CN", "简体中文"),
     ("zh-TW", "繁體中文"),
     ("en", "English"),
@@ -208,6 +208,19 @@ pub(super) fn decode_icon_preview(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![frame])))
 }
 
+pub(super) fn rgba_24_to_render_image(rgba: &[u8]) -> Option<Arc<RenderImage>> {
+    if rgba.len() != 24 * 24 * 4 {
+        return None;
+    }
+    let mut bgra = rgba.to_vec();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let buf = image::RgbaImage::from_raw(24, 24, bgra)?;
+    let frame = image::Frame::new(buf);
+    Some(Arc::new(RenderImage::new(vec![frame])))
+}
+
 pub(super) fn build_toast_seconds_options() -> Vec<SettingOption> {
     vec![
         SettingOption::new("1 秒", "1"),
@@ -317,6 +330,13 @@ pub(super) fn timed_close_sec_key(sec: i32) -> String {
     snap_preset_i32(eff, &TIMED_CLOSE_SEC_PRESETS).to_string()
 }
 
+pub(super) fn build_popup_multi_mode_options() -> Vec<SettingOption> {
+    vec![
+        SettingOption::new(i18n::t("Str_PopupMultiPin"), "pin_to_multi"),
+        SettingOption::new(i18n::t("Str_PopupMultiAuto"), "auto_multi"),
+    ]
+}
+
 pub(super) fn build_auto_close_sec_options() -> Vec<SettingOption> {
     vec![
         SettingOption::new("立即 (0 秒)", "0"),
@@ -389,6 +409,7 @@ pub(super) fn bind_select(
             }
             if let SelectEvent::Confirm(Some(val)) = ev {
                 on_confirm(this, val, window, cx);
+                this.commit_auto_save(Some(window), cx);
             }
         },
     ));
@@ -445,6 +466,7 @@ pub(super) fn bind_slider_input(
                 });
                 this.suppress_input_dirty = false;
                 after_slider(this, cx);
+                this.schedule_debounced_save(cx);
                 cx.notify();
             }
         },
@@ -457,6 +479,10 @@ pub(super) fn bind_slider_input(
         window,
         move |this, _, ev: &InputEvent, window, cx| {
             if this.suppress_input_dirty {
+                return;
+            }
+            if matches!(ev, InputEvent::Change) {
+                this.schedule_debounced_save(cx);
                 return;
             }
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
@@ -472,6 +498,7 @@ pub(super) fn bind_slider_input(
                 });
                 this.suppress_input_dirty = false;
                 after_rc(this, cx);
+                this.commit_auto_save(Some(window), cx);
                 cx.notify();
             }
         },
@@ -728,6 +755,55 @@ impl SettingsWindow {
         pal: &crate::styles::Palette,
     ) -> impl IntoElement {
         self.render_row_with_status(id, title, tip, None, control, pal)
+    }
+
+    pub(super) fn render_row_with_amber_status(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        tip: impl Into<SharedString>,
+        amber_msg: Option<SharedString>,
+        dark: bool,
+        control: AnyElement,
+        pal: &crate::styles::Palette,
+    ) -> impl IntoElement {
+        let title_ss = title.into();
+        let tip_ss = tip.into();
+        let amber_fg: Hsla = if dark {
+            rgb(0xFBBF24).into()
+        } else {
+            rgb(0xB45309).into()
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .py_2()
+            .border_b_1()
+            .border_color(pal.divider)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(Self::render_label_with_tip(id, title_ss, None, tip_ss, pal))
+                    .when_some(amber_msg, |el, msg| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .line_height(relative(1.45))
+                                .text_color(amber_fg)
+                                .whitespace_normal()
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(div().flex_shrink_0().child(control))
     }
 
     pub(super) fn render_row_with_status(

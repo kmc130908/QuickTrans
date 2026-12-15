@@ -1,22 +1,165 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, SelectObject,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_CAPTION,
+use windows::Win32::UI::Shell::{
+    ExtractIconExW, QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGetFileInfoW, SHQueryUserNotificationState,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DI_NORMAL, DestroyIcon, DrawIconEx, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, IsIconic, IsWindowVisible, WS_CAPTION, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::core::config::AppConfig;
+
+#[derive(Clone, Debug)]
+pub struct RunningAppInfo {
+    pub process_name: String,
+    pub display_name: String,
+    pub icon_rgba: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+struct CachedAppMeta {
+    friendly_name: Option<String>,
+    icon_rgba: Option<Arc<Vec<u8>>>,
+}
+
+static APP_META_CACHE: OnceLock<Mutex<HashMap<String, CachedAppMeta>>> = OnceLock::new();
+
+#[derive(Default)]
+struct RecentFullscreenBlocked {
+    processes: Vec<String>,
+    last: Option<(String, String)>,
+}
+
+static RECENT_FULLSCREEN_BLOCKED: OnceLock<Mutex<RecentFullscreenBlocked>> = OnceLock::new();
+
+fn app_meta_cache() -> &'static Mutex<HashMap<String, CachedAppMeta>> {
+    APP_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recent_fullscreen_blocked() -> &'static Mutex<RecentFullscreenBlocked> {
+    RECENT_FULLSCREEN_BLOCKED.get_or_init(|| Mutex::new(RecentFullscreenBlocked::default()))
+}
+
+/// 记录本次会话中因全屏免打扰规则拦截过的进程名及友好名称
+pub fn record_fullscreen_blocked(process_name: &str, display_name: &str) {
+    let norm = normalize_process_name(process_name);
+    if norm.is_empty() {
+        return;
+    }
+    let shown = if display_name.trim().is_empty() {
+        norm.clone()
+    } else {
+        display_name.trim().to_string()
+    };
+    let mut state = recent_fullscreen_blocked()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !state.processes.iter().any(|p| p == &norm) {
+        state.processes.push(norm.clone());
+    }
+    state.last = Some((norm, shown));
+}
+
+/// 本次运行中曾触发过全屏自动屏蔽的进程名集合（小写无 .exe）
+pub fn recent_fullscreen_blocked_set() -> HashSet<String> {
+    let state = recent_fullscreen_blocked()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.processes.iter().cloned().collect()
+}
+
+/// 获取最近一次因全屏规则被拦截且尚未加入白名单的 `(process_name, display_name)`
+pub fn last_unwhitelisted_fullscreen_blocked(whitelist: &[String]) -> Option<(String, String)> {
+    let state = recent_fullscreen_blocked()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (proc_name, display_name) = state.last.as_ref()?;
+    let already_allowed = whitelist
+        .iter()
+        .any(|w| normalize_process_name(w) == *proc_name);
+    if already_allowed {
+        None
+    } else {
+        Some((proc_name.clone(), display_name.clone()))
+    }
+}
+
+pub fn is_in_fullscreen_whitelist(cfg: &AppConfig, process_name: &str) -> bool {
+    let norm = normalize_process_name(process_name);
+    if norm.is_empty() {
+        return false;
+    }
+    cfg.dnd_fullscreen_whitelist
+        .iter()
+        .any(|w| normalize_process_name(w) == norm)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DndDecision {
+    Allow,
+    Blacklist(String),
+    Fullscreen(String),
+}
+
+/// 纯函数免打扰决策：先查手动黑名单，再查全屏放行白名单，最后按全屏分类决定是否拦截
+pub fn evaluate_dnd_decision(
+    cfg: &AppConfig,
+    process_name: &str,
+    fs_kind: FullscreenKind,
+) -> DndDecision {
+    let proc_name = normalize_process_name(process_name);
+    if proc_name.is_empty() {
+        return DndDecision::Allow;
+    }
+
+    if cfg.dnd_blacklist_enabled && !cfg.dnd_blacklist_processes.is_empty() {
+        for entry in &cfg.dnd_blacklist_processes {
+            let norm = normalize_process_name(entry);
+            if !norm.is_empty() && norm == proc_name {
+                return DndDecision::Blacklist(format!("黑名单程序 ({proc_name})"));
+            }
+        }
+    }
+
+    if !cfg.dnd_fullscreen_game && !cfg.dnd_fullscreen_video {
+        return DndDecision::Allow;
+    }
+
+    if is_in_fullscreen_whitelist(cfg, &proc_name) {
+        return DndDecision::Allow;
+    }
+
+    match fs_kind {
+        FullscreenKind::Video if cfg.dnd_fullscreen_video => {
+            DndDecision::Fullscreen(format!("全屏视频 ({proc_name})"))
+        }
+        FullscreenKind::Game if cfg.dnd_fullscreen_game => {
+            DndDecision::Fullscreen(format!("全屏游戏 ({proc_name})"))
+        }
+        _ => DndDecision::Allow,
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FullscreenKind {
@@ -162,7 +305,7 @@ pub fn classify_fullscreen(
     FullscreenKind::None
 }
 
-pub fn get_window_process_name(hwnd: HWND) -> String {
+pub fn get_window_process_path(hwnd: HWND) -> String {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -183,8 +326,7 @@ pub fn get_window_process_name(hwnd: HWND) -> String {
         .is_ok();
         let _ = CloseHandle(handle);
         if ok && len > 0 {
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            normalize_process_name(&full)
+            String::from_utf16_lossy(&buf[..len as usize])
         } else {
             String::new()
         }
@@ -214,12 +356,258 @@ pub fn is_own_window(hwnd: HWND) -> bool {
     pid != 0 && pid == std::process::id()
 }
 
-/// 枚举当前正在运行的有可见顶层窗口的桌面应用 `(process_name, title)`，自动排除本进程与系统外壳（P2-8）
-pub fn get_running_apps() -> Vec<(String, String)> {
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn read_version_string(buf: &[u8], sub_block: &str) -> Option<String> {
+    let wide = to_wide_null(sub_block);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    let ok = unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            PCWSTR(wide.as_ptr()),
+            &mut ptr,
+            &mut len,
+        )
+        .as_bool()
+    };
+    if !ok || ptr.is_null() || len == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+    let text = String::from_utf16_lossy(slice)
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    if text.is_empty() || text.eq_ignore_ascii_case("application") {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn read_exe_friendly_name(exe_path: &str) -> Option<String> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let wide = to_wide_null(exe_path);
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut handle)) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe {
+        GetFileVersionInfoW(
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            size,
+            buf.as_mut_ptr() as *mut c_void,
+        )
+        .is_err()
+    } {
+        return None;
+    }
+
+    let mut lang_cps: Vec<(u16, u16)> = Vec::new();
+    let trans_key = to_wide_null("\\VarFileInfo\\Translation");
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_len: u32 = 0;
+    if unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            PCWSTR(trans_key.as_ptr()),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+        .as_bool()
+    } && !trans_ptr.is_null()
+        && trans_len >= 4
+    {
+        let count = (trans_len as usize) / 4;
+        let pairs = unsafe { std::slice::from_raw_parts(trans_ptr as *const [u16; 2], count) };
+        for &[lang, cp] in pairs {
+            lang_cps.push((lang, cp));
+        }
+    }
+    for fallback in [(0x0804, 0x04B0), (0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)] {
+        if !lang_cps.contains(&fallback) {
+            lang_cps.push(fallback);
+        }
+    }
+
+    for (lang, cp) in &lang_cps {
+        let key = format!("\\StringFileInfo\\{lang:04X}{cp:04X}\\FileDescription");
+        if let Some(s) = read_version_string(&buf, &key) {
+            return Some(s);
+        }
+    }
+    for (lang, cp) in &lang_cps {
+        let key = format!("\\StringFileInfo\\{lang:04X}{cp:04X}\\ProductName");
+        if let Some(s) = read_version_string(&buf, &key) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn hicon_to_rgba_24(hicon: HICON) -> Option<Vec<u8>> {
+    const SIZE: i32 = 24;
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIZE,
+                biHeight: -SIZE, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let Ok(hbmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            let _ = DeleteDC(hdc);
+            return None;
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
+            return None;
+        }
+        let byte_len = (SIZE * SIZE * 4) as usize;
+        std::ptr::write_bytes(bits_ptr as *mut u8, 0, byte_len);
+
+        let old = SelectObject(hdc, hbmp.into());
+        let drawn = DrawIconEx(hdc, 0, 0, hicon, SIZE, SIZE, 0, None, DI_NORMAL).is_ok();
+        let mut rgba = if drawn {
+            let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+            slice.to_vec()
+        } else {
+            Vec::new()
+        };
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc);
+
+        if rgba.len() != byte_len {
+            return None;
+        }
+        // BGRA -> RGBA，并兼容不含 Alpha 通道的传统图标
+        let mut any_alpha = false;
+        let mut any_rgb = false;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            if px[3] != 0 {
+                any_alpha = true;
+            }
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                any_rgb = true;
+            }
+        }
+        if !any_alpha && !any_rgb {
+            return None;
+        }
+        if !any_alpha {
+            for px in rgba.chunks_exact_mut(4) {
+                if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                    px[3] = 255;
+                }
+            }
+        }
+        Some(rgba)
+    }
+}
+
+fn extract_exe_icon_rgba(exe_path: &str) -> Option<Arc<Vec<u8>>> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let wide = to_wide_null(exe_path);
+    let mut shfi = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            Default::default(),
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    let mut hicon = if res != 0 && !shfi.hIcon.is_invalid() {
+        shfi.hIcon
+    } else {
+        HICON::default()
+    };
+    if hicon.is_invalid() {
+        let mut extracted = HICON::default();
+        let n = unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(&mut extracted), None, 1) };
+        if n > 0 && !extracted.is_invalid() {
+            hicon = extracted;
+        }
+    }
+    if hicon.is_invalid() {
+        return None;
+    }
+    let rgba = hicon_to_rgba_24(hicon).map(Arc::new);
+    unsafe {
+        let _ = DestroyIcon(hicon);
+    }
+    rgba
+}
+
+fn load_or_cache_app_meta(proc_name: &str, exe_path: &str) -> CachedAppMeta {
+    if let Ok(guard) = app_meta_cache().lock()
+        && let Some(cached) = guard.get(proc_name)
+    {
+        return cached.clone();
+    }
+    let meta = CachedAppMeta {
+        friendly_name: read_exe_friendly_name(exe_path),
+        icon_rgba: extract_exe_icon_rgba(exe_path),
+    };
+    if let Ok(mut guard) = app_meta_cache().lock() {
+        guard.insert(proc_name.to_string(), meta.clone());
+    }
+    meta
+}
+
+/// 枚举当前正在运行的有可见顶层窗口的桌面应用，过滤工具窗与 DWM 隐藏窗，附带真实 24×24 图标与友好名称
+pub fn get_running_apps() -> Vec<RunningAppInfo> {
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let map = unsafe { &mut *(lparam.0 as *mut BTreeMap<String, String>) };
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } || is_own_window(hwnd) {
+        let map = unsafe { &mut *(lparam.0 as *mut BTreeMap<String, (String, String)>) };
+        let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if (!is_visible && !is_iconic) || is_own_window(hwnd) {
             return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        // 最小化到任务栏的正常应用（IsIconic）一律保留；仅过滤非最小化且被 DWM 隐藏的后台/壳窗口
+        if !is_iconic {
+            let mut cloaked: u32 = 0;
+            let cloaked_ok = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut c_void,
+                    size_of::<u32>() as u32,
+                )
+                .is_ok()
+            };
+            if cloaked_ok && cloaked != 0 {
+                return BOOL(1);
+            }
         }
         let tlen = unsafe { GetWindowTextLengthW(hwnd) };
         if tlen <= 0 {
@@ -229,11 +617,19 @@ pub fn get_running_apps() -> Vec<(String, String)> {
         if SHELL_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(&cls)) {
             return BOOL(1);
         }
-        let proc_name = get_window_process_name(hwnd);
+        let exe_path = get_window_process_path(hwnd);
+        let proc_name = normalize_process_name(&exe_path);
         if proc_name.is_empty()
             || matches!(
                 proc_name.as_str(),
-                "explorer" | "applicationframehost" | "shellexperiencehost" | "textinputhost"
+                "explorer"
+                    | "applicationframehost"
+                    | "shellexperiencehost"
+                    | "startmenuexperiencehost"
+                    | "searchhost"
+                    | "textinputhost"
+                    | "microsoft.cmdpal.ui"
+                    | "powertoys.quickaccess"
             )
         {
             return BOOL(1);
@@ -246,16 +642,45 @@ pub fn get_running_apps() -> Vec<(String, String)> {
             String::new()
         };
         if !title.is_empty() {
-            map.entry(proc_name).or_insert(title);
+            map.entry(proc_name).or_insert((exe_path, title));
         }
         BOOL(1)
     }
 
-    let mut apps: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_apps: BTreeMap<String, (String, String)> = BTreeMap::new();
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut apps as *mut _ as isize));
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut raw_apps as *mut _ as isize));
     }
-    apps.into_iter().collect()
+
+    let mut out: Vec<RunningAppInfo> = raw_apps
+        .into_iter()
+        .map(|(proc_name, (exe_path, title))| {
+            let meta = load_or_cache_app_meta(&proc_name, &exe_path);
+            let display_name = meta
+                .friendly_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !title.is_empty() {
+                        title
+                    } else {
+                        proc_name.clone()
+                    }
+                });
+            RunningAppInfo {
+                process_name: proc_name,
+                display_name,
+                icon_rgba: meta.icon_rgba,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.process_name.cmp(&b.process_name))
+    });
+    out
 }
 
 /// 按需检测当前前台应用是否命中免打扰规则，命中返回原因文本
@@ -269,7 +694,8 @@ pub fn should_block(cfg: &AppConfig) -> Option<String> {
     if fg.0.is_null() || is_own_window(fg) {
         return None;
     }
-    let proc_name = get_window_process_name(fg);
+    let exe_path = get_window_process_path(fg);
+    let proc_name = normalize_process_name(&exe_path);
     if proc_name.is_empty() {
         return None;
     }
@@ -284,6 +710,10 @@ pub fn should_block(cfg: &AppConfig) -> Option<String> {
     }
 
     if !cfg.dnd_fullscreen_game && !cfg.dnd_fullscreen_video {
+        return None;
+    }
+
+    if is_in_fullscreen_whitelist(cfg, &proc_name) {
         return None;
     }
 
@@ -320,12 +750,19 @@ pub fn should_block(cfg: &AppConfig) -> Option<String> {
         }
     }
 
-    match classify_fullscreen(&proc_name, covers_monitor, is_borderless, is_d3d_exclusive) {
-        FullscreenKind::Video if cfg.dnd_fullscreen_video => {
-            Some(format!("全屏视频 ({proc_name})"))
+    let fs_kind = classify_fullscreen(&proc_name, covers_monitor, is_borderless, is_d3d_exclusive);
+    match evaluate_dnd_decision(cfg, &proc_name, fs_kind) {
+        DndDecision::Fullscreen(reason) => {
+            let meta = load_or_cache_app_meta(&proc_name, &exe_path);
+            let display = meta
+                .friendly_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| proc_name.clone());
+            record_fullscreen_blocked(&proc_name, &display);
+            Some(reason)
         }
-        FullscreenKind::Game if cfg.dnd_fullscreen_game => Some(format!("全屏游戏 ({proc_name})")),
-        _ => None,
+        DndDecision::Blacklist(reason) => Some(reason),
+        DndDecision::Allow => None,
     }
 }
 
@@ -351,5 +788,37 @@ mod tests {
             classify_fullscreen("code.exe", true, true, false),
             FullscreenKind::None
         );
+    }
+
+    #[test]
+    fn fullscreen_whitelist_skips_fullscreen_block_but_respects_manual_blacklist() {
+        let mut cfg = AppConfig {
+            dnd_fullscreen_game: true,
+            dnd_fullscreen_video: true,
+            dnd_blacklist_enabled: true,
+            dnd_blacklist_processes: vec!["blockedapp".into()],
+            dnd_fullscreen_whitelist: vec!["yuanshen".into(), "chrome".into()],
+            ..Default::default()
+        };
+        // 白名单命中时跳过全屏游戏/视频拦截
+        assert_eq!(
+            evaluate_dnd_decision(&cfg, "YuanShen.exe", FullscreenKind::Game),
+            DndDecision::Allow
+        );
+        assert_eq!(
+            evaluate_dnd_decision(&cfg, "chrome.exe", FullscreenKind::Video),
+            DndDecision::Allow
+        );
+        // 未在白名单中的全屏游戏仍被拦截
+        assert!(matches!(
+            evaluate_dnd_decision(&cfg, "eldenring.exe", FullscreenKind::Game),
+            DndDecision::Fullscreen(_)
+        ));
+        // 若进程同时在手动黑名单与全屏白名单中，手动黑名单优先拦截
+        cfg.dnd_fullscreen_whitelist.push("blockedapp".into());
+        assert!(matches!(
+            evaluate_dnd_decision(&cfg, "BlockedApp.exe", FullscreenKind::Game),
+            DndDecision::Blacklist(_)
+        ));
     }
 }

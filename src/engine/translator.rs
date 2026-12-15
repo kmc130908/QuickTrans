@@ -62,9 +62,106 @@ pub fn supports_prompt_modes(cfg: &AppConfig) -> bool {
     if !cfg.engine.eq_ignore_ascii_case("api") {
         return true;
     }
-    !cfg.api_type.eq_ignore_ascii_case("baidu")
-        && !cfg.api_type.eq_ignore_ascii_case("youdao")
-        && !cfg.api_type.eq_ignore_ascii_case("google")
+    !matches!(
+        cfg.api_type.trim().to_ascii_lowercase().as_str(),
+        "baidu" | "youdao" | "google" | "bing" | "deepl" | "tencent"
+    )
+}
+
+const TRANSLATION_ONLY_MODEL_KEYWORDS: &[&str] = &[
+    "hy-mt",
+    "hunyuan-mt",
+    "hunyuanocr",
+    "hyocr",
+    "translategemma",
+    "sakura",
+    "plamo-translate",
+    "nllb",
+    "m2m100",
+    "opus-mt",
+];
+
+fn is_translation_only_model_name(name: &str) -> bool {
+    let lo = name.trim().to_ascii_lowercase();
+    if lo.is_empty() {
+        return false;
+    }
+    let norm = lo.replace('_', "-");
+    (lo.contains("plamo") && lo.contains("translate"))
+        || TRANSLATION_ONLY_MODEL_KEYWORDS
+            .iter()
+            .any(|kw| lo.contains(kw) || norm.contains(kw))
+}
+
+fn friendly_model_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        let p = std::path::Path::new(trimmed);
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && !stem.trim().is_empty()
+        {
+            return stem.trim().to_string();
+        }
+    }
+    trimmed
+        .strip_suffix(".gguf")
+        .or_else(|| trimmed.strip_suffix(".GGUF"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// 判断当前所选翻译引擎/模型是否支持润色与解释模式，并返回 `(是否支持, 当前模型或引擎显示名)`
+pub fn current_model_supports_polish_explain(cfg: &AppConfig) -> (bool, String) {
+    if cfg.engine.eq_ignore_ascii_case("api") {
+        let api_type = cfg.api_type.trim().to_ascii_lowercase();
+        let traditional = match api_type.as_str() {
+            "baidu" => Some("百度翻译"),
+            "youdao" => Some("有道智云"),
+            "google" => Some("谷歌免费翻译"),
+            "bing" => Some("必应翻译"),
+            "deepl" => Some("DeepL"),
+            "tencent" => Some("腾讯翻译"),
+            _ => None,
+        };
+        if let Some(engine_name) = traditional {
+            return (false, engine_name.to_string());
+        }
+        let model_label = if !cfg.api_model.trim().is_empty() {
+            friendly_model_label(&cfg.api_model)
+        } else if !cfg.active_profile.trim().is_empty() {
+            cfg.active_profile.trim().to_string()
+        } else {
+            "OpenAI 兼容 API".to_string()
+        };
+        if is_translation_only_model_name(&cfg.api_model) {
+            return (false, model_label);
+        }
+        return (true, model_label);
+    }
+
+    let raw_local = cfg.active_local_model_name().trim();
+    let label = if raw_local.is_empty() {
+        if cfg.is_vision_work_mode() {
+            "本地视觉模型".to_string()
+        } else {
+            "本地模型".to_string()
+        }
+    } else {
+        friendly_model_label(raw_local)
+    };
+    if is_translation_only_model_name(raw_local) {
+        (false, label)
+    } else {
+        (true, label)
+    }
+}
+
+/// 清理润色/解释输出中裸露的 Markdown 粗体星号 `**`，保留单星号与代码/数学符号
+pub fn strip_markdown_bold(text: &str) -> String {
+    text.replace("**", "")
 }
 
 pub fn is_single_english_word(text: &str) -> bool {
@@ -173,7 +270,7 @@ pub fn get_sampling_profile(
     }
     if lo.contains("gemma-3") || lo.contains("gemma3") {
         return SamplingProfile {
-            temperature: if is_trans { 0.25 } else { 0.45 },
+            temperature: 0.25,
             top_p: 0.85,
             top_k: 40,
             repeat_penalty: 1.05,
@@ -181,7 +278,7 @@ pub fn get_sampling_profile(
         };
     }
     SamplingProfile {
-        temperature: if is_trans { 0.30 } else { 0.55 },
+        temperature: if is_trans { 0.30 } else { 0.25 },
         top_p: 0.8,
         top_k: 20,
         repeat_penalty: 1.05,
@@ -193,13 +290,33 @@ pub fn build_prompt(text: &str, target_language: &str, mode: &str, word_dict: bo
     let lang = map_language_en(target_language);
 
     if mode.eq_ignore_ascii_case("polish") {
+        let src_lang_code = detect_tts_lang_code(text);
+        if src_lang_code == "zh" || is_mostly_chinese(text) {
+            return format!(
+                "仅用简体中文润色以下文本，保持原意、不要翻译成其他语言、不要添加任何解释或 Markdown 符号（如 **）。只输出润色后的正文：\n\n{text}"
+            );
+        }
+        let orig_lang_en = match src_lang_code {
+            "ja" => "Japanese",
+            "ko" => "Korean",
+            "ru" => "Russian",
+            "fr" => "French",
+            "de" => "German",
+            "es" => "Spanish",
+            "pt" => "Portuguese",
+            "it" => "Italian",
+            "ar" => "Arabic",
+            "th" => "Thai",
+            "vi" => "Vietnamese",
+            _ => "English",
+        };
         return format!(
-            "Rewrite and polish the following text to make it natural, clear, and idiomatic in its original language. Reply with the polished text only, without explanations or preamble.\n\n{text}"
+            "Rewrite and polish the following text ONLY in its original language ({orig_lang_en}) to make it natural, clear, and idiomatic. Keep the exact original meaning, do NOT translate it into another language, and do NOT add explanations, preamble, or Markdown symbols (such as **). Reply with the polished text only:\n\n{text}"
         );
     }
     if mode.eq_ignore_ascii_case("explain") {
         return format!(
-            "Explain the following text, term, or code snippet concisely in {lang}. Be direct and structured, without unnecessary preamble.\n\n{text}"
+            "Explain the following text, term, or code snippet concisely in {lang}. Be direct and structured, without unnecessary preamble or Markdown bold markers (**).\n\n{text}"
         );
     }
     if word_dict && is_single_english_word(text) {
@@ -1083,6 +1200,8 @@ fn trim_trailing_tgt_marker_prefix(s: &str) -> &str {
 
 #[derive(Clone, Debug)]
 pub enum TranslateEvent {
+    Queued,
+    Started,
     SourceProgress(String),
     SourceComplete(String),
     Chunk(String),
@@ -1184,19 +1303,38 @@ async fn stream_openai(
     } else {
         format!("{base}/chat/completions")
     };
-    let payload = json!({
+    let base_lo = base.to_ascii_lowercase();
+    let model_lo = cfg.api_model.trim().to_ascii_lowercase();
+    let api_temp = if mode.eq_ignore_ascii_case("translate") {
+        0.3
+    } else {
+        0.25
+    };
+    let mut payload = json!({
         "model": cfg.api_model,
         "messages": [{ "role": "user", "content": build_prompt(text, target, mode, allow_word_dict) }],
         "stream": true,
-        "temperature": 0.3,
-        "max_tokens": 1024
+        "temperature": api_temp,
+        "max_tokens": 2048
     });
+    if let Some(obj) = payload.as_object_mut() {
+        if base_lo.contains("bigmodel.cn") {
+            obj.insert("thinking".into(), json!({ "type": "disabled" }));
+        } else if base_lo.contains("dashscope.aliyuncs.com")
+            || base_lo.contains("siliconflow")
+            || (model_lo.contains("qwen3")
+                && !base_lo.contains("openai.com")
+                && !base_lo.contains("deepseek.com"))
+        {
+            obj.insert("enable_thinking".into(), json!(false));
+        }
+    }
     let key = if cfg.api_key.trim().is_empty() {
         None
     } else {
         Some(cfg.api_key.trim())
     };
-    post_sse_stream(&url, &payload, key, false, false, tx).await
+    post_sse_stream(&url, &payload, key, false, true, tx).await
 }
 
 /// 视觉一体模型流式识图直译：
@@ -1899,6 +2037,96 @@ mod tests {
         assert_eq!(p_hy.temperature, 0.20);
         let p_vis = get_sampling_profile(Some("Qwen3-VL-4B"), "translate", true);
         assert_eq!(p_vis.temperature, 0.15);
+        let p_polish = get_sampling_profile(Some("Qwen3-4B-Instruct"), "polish", false);
+        assert_eq!(p_polish.temperature, 0.25);
+        let p_explain = get_sampling_profile(Some("gemma-3-4b-it"), "explain", false);
+        assert_eq!(p_explain.temperature, 0.25);
+    }
+
+    #[test]
+    fn polish_explain_capability_prompt_and_markdown_cleanup_work() {
+        // 1. 传统翻译引擎
+        for (api_type, expect_name) in [
+            ("baidu", "百度翻译"),
+            ("youdao", "有道智云"),
+            ("google", "谷歌免费翻译"),
+            ("bing", "必应翻译"),
+            ("deepl", "DeepL"),
+            ("tencent", "腾讯翻译"),
+        ] {
+            let cfg = AppConfig {
+                engine: "api".into(),
+                api_type: api_type.into(),
+                ..Default::default()
+            };
+            let (ok, name) = current_model_supports_polish_explain(&cfg);
+            assert!(!ok, "{api_type} should not support polish/explain");
+            assert_eq!(name, expect_name);
+        }
+
+        // 2. 纯翻译专用本地模型（含自定义 .gguf 路径）
+        for model in [
+            "HY-MT1.5-1.8B-Q4_K_M",
+            "Hunyuan-MT-7B-Q4_K_M",
+            "HunyuanOCR-1B",
+            "hyocr-v1",
+            "translategemma-4b-it-Q4_K_M",
+            "Sakura-14B-Qwen2.5-v1.0",
+            "D:\\Models\\plamo-2-translate-Q4_K_M.gguf",
+            "nllb-200-distilled-600M",
+            "m2m100_418M",
+            "opus-mt-en-zh",
+        ] {
+            let cfg = AppConfig {
+                engine: "local".into(),
+                local_work_mode: "text_ocr".into(),
+                selected_model: model.into(),
+                ..Default::default()
+            };
+            let (ok, label) = current_model_supports_polish_explain(&cfg);
+            assert!(!ok, "{model} should be recognized as translation-only");
+            assert!(!label.is_empty());
+        }
+
+        // 3. 通用本地模型与云端 LLM API
+        for model in [
+            "Qwen3-4B-Instruct-Q4_K_M",
+            "gemma-3-4b-it-Q4_K_M",
+            "Llama-3.2-3B-Instruct",
+            "DeepSeek-R1-Distill-Qwen-7B",
+            "GLM-4-9B-Chat",
+        ] {
+            let cfg = AppConfig {
+                engine: "local".into(),
+                local_work_mode: "text_ocr".into(),
+                selected_model: model.into(),
+                ..Default::default()
+            };
+            let (ok, _) = current_model_supports_polish_explain(&cfg);
+            assert!(ok, "{model} should support polish/explain");
+        }
+
+        let api_llm = AppConfig {
+            engine: "api".into(),
+            api_type: "openai".into(),
+            api_model: "gpt-4o-mini".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            current_model_supports_polish_explain(&api_llm),
+            (true, "gpt-4o-mini".to_string())
+        );
+
+        // 4. 中文润色 Prompt 显式要求简体中文且禁 Markdown 符号
+        let zh_polish = build_prompt("今天天气很好，我想出去走走。", "英语", "polish", false);
+        assert!(zh_polish.contains("仅用简体中文润色"));
+        assert!(zh_polish.contains("不要翻译成其他语言"));
+
+        // 5. Markdown 粗体星号清理保留单星号与代码表达式
+        assert_eq!(
+            strip_markdown_bold("**核心结论**：复杂度为 O(n * log n)，**无需**额外空间。"),
+            "核心结论：复杂度为 O(n * log n)，无需额外空间。"
+        );
     }
 
     #[test]

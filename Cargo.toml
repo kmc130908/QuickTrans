@@ -1,6 +1,6 @@
 [package]
 name = "quicktrans-gpui"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 
 [[bin]]
@@ -26,6 +26,7 @@ sha2 = "0.10"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp", "bmp", "gif"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"] }
 windows = { version = "0.61", features = [
     "Foundation",
     "Foundation_Collections",
