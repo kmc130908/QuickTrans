@@ -89,9 +89,11 @@ impl WelcomeWindow {
     }
 
     fn finish(&self, window: &mut Window, open_components: bool) {
-        self.rt.update_config(|c| {
+        if let Err(e) = self.rt.update_config(|c| {
             c.welcome_shown = true;
-        });
+        }) {
+            crate::core::logger::log(format!("save welcome_shown failed: {e}"));
+        }
         if open_components {
             let _ = self.rt.native_tx.try_send(NativeEvent::OpenComponents(None));
         }

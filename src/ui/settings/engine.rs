@@ -76,17 +76,24 @@ impl SettingsWindow {
                     .primary()
                     .label(if is_active { "当前使用" } else { "选用" })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.rt.switch_model_instant(&m_name, is_vision);
-                        if is_vision {
-                            this.draft.selected_vision_model = m_name.clone();
-                        } else {
-                            this.draft.selected_model = m_name.clone();
+                        match this.rt.switch_model_instant(&m_name, is_vision) {
+                            Ok(_) => {
+                                if is_vision {
+                                    this.draft.selected_vision_model = m_name.clone();
+                                } else {
+                                    this.draft.selected_model = m_name.clone();
+                                }
+                                this.draft.engine = "local".into();
+                                this.draft.local_work_mode =
+                                    if is_vision { "vision" } else { "text_ocr" }.into();
+                                this.status_hint =
+                                    Some(SharedString::from(format!("已切换至 {m_name}")));
+                                this.mark_external_saved(cx);
+                            }
+                            Err(err) => {
+                                this.mark_save_failed(err, cx);
+                            }
                         }
-                        this.draft.engine = "local".into();
-                        this.draft.local_work_mode =
-                            if is_vision { "vision" } else { "text_ocr" }.into();
-                        this.status_hint = Some(SharedString::from(format!("已切换至 {m_name}")));
-                        this.mark_external_saved(cx);
                     }))
                     .into_any_element();
                 let hide_btn = Button::new(("model-hide", idx))

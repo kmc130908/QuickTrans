@@ -828,6 +828,8 @@
   "Str_AutoSaveUndone": "已撤销本次修改",
   "Str_AutoSaveIdle": "自动保存已开启",
   "Str_AutoSaveIdleChangedFmt": "自动保存已开启 · 已改 {0} 项",
+  "Str_AutoSaveFailedFmt": "自动保存失败：{0}",
+  "Str_MsgCorruptConfigReset": "配置文件已损坏，已备份为 .bad 并恢复默认设置",
   "Str_BtnUndoSession": "撤销本次修改",
   "Str_P5LblRepo": "项目仓库",
   "Str_BtnOpen": "打开"

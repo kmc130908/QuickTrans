@@ -15,8 +15,23 @@ use uuid::Uuid;
 use crate::core::config::AppConfig;
 use crate::core::logger;
 
-pub const PIPE_NAME: &str = "QuickTrans_OcrWorker_v1";
+pub const PIPE_NAME_PREFIX: &str = "QuickTrans_OcrWorker_";
 const ORT_DLL_NAME: &str = "onnxruntime.dll";
+
+/// 当前父进程专属会话命名管道名（带父进程 PID + 128-bit 随机后缀，防同机命名抢占与跨进程伪造调用）
+pub fn session_pipe_name() -> &'static str {
+    static SESSION_PIPE: OnceLock<String> = OnceLock::new();
+    SESSION_PIPE.get_or_init(|| {
+        let pid = std::process::id();
+        let nonce = &Uuid::new_v4().simple().to_string()[..16];
+        format!("{PIPE_NAME_PREFIX}{pid}_{nonce}")
+    })
+}
+
+/// 离线 OCR 专用临时截图白名单目录（`%TEMP%\QuickTrans\`）
+pub fn ocr_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("QuickTrans")
+}
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_PING_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -243,13 +258,18 @@ pub async fn recognize_png_bytes(
     let model = resolve_selected_ocr_model(base_dir, cfg)
         .ok_or_else(|| "未找到离线 OCR 模型，请先在下载中心安装 PP-OCR 模型".to_string())?;
 
-    let temp_img = std::env::temp_dir().join(format!("qt_ocr_{}.png", Uuid::new_v4().simple()));
+    let temp_dir = ocr_temp_dir();
+    let temp_img = temp_dir.join(format!("qt_ocr_{}.png", Uuid::new_v4().simple()));
+    let write_dir = temp_dir;
     let write_path = temp_img.clone();
     let bytes_owned = png_bytes.to_vec();
-    tokio::task::spawn_blocking(move || fs::write(&write_path, &bytes_owned))
-        .await
-        .map_err(|e| format!("写入临时图片任务异常：{e}"))?
-        .map_err(|e| format!("写入临时图片失败：{e}"))?;
+    tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&write_dir)?;
+        fs::write(&write_path, &bytes_owned)
+    })
+    .await
+    .map_err(|e| format!("写入临时图片任务异常：{e}"))?
+    .map_err(|e| format!("写入临时图片失败：{e}"))?;
 
     let eff_idle = effective_idle_seconds(cfg);
     let res = if eff_idle == 0 {
@@ -364,6 +384,8 @@ async fn run_via_pipe(
     }
 
     if !ping_ok {
+        let pipe_name = session_pipe_name();
+        let parent_pid = std::process::id();
         let spawn_res = Command::new(worker_exe)
             .current_dir(ort_dll.parent().unwrap_or_else(|| Path::new(".")))
             .creation_flags(CREATE_NO_WINDOW)
@@ -373,7 +395,8 @@ async fn run_via_pipe(
             .args([
                 "--ocr-worker",
                 &format!("--ort-dll={}", ort_dll.display()),
-                &format!("--pipe={PIPE_NAME}"),
+                &format!("--pipe={pipe_name}"),
+                &format!("--parent-pid={parent_pid}"),
                 &format!("--idle-seconds={idle_seconds}"),
                 &format!("--model-dir={}", model_dir.display()),
                 &format!("--use-cls={}", if use_cls { "1" } else { "0" }),
@@ -431,6 +454,8 @@ pub async fn prewarm_worker(base_dir: &Path, cfg: &AppConfig) {
         return;
     }
     let pipe_idle = if eff_idle < 0 { 0 } else { eff_idle };
+    let pipe_name = session_pipe_name();
+    let parent_pid = std::process::id();
     let _ = Command::new(&worker_exe)
         .current_dir(ort_dll.parent().unwrap_or_else(|| Path::new(".")))
         .creation_flags(CREATE_NO_WINDOW)
@@ -440,7 +465,8 @@ pub async fn prewarm_worker(base_dir: &Path, cfg: &AppConfig) {
         .args([
             "--ocr-worker",
             &format!("--ort-dll={}", ort_dll.display()),
-            &format!("--pipe={PIPE_NAME}"),
+            &format!("--pipe={pipe_name}"),
+            &format!("--parent-pid={parent_pid}"),
             &format!("--idle-seconds={pipe_idle}"),
             &format!("--model-dir={}", model.dir_path.display()),
             &format!("--use-cls={}", if cfg.ocr_use_cls { "1" } else { "0" }),
@@ -466,7 +492,7 @@ async fn send_pipe_json_timeout(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Option<String> {
-    let pipe_path = format!(r"\\.\pipe\{PIPE_NAME}");
+    let pipe_path = format!(r"\\.\pipe\{}", session_pipe_name());
     let deadline = Instant::now() + connect_timeout;
 
     let client = loop {
@@ -560,6 +586,10 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].display_name, "PP-OCRv5-mobile");
         assert!(models[0].has_cls());
+
+        let pipe = session_pipe_name();
+        assert!(pipe.starts_with(&format!("{PIPE_NAME_PREFIX}{}_", std::process::id())));
+        assert!(pipe.len() > PIPE_NAME_PREFIX.len() + 16);
 
         let _ = fs::remove_dir_all(&dir);
     }

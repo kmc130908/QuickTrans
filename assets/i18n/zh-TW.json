@@ -828,6 +828,8 @@
   "Str_AutoSaveUndone": "已撤銷本次修改",
   "Str_AutoSaveIdle": "自動儲存已開啟",
   "Str_AutoSaveIdleChangedFmt": "自動儲存已開啟 · 已改 {0} 項",
+  "Str_AutoSaveFailedFmt": "自動儲存失敗：{0}",
+  "Str_MsgCorruptConfigReset": "設定檔已損毀，已備份為 .bad 並恢復預設設定",
   "Str_BtnUndoSession": "撤銷本次修改",
   "Str_P5LblRepo": "專案倉庫",
   "Str_BtnOpen": "開啟"

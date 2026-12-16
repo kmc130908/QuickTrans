@@ -1,10 +1,11 @@
 //! 纯 Rust 离线 PP-OCRv4/v5/v6 ONNX 推理子进程（`--ocr-worker`）：
 //! - 通过 `ort` (`load-dynamic`) 按需动态加载 `ocr-engine/onnxruntime.dll`，主 GUI 进程零加载开销；
 //! - 显式关闭 CPU MemArena 与 MemPattern、限制线程数，配合闲置超时自动退出由 OS 100% 回收内存；
-//! - 完整兼容 Named Pipe `QuickTrans_OcrWorker_v1` JSON 协议及 `--once` / `--run-once` 单次推理模式。
+//! - 命名管道带父进程 PID + 会话随机后缀，服务端校验 `GetNamedPipeClientProcessId` 与截图白名单目录（`%TEMP%\QuickTrans\` 或程序目录）。
 
 use std::fs;
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -19,9 +20,11 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::value::{Tensor, ValueType};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::ServerOptions;
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 
-use super::ocr_worker::PIPE_NAME;
+use super::ocr_worker::{PIPE_NAME_PREFIX, ocr_temp_dir};
 
 const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -859,13 +862,109 @@ fn emit_stdout_json(v: &Value) {
     let _ = out.flush();
 }
 
+fn parse_parent_pid_from_pipe_name(pipe_name: &str) -> Option<u32> {
+    let rest = pipe_name.strip_prefix(PIPE_NAME_PREFIX)?;
+    let (pid_str, nonce) = rest.split_once('_')?;
+    if nonce.trim().is_empty() {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+fn is_safe_pipe_token(pipe_name: &str) -> bool {
+    !pipe_name.is_empty()
+        && pipe_name.starts_with(PIPE_NAME_PREFIX)
+        && !pipe_name.contains(['\\', '/', ':'])
+}
+
+fn verify_pipe_client_pid(server: &NamedPipeServer, expected_parent_pid: u32) -> bool {
+    if expected_parent_pid == 0 {
+        return false;
+    }
+    let mut client_pid: u32 = 0;
+    let ok = unsafe {
+        GetNamedPipeClientProcessId(HANDLE(server.as_raw_handle()), &mut client_pid).is_ok()
+    };
+    ok && client_pid == expected_parent_pid
+}
+
+fn normalize_canonical_win_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn canonicalize_allowed_root(root: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(root) {
+        return Some(canon);
+    }
+    let parent = root.parent()?;
+    let leaf = root.file_name()?;
+    fs::canonicalize(parent).ok().map(|p| p.join(leaf))
+}
+
+fn default_allowed_ocr_image_roots(dll_path: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![ocr_temp_dir()];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.to_path_buf());
+    }
+    if let Ok(home) = std::env::var("QUICKTRANS_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(app_dir) = dll_path.parent().and_then(|p| p.parent()) {
+        roots.push(app_dir.to_path_buf());
+    }
+    roots
+}
+
+/// 经 `fs::canonicalize` 校验截图路径必须位于允许的白名单目录（`%TEMP%\QuickTrans\` 或程序目录）内
+pub(crate) fn validate_ocr_image_path(
+    image_path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let canon_img = fs::canonicalize(image_path).map_err(|e| {
+        format!("找不到或无法解析截图路径（{}）：{e}", image_path.display())
+    })?;
+    if !canon_img.is_file() {
+        return Err(format!("截图路径不是普通文件：{}", image_path.display()));
+    }
+    let norm_img = normalize_canonical_win_path(&canon_img);
+
+    for root in allowed_roots {
+        let Some(canon_root) = canonicalize_allowed_root(root) else {
+            continue;
+        };
+        let norm_root = normalize_canonical_win_path(&canon_root);
+        let prefix = format!("{}\\", norm_root.trim_end_matches('\\'));
+        if norm_img.starts_with(&prefix) {
+            return Ok(canon_img);
+        }
+    }
+
+    Err("安全拦截：拒绝访问临时截图目录（%TEMP%\\QuickTrans\\）或程序目录以外的图片路径".into())
+}
+
 /// `--ocr-worker` 子进程主入口（在 `main()` 最开头被拦截调用，不初始化 GPUI、不抢占单实例互斥锁）
 pub fn run_cli(args: &[String]) -> i32 {
     let model_dir = get_arg(args, "--model-dir");
     let image_path = get_arg(args, "--image");
-    let pipe_name = get_arg(args, "--pipe")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| PIPE_NAME.to_string());
+    let pipe_arg = get_arg(args, "--pipe")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let parent_pid_arg = get_arg(args, "--parent-pid")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 0);
     let dll_override = get_arg(args, "--ort-dll");
     let once = args
         .iter()
@@ -888,6 +987,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let allowed_roots = default_allowed_ocr_image_roots(&dll_path);
 
     let env = match ort::init_from(&dll_path) {
         Ok(builder) => match builder.build() {
@@ -922,8 +1022,15 @@ pub fn run_cli(args: &[String]) -> i32 {
             emit_stdout_json(&json!({ "ok": false, "error": "缺少 --image 参数" }));
             return 2;
         };
+        let canon_img = match validate_ocr_image_path(Path::new(&img_str), &allowed_roots) {
+            Ok(p) => p,
+            Err(e) => {
+                emit_stdout_json(&json!({ "ok": false, "error": e }));
+                return 2;
+            }
+        };
         let t0 = Instant::now();
-        let res = pipeline.recognize_file(Path::new(&img_str));
+        let res = pipeline.recognize_file(&canon_img);
         emit_stdout_json(&json!({
             "ok": res.ok,
             "text": res.text,
@@ -933,6 +1040,17 @@ pub fn run_cli(args: &[String]) -> i32 {
         }));
         return if res.ok { 0 } else { 1 };
     }
+
+    let Some(pipe_name) = pipe_arg.filter(|s| is_safe_pipe_token(s)) else {
+        emit_stdout_json(&json!({ "ok": false, "error": "缺少或非法的 --pipe 会话管道名" }));
+        return 2;
+    };
+    let Some(expected_parent_pid) =
+        parent_pid_arg.or_else(|| parse_parent_pid_from_pipe_name(&pipe_name))
+    else {
+        emit_stdout_json(&json!({ "ok": false, "error": "缺少父进程 PID 绑定参数" }));
+        return 2;
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -948,11 +1066,23 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
 
-    rt.block_on(run_pipe_server(pipeline, &pipe_name, idle_seconds));
+    rt.block_on(run_pipe_server(
+        pipeline,
+        &pipe_name,
+        expected_parent_pid,
+        idle_seconds,
+        allowed_roots,
+    ));
     0
 }
 
-async fn run_pipe_server(mut pipeline: OcrPipeline, pipe_name: &str, idle_seconds: i64) {
+async fn run_pipe_server(
+    mut pipeline: OcrPipeline,
+    pipe_name: &str,
+    expected_parent_pid: u32,
+    idle_seconds: i64,
+    allowed_roots: Vec<PathBuf>,
+) {
     let pipe_path = format!(r"\\.\pipe\{pipe_name}");
     let last_used_ms = Arc::new(AtomicI64::new(now_epoch_ms()));
     let busy = Arc::new(AtomicBool::new(false));
@@ -991,6 +1121,12 @@ async fn run_pipe_server(mut pipeline: OcrPipeline, pipe_name: &str, idle_second
             continue;
         }
 
+        // 强制校验命名管道对端进程 PID 必须等于父进程 PID，防止同机其他进程投递恶意请求
+        if !verify_pipe_client_pid(&server, expected_parent_pid) {
+            let _ = server.disconnect();
+            continue;
+        }
+
         let mut reader = BufReader::new(server);
         let mut req_line = String::new();
         let read_ok = matches!(
@@ -1007,6 +1143,7 @@ async fn run_pipe_server(mut pipeline: OcrPipeline, pipe_name: &str, idle_second
             req_line.trim(),
             &busy,
             &last_used_ms,
+            &allowed_roots,
         );
 
         let reply_line = format!("{reply_json}\n");
@@ -1025,6 +1162,7 @@ fn handle_pipe_request(
     req_line: &str,
     busy: &AtomicBool,
     last_used_ms: &AtomicI64,
+    allowed_roots: &[PathBuf],
 ) -> (String, bool) {
     let doc: Value = match serde_json::from_str(req_line) {
         Ok(v) => v,
@@ -1066,9 +1204,15 @@ fn handle_pipe_request(
                 false,
             );
         }
+        let canon_img = match validate_ocr_image_path(Path::new(img), allowed_roots) {
+            Ok(p) => p,
+            Err(e) => {
+                return (json!({ "ok": false, "error": e }).to_string(), false);
+            }
+        };
         busy.store(true, Ordering::Release);
         let t0 = Instant::now();
-        let res = pipeline.recognize_file(Path::new(img));
+        let res = pipeline.recognize_file(&canon_img);
         busy.store(false, Ordering::Release);
         last_used_ms.store(now_epoch_ms(), Ordering::Release);
         return (
@@ -1118,5 +1262,80 @@ mod tests {
         assert_eq!(boxes[0].y1, 10);
         assert_eq!(boxes[1].x1, 100);
         assert_eq!(boxes[2].y1, 60);
+    }
+
+    #[test]
+    fn pipe_token_validation_and_ocr_image_path_whitelist_work() {
+        assert_eq!(
+            parse_parent_pid_from_pipe_name("QuickTrans_OcrWorker_4242_abcdef123456"),
+            Some(4242)
+        );
+        assert_eq!(
+            parse_parent_pid_from_pipe_name("QuickTrans_OcrWorker_v1"),
+            None
+        );
+        assert!(is_safe_pipe_token("QuickTrans_OcrWorker_4242_abcdef123456"));
+        assert!(!is_safe_pipe_token(r"..\QuickTrans_OcrWorker_4242_abc"));
+
+        let base = std::env::temp_dir().join(format!("qt_ocr_wl_{}", uuid::Uuid::new_v4()));
+        let temp_qt = base.join("Temp").join("QuickTrans");
+        let temp_evil = base.join("Temp").join("QuickTransEvil");
+        let app_dir = base.join("AppDir");
+        let outside_dir = base.join("Outside");
+        fs::create_dir_all(&temp_qt).unwrap();
+        fs::create_dir_all(&temp_evil).unwrap();
+        fs::create_dir_all(app_dir.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let ok_temp_img = temp_qt.join("qt_ocr_1.png");
+        let ok_app_img = app_dir.join("sub").join("sample.png");
+        let evil_prefix_img = temp_evil.join("qt_ocr_2.png");
+        let outside_img = outside_dir.join("secret.png");
+        for p in [&ok_temp_img, &ok_app_img, &evil_prefix_img, &outside_img] {
+            fs::write(p, b"png").unwrap();
+        }
+
+        let roots = vec![temp_qt.clone(), app_dir.clone()];
+
+        // 1. 白名单目录内（%TEMP%\QuickTrans\ 与程序目录）合法放行
+        assert!(validate_ocr_image_path(&ok_temp_img, &roots).is_ok());
+        assert!(validate_ocr_image_path(&ok_app_img, &roots).is_ok());
+
+        // 2. 同前缀兄弟目录（QuickTransEvil）必须拒绝
+        assert!(validate_ocr_image_path(&evil_prefix_img, &roots).is_err());
+
+        // 3. `..` 路径穿越到白名单目录外必须拒绝
+        let traversal = temp_qt.join("..").join("..").join("Outside").join("secret.png");
+        assert!(validate_ocr_image_path(&traversal, &roots).is_err());
+
+        // 4. 任意外部绝对路径必须拒绝
+        assert!(validate_ocr_image_path(&outside_img, &roots).is_err());
+
+        // 5. 服务端连接 PID 校验：绑定父进程 PID 后能真实通过 GetNamedPipeClientProcessId 验证本进程客户端
+        let pipe_name = format!(
+            "QuickTrans_OcrWorker_{}_{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = ServerOptions::new()
+                .max_instances(1)
+                .create(&pipe_path)
+                .unwrap();
+            let client = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&pipe_path)
+                .unwrap();
+            server.connect().await.unwrap();
+            assert!(verify_pipe_client_pid(&server, std::process::id()));
+            assert!(!verify_pipe_client_pid(&server, std::process::id().wrapping_add(1)));
+            drop(client);
+        });
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

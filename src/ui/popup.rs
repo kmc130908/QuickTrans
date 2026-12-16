@@ -804,7 +804,7 @@ impl TranslatePopup {
                                 }
                                 if !yielded_now {
                                     let behind = fg_is_aux
-                                        .then(|| windows::Win32::Foundation::HWND(fg as *mut _));
+                                        .then_some(windows::Win32::Foundation::HWND(fg as *mut _));
                                     win_bridge::yield_popup_topmost(behind);
                                 }
                                 view.topmost_yielded = true;
@@ -2183,8 +2183,16 @@ impl Render for TranslatePopup {
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let next = this.quick_langs_draft.clone();
-                                        this.quick_langs = next.clone();
-                                        this.rt.update_config(|c| c.quick_languages = next);
+                                        match this.rt.update_config(|c| c.quick_languages = next.clone()) {
+                                            Ok(_) => {
+                                                this.quick_langs = next;
+                                            }
+                                            Err(e) => {
+                                                crate::core::logger::log(format!(
+                                                    "save quick_languages failed: {e}"
+                                                ));
+                                            }
+                                        }
                                         this.editing_quick_langs = false;
                                         cx.notify();
                                     })),

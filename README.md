@@ -1,4 +1,4 @@
-# QuickTrans v3.1.0
+# QuickTrans v3.1.1
 
 Windows 轻量原生桌面划词翻译工具（**Rust + GPUI + llama.cpp Vulkan + ONNX Runtime**），彻底零 `.NET` 运行时依赖、开箱即用，支持本地离线纯文本/视觉一体大模型、纯 Rust 离线 PP-OCRv5/v6 与多套在线接口，闲置自动回收工作集内存。
 
@@ -17,7 +17,7 @@ Windows 轻量原生桌面划词翻译工具（**Rust + GPUI + llama.cpp Vulkan 
 
 ## 快速开始
 
-1. **下载安装**：前往 [Releases](https://github.com/kmc130908/QuickTrans/releases) 下载 `QuickTrans-Setup-3.1.0.exe` 安装包，或下载 `QuickTrans-3.1.0-win-x64.zip` 便携解压使用（**无需安装 .NET 运行时**；旧版本用户可直接在托盘或设置页点击「检查更新」无缝升级，自动继承原有配置与本地模型）。
+1. **下载安装**：前往 [Releases](https://github.com/kmc130908/QuickTrans/releases) 下载 `QuickTrans-Setup-3.1.1.exe` 安装包，或下载 `QuickTrans-3.1.1-win-x64.zip` 便携解压使用（**无需安装 .NET 运行时**；旧版本用户可直接在托盘或设置页点击「检查更新」无缝升级，自动继承原有配置与本地模型）。
 2. **准备模型 / 接口**：安装后在「模型下载与管理」按需下载纯文本（9 款）、视觉一体（11 款）或离线 OCR（9 款）模型；也可在「设置 → 在线接口」一键填入常见 OpenAI 兼容接口并填写 API Key 使用。
 3. **常用快捷键**：
 

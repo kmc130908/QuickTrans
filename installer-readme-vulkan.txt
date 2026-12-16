@@ -1,8 +1,8 @@
-QuickTrans v3.0.0 安装说明（Rust 原生单文件 Vulkan 版）
+QuickTrans v3.1.1 安装说明（Rust 原生单文件 Vulkan 版）
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-v3.0.0 为 Rust + GPUI 原生单文件版本，零 .NET 运行时依赖，安装完成即可直接运行：
+v3.1.1 为 Rust + GPUI 原生单文件版本，内置离线 OCR 运行时（onnxruntime.dll），零 .NET 运行时依赖，安装完成即可直接运行：
   · 内置主程序与精简 Vulkan 推理引擎，同时支持 NVIDIA / AMD / Intel GPU 加速与 CPU 兜底
   · 无需安装 .NET 8 桌面运行时，极低后台待机内存，兼容旧版 config.json 与本地历史记录
 

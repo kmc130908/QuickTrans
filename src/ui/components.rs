@@ -178,12 +178,14 @@ impl ComponentWindow {
                 if let SelectEvent::Confirm(Some(val)) = ev {
                     let k = val.clone();
                     let tab_k = TAB_KINDS[this.active_tab];
-                    this.rt.update_config(|c| match tab_k {
+                    if let Err(e) = this.rt.update_config(|c| match tab_k {
                         "model" => c.comp_sort_text = k,
                         "ocr-model" => c.comp_sort_ocr = k,
                         "vision-model" => c.comp_sort_vision = k,
                         _ => {}
-                    });
+                    }) {
+                        crate::core::logger::log(format!("save component sort order failed: {e}"));
+                    }
                     cx.notify();
                 }
             },
@@ -726,13 +728,17 @@ impl Render for ComponentWindow {
                                         i18n::t("Str_CompSourceGlobal")
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rt.update_config(|c| {
+                                        if let Err(e) = this.rt.update_config(|c| {
                                             c.download_source = if c.download_source == "cn" {
                                                 "global".into()
                                             } else {
                                                 "cn".into()
                                             };
-                                        });
+                                        }) {
+                                            crate::core::logger::log(format!(
+                                                "save download_source failed: {e}"
+                                            ));
+                                        }
                                         cx.notify();
                                     })),
                             ),

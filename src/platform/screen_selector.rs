@@ -133,7 +133,7 @@ impl GdiBuffers {
             let snap_slice = std::slice::from_raw_parts(snap_ptr as *const u8, byte_len);
             let dim_slice = std::slice::from_raw_parts_mut(dim_ptr as *mut u8, byte_len);
             for (src_px, dst_px) in snap_slice
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .zip(dim_slice.chunks_exact_mut(4))
             {
                 dst_px[0] = ((src_px[0] as u16 * 140) >> 8) as u8;
@@ -222,7 +222,7 @@ impl GdiBuffers {
             let dst_off = row * w * 4;
             let src_row = &src_all[src_off..src_off + w * 4];
             let dst_row = &mut rgba[dst_off..dst_off + w * 4];
-            for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (sp, dp) in src_row.as_chunks::<4>().0.iter().zip(dst_row.chunks_exact_mut(4)) {
                 dp[0] = sp[2]; // R
                 dp[1] = sp[1]; // G
                 dp[2] = sp[0]; // B

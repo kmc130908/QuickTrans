@@ -2,7 +2,7 @@
 ; 内置精简 Vulkan 引擎：支持 NVIDIA / AMD / Intel GPU 加速，并保留 CPU 兜底
 
 #define AppName "QuickTrans"
-#define AppVersion "3.1.0"
+#define AppVersion "3.1.1"
 #define AppExe "QuickTrans.exe"
 
 [Setup]

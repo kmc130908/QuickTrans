@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use base64::Engine as _;
+use jiff::Zoned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -548,17 +549,27 @@ impl AppConfig {
                 }
             }
         }
-        backup_corrupt_config(path);
+        if let Some(_bad_path) = backup_corrupt_config(path) {
+            notify_corrupt_config_recovered();
+        }
         let mut def = Self::default();
         def.normalize();
         def
     }
 
     pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
+        self.save_to_with_encryptor(path, dpapi_encrypt_secret)
+    }
+
+    fn save_to_with_encryptor(
+        &mut self,
+        path: &Path,
+        enc: impl FnMut(&str) -> io::Result<String>,
+    ) -> io::Result<()> {
         self.sync_tts_voices();
         self.sync_active_profile_to_top_level();
         let mut to_save = self.clone();
-        to_save.encrypt_secrets();
+        to_save.encrypt_secrets_with(enc)?;
         let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -579,11 +590,15 @@ impl AppConfig {
         Err(err)
     }
 
-    fn encrypt_secrets(&mut self) {
-        self.api_key = dpapi_encrypt_secret(&self.api_key);
+    fn encrypt_secrets_with(
+        &mut self,
+        mut enc: impl FnMut(&str) -> io::Result<String>,
+    ) -> io::Result<()> {
+        self.api_key = enc(&self.api_key)?;
         for prof in &mut self.api_profiles {
-            prof.api_key = dpapi_encrypt_secret(&prof.api_key);
+            prof.api_key = enc(&prof.api_key)?;
         }
+        Ok(())
     }
 
     fn decrypt_secrets(&mut self) {
@@ -734,16 +749,100 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn backup_corrupt_config(path: &Path) {
-    if path.exists() {
-        let mut os = path.as_os_str().to_os_string();
-        os.push(".bad");
-        let bad = PathBuf::from(os);
-        // 与原版一致：已存在 .bad 不覆盖，避免冲掉首次现场
-        if !bad.exists() {
-            let _ = fs::copy(path, &bad);
-            logger::log(format!("Backed up corrupt config to {}", bad.display()));
+const MAX_CORRUPT_CONFIG_BACKUPS: usize = 3;
+
+fn format_bad_backup_timestamp() -> String {
+    let dt = Zoned::now().datetime();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let prefix = format!("{file_name}.bad-");
+    let ts = format_bad_backup_timestamp();
+    let ts_prefix = format!("{prefix}{ts}");
+
+    // 若同一秒内已有备份（含已被滚动清理掉首份无后缀文件的情况），取当前最大序号 + 1（零填充 3 位保证字典序严格等于时间序）
+    let mut max_same_sec_seq: Option<u32> = None;
+    if let Ok(rd) = fs::read_dir(parent) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(rest) = name.strip_prefix(&ts_prefix)
+            {
+                if rest.is_empty() {
+                    max_same_sec_seq = Some(max_same_sec_seq.unwrap_or(0));
+                } else if let Some(num_str) = rest.strip_prefix('-')
+                    && let Ok(n) = num_str.parse::<u32>()
+                {
+                    max_same_sec_seq = Some(max_same_sec_seq.map_or(n, |cur| cur.max(n)));
+                }
+            }
         }
+    }
+
+    let bad = match max_same_sec_seq {
+        None => parent.join(&ts_prefix),
+        Some(n) => parent.join(format!("{ts_prefix}-{:03}", n.saturating_add(1))),
+    };
+
+    if let Err(e) = fs::copy(path, &bad) {
+        logger::log(format!(
+            "Failed to back up corrupt config {} -> {}: {e}",
+            path.display(),
+            bad.display()
+        ));
+        return None;
+    }
+    logger::log(format!("Backed up corrupt config to {}", bad.display()));
+
+    // 滚动保留最近 3 份 .bad-* 备份，清理更早的陈旧备份
+    if let Ok(rd) = fs::read_dir(parent) {
+        let mut backups: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix))
+            })
+            .collect();
+        backups.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        if backups.len() > MAX_CORRUPT_CONFIG_BACKUPS {
+            let remove_count = backups.len() - MAX_CORRUPT_CONFIG_BACKUPS;
+            for old in backups.into_iter().take(remove_count) {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
+
+    Some(bad)
+}
+
+fn notify_corrupt_config_recovered() {
+    #[cfg(not(test))]
+    {
+        crate::core::i18n::apply("auto");
+        let dark = crate::state::is_windows_dark_mode();
+        crate::platform::toast::show_toast_categorized(
+            "config",
+            crate::core::i18n::t("Str_MsgCorruptConfigReset"),
+            3.5,
+            dark,
+            true,
+        );
     }
 }
 
@@ -766,13 +865,13 @@ pub(crate) fn strip_json_nulls(val: &mut Value) {
     }
 }
 
-fn dpapi_encrypt_secret(plain: &str) -> String {
+fn dpapi_encrypt_secret(plain: &str) -> io::Result<String> {
     let trimmed = plain.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     if trimmed.starts_with(DPAPI_PREFIX) {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
     let bytes = trimmed.as_bytes();
     let in_blob = CRYPT_INTEGER_BLOB {
@@ -793,24 +892,23 @@ fn dpapi_encrypt_secret(plain: &str) -> String {
     };
     if let Err(e) = res {
         logger::log(format!("DPAPI CryptProtectData failed: {e}"));
-        return trimmed.to_string();
+        return Err(io::Error::other(format!("DPAPI 密钥加密失败：{e}")));
     }
-    let enc = if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
-        let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
-        }
-        format!("{DPAPI_PREFIX}{b64}")
-    } else {
+    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
         if !out_blob.pbData.is_null() {
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
             }
         }
-        String::new()
-    };
-    enc
+        logger::log("DPAPI CryptProtectData returned empty cipher blob");
+        return Err(io::Error::other("DPAPI 密钥加密返回空密文"));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
+    }
+    Ok(format!("{DPAPI_PREFIX}{b64}"))
 }
 
 fn dpapi_decrypt_secret(stored: &str) -> String {
@@ -851,7 +949,8 @@ fn dpapi_decrypt_secret(stored: &str) -> String {
         ));
         return String::new();
     }
-    let plain = if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
+    
+    if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
         let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
         let text = match String::from_utf8(slice.to_vec()) {
             Ok(s) => s,
@@ -871,8 +970,7 @@ fn dpapi_decrypt_secret(stored: &str) -> String {
             }
         }
         String::new()
-    };
-    plain
+    }
 }
 
 pub fn parse_app_config_json(raw: &str) -> Result<AppConfig, serde_json::Error> {
@@ -969,15 +1067,82 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_config_backs_up_to_bad() {
+    fn corrupt_config_backs_up_to_timestamped_bad_and_rotates_max_three() {
         let dir = std::env::temp_dir().join(format!("qt_cfg_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        fs::write(&path, "{broken json").unwrap();
 
-        let cfg = AppConfig::load_from(&path);
-        assert_eq!(cfg.hotkey, "Ctrl+Q");
-        assert!(dir.join("config.json.bad").exists());
+        for i in 1..=5 {
+            fs::write(&path, format!("{{broken json #{i}")).unwrap();
+            let cfg = AppConfig::load_from(&path);
+            assert_eq!(cfg.hotkey, "Ctrl+Q");
+        }
+
+        let mut backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.json.bad-"))
+            })
+            .collect();
+        backups.sort();
+        assert_eq!(backups.len(), 3, "expected at most 3 .bad-* backups");
+        // 最新 3 份应为 #3, #4, #5
+        let contents: Vec<String> = backups
+            .iter()
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                "{broken json #3".to_string(),
+                "{broken json #4".to_string(),
+                "{broken json #5".to_string(),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dpapi_failure_aborts_save_without_plaintext_fallback_and_keeps_old_config() {
+        let dir = std::env::temp_dir().join(format!("qt_cfg_dpapi_err_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut old_cfg = AppConfig {
+            hotkey: "Alt+Q".into(),
+            ..Default::default()
+        };
+        old_cfg.save_to(&path).unwrap();
+        let old_disk = fs::read_to_string(&path).unwrap();
+
+        let mut next_cfg = old_cfg.clone();
+        next_cfg.hotkey = "Ctrl+Shift+Q".into();
+        next_cfg.api_key = "sk-never-leak-plaintext".into();
+        next_cfg.api_profiles = vec![ApiProfile {
+            name: "LeakTest".into(),
+            api_type: "openai".into(),
+            base_url: "https://api.example.com/v1".into(),
+            api_key: "sk-profile-never-leak".into(),
+            model: "gpt-test".into(),
+        }];
+
+        let err = next_cfg
+            .save_to_with_encryptor(&path, |_plain| {
+                Err(io::Error::other("simulated CryptProtectData failure"))
+            })
+            .expect_err("expected DPAPI failure to abort save");
+        assert!(err.to_string().contains("CryptProtectData"));
+
+        let after_disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(after_disk, old_disk, "old config.json must remain untouched");
+        assert!(!after_disk.contains("sk-never-leak-plaintext"));
+        assert!(!after_disk.contains("sk-profile-never-leak"));
+        assert!(!tmp_path(&path).exists(), "no .tmp file may remain");
 
         let _ = fs::remove_dir_all(&dir);
     }

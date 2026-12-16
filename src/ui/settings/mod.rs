@@ -59,6 +59,7 @@ pub(super) enum AutoSaveState {
     Pending,
     JustSaved,
     Undone,
+    Failed,
 }
 
 /// 正式版 6 分页数据驱动设置中心（完整绑定 AppConfig + 即时自动保存 + 撤销本次修改）
@@ -69,6 +70,7 @@ pub struct SettingsWindow {
     last_saved: AppConfig,
     draft: AppConfig,
     save_state: AutoSaveState,
+    save_error: Option<String>,
     debounce_gen: u64,
     saved_badge_gen: u64,
     suppress_input_dirty: bool,
@@ -845,6 +847,7 @@ impl SettingsWindow {
             last_saved: cfg.clone(),
             draft: cfg,
             save_state: AutoSaveState::Idle,
+            save_error: None,
             debounce_gen: 0,
             saved_badge_gen: 0,
             suppress_input_dirty: false,
@@ -1325,6 +1328,7 @@ impl SettingsWindow {
         self.draft.hidden_text_models.clear();
         self.draft.hidden_vision_models.clear();
         self.draft.hidden_ocr_models.clear();
+        self.rt.invalidate_model_scan_cache();
         self.rescan_models_keep_hidden();
         self.status_hint = Some(SharedString::from(format!(
             "已刷新：文本 {} 款 · 视觉 {} 款 · OCR {} 套",
@@ -1382,7 +1386,14 @@ impl SettingsWindow {
         }
 
         let prev = self.last_saved.clone();
-        let saved = self.rt.save_full_config(candidate);
+        let saved = match self.rt.save_full_config(candidate) {
+            Ok(s) => s,
+            Err(err) => {
+                self.mark_save_failed(err, cx);
+                return;
+            }
+        };
+        self.save_error = None;
         self.last_saved = saved.clone();
         self.draft = saved;
         self.hotkey_probe_cache.borrow_mut().clear();
@@ -1425,6 +1436,7 @@ impl SettingsWindow {
     }
 
     pub(super) fn mark_external_saved(&mut self, cx: &mut Context<Self>) {
+        self.save_error = None;
         self.last_saved = self.draft.clone();
         self.save_state = AutoSaveState::JustSaved;
         self.saved_badge_gen = self.saved_badge_gen.wrapping_add(1);
@@ -1446,8 +1458,22 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub(super) fn mark_save_failed(
+        &mut self,
+        err: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_error = Some(err.into());
+        self.save_state = AutoSaveState::Failed;
+        self.saved_badge_gen = self.saved_badge_gen.wrapping_add(1);
+        cx.notify();
+    }
+
     fn changed_fields_count(&self) -> usize {
-        let cur = if self.save_state == AutoSaveState::Pending {
+        let cur = if matches!(
+            self.save_state,
+            AutoSaveState::Pending | AutoSaveState::Failed
+        ) {
             &self.draft
         } else {
             &self.last_saved
@@ -1474,7 +1500,14 @@ impl SettingsWindow {
     fn undo_session_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.debounce_gen = self.debounce_gen.wrapping_add(1);
         let snap = self.initial_snapshot.clone();
-        let restored = self.rt.save_full_config(snap.clone());
+        let restored = match self.rt.save_full_config(snap.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.mark_save_failed(err, cx);
+                return;
+            }
+        };
+        self.save_error = None;
         self.last_saved = restored.clone();
         self.draft = restored.clone();
 
@@ -1862,6 +1895,22 @@ impl Render for SettingsWindow {
                                 Some("↺"),
                                 i18n::t("Str_AutoSaveUndone"),
                             ),
+                            AutoSaveState::Failed => {
+                                let danger: Hsla = if style.dark {
+                                    rgb(0xFB7185).into()
+                                } else {
+                                    rgb(0xE11D48).into()
+                                };
+                                let reason = self.save_error.as_deref().unwrap_or("I/O error");
+                                (
+                                    danger.opacity(0.14),
+                                    danger.opacity(0.48),
+                                    danger,
+                                    danger,
+                                    Some("!"),
+                                    i18n::format("Str_AutoSaveFailedFmt", &[reason]),
+                                )
+                            }
                             AutoSaveState::Idle => {
                                 let label = if changed_n > 0 {
                                     i18n::format(
@@ -1950,6 +1999,8 @@ impl Render for SettingsWindow {
                                             })
                                             .child(
                                                 div()
+                                                    .max_w(px(520.0))
+                                                    .truncate()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(cap_fg)

@@ -148,9 +148,8 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>, String> {
             continue;
         };
         any_ok = true;
-        let notes = doc
-            .get("notes")
-            .and_then(|v| v.as_str())
+        let notes = get_non_empty_str(&doc, "notes")
+            .or_else(|| get_non_empty_str(&doc, "releaseNotes"))
             .unwrap_or("")
             .to_string();
 
@@ -243,17 +242,15 @@ pub fn extract_exe_from_zip(zip_path: &Path, target_exe_path: &Path) -> Result<(
                 .file_name()
                 .map(|s| s.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            if fname == "quicktrans.exe" || fname == "quicktrans-gpui.exe" {
-                chosen_idx = Some(i);
-                break;
-            }
-            if chosen_idx.is_none() && fname.ends_with(".exe") {
+            if chosen_idx.is_none()
+                && (fname == "quicktrans.exe" || fname == "quicktrans-gpui.exe")
+            {
                 chosen_idx = Some(i);
             }
         }
 
         let Some(idx) = chosen_idx else {
-            return Err("更新压缩包里找不到可执行程序（.exe）".into());
+            return Err("更新压缩包里找不到主程序（QuickTrans.exe）".into());
         };
         let mut entry = archive
             .by_index(idx)
@@ -463,7 +460,56 @@ where
     Err("下载更新失败".into())
 }
 
-/// 启动隐藏 cmd 脚本：等待本进程退出 → 当前 exe 改名 `.old` → `.new` 改名正式 exe → 重启 → 删 `.old`
+fn escape_batch_percent(path: &Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
+}
+
+fn build_apply_update_batch_script(
+    exe: &Path,
+    old_exe: &Path,
+    new_exe: &Path,
+    launch_after: bool,
+) -> String {
+    let exe_esc = escape_batch_percent(exe);
+    let old_esc = escape_batch_percent(old_exe);
+    let new_esc = escape_batch_percent(new_exe);
+    let launch_line = if launch_after {
+        format!("start \"\" \"{exe_esc}\"\r\n")
+    } else {
+        String::new()
+    };
+    let rollback_launch_line = if launch_after {
+        format!("    if exist \"{exe_esc}\" start \"\" \"{exe_esc}\"\r\n")
+    } else {
+        String::new()
+    };
+
+    format!(
+        "@echo off\r\n\
+setlocal DisableDelayedExpansion\r\n\
+chcp 65001 >nul\r\n\
+for /L %%i in (1,1,5) do (\r\n\
+    ping -n 2 127.0.0.1 >nul\r\n\
+    if exist \"{exe_esc}\" move /y \"{exe_esc}\" \"{old_esc}\" >nul 2>nul\r\n\
+    if not exist \"{exe_esc}\" goto :apply\r\n\
+)\r\n\
+if exist \"{exe_esc}\" goto :cleanup\r\n\
+:apply\r\n\
+move /y \"{new_esc}\" \"{exe_esc}\" >nul 2>nul\r\n\
+if errorlevel 1 (\r\n\
+    if exist \"{old_esc}\" move /y \"{old_esc}\" \"{exe_esc}\" >nul 2>nul\r\n\
+{rollback_launch_line}\
+    goto :cleanup\r\n\
+)\r\n\
+{launch_line}\
+del /f /q \"{old_esc}\" >nul 2>nul\r\n\
+:cleanup\r\n\
+(goto) 2>nul & del /f /q \"%~f0\" >nul 2>nul & exit /b 0\r\n"
+    )
+}
+
+/// 启动隐藏批处理脚本：轮询等待本进程释放句柄（最长 ~5 秒）→ 当前 exe 改名 `.old`
+/// → `.new` 覆盖原路径（若失败则自动将 `.old` 回滚回原路径）→ 重启并清理 `.old`
 pub fn apply_and_restart(base_dir: &Path) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -477,29 +523,32 @@ pub fn apply_and_restart(base_dir: &Path) -> bool {
     old_os.push(".old");
     let old_exe = PathBuf::from(old_os);
 
-    let script = format!(
-        "timeout /t 2 /nobreak >nul & move /y \"{}\" \"{}\" && move /y \"{}\" \"{}\" && (start \"\" \"{}\" & del /f /q \"{}\")",
-        exe.display(),
-        old_exe.display(),
-        new_exe.display(),
-        exe.display(),
-        exe.display(),
-        old_exe.display(),
-    );
+    let script = build_apply_update_batch_script(&exe, &old_exe, &new_exe, true);
+    let script_path = std::env::temp_dir().join(format!(
+        "qt_apply_update_{}_{}.cmd",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = fs::write(&script_path, script.as_bytes()) {
+        logger::log(format!("Failed to write update batch script: {e}"));
+        return false;
+    }
 
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match std::process::Command::new("cmd.exe")
-        .args(["/c", &script])
+        .env("QT_UPD_SCRIPT", &script_path)
+        .raw_arg("/v:on /d /c \"\"!QT_UPD_SCRIPT!\"\"")
         .current_dir(base_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
         Ok(_) => {
-            logger::log("Update apply-and-restart script spawned");
+            logger::log("Update apply-and-restart batch script spawned");
             true
         }
         Err(e) => {
+            let _ = fs::remove_file(&script_path);
             logger::log(format!("Failed to spawn update script: {e}"));
             false
         }
@@ -591,6 +640,93 @@ mod tests {
         let target_bad = dir.join("Bad.exe.new");
         assert!(extract_exe_from_zip(&bad_zip, &target_bad).is_err());
         assert!(!target_bad.exists());
+
+        // 3. 压缩包内仅有其他名称 .exe（即使合法 MZ >= 256KB）也必须拒绝，禁止回退取第一个 .exe
+        let wrong_name_zip = dir.join("wrong_name.zip");
+        {
+            let f = File::create(&wrong_name_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("helper-tool.exe", SimpleFileOptions::default())
+                .unwrap();
+            let mut payload = vec![0u8; 300 * 1024];
+            payload[0] = b'M';
+            payload[1] = b'Z';
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let target_wrong = dir.join("Wrong.exe.new");
+        assert!(extract_exe_from_zip(&wrong_name_zip, &target_wrong).is_err());
+        assert!(!target_wrong.exists());
+
+        // 4. quicktrans-gpui.exe 精确匹配应放行
+        let gpui_zip = dir.join("gpui_name.zip");
+        {
+            let f = File::create(&gpui_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("sub/quicktrans-gpui.exe", SimpleFileOptions::default())
+                .unwrap();
+            let mut payload = vec![0u8; 300 * 1024];
+            payload[0] = b'M';
+            payload[1] = b'Z';
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let target_gpui = dir.join("Gpui.exe.new");
+        extract_exe_from_zip(&gpui_zip, &target_gpui).unwrap();
+        assert!(is_valid_exe_file(&target_gpui));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_batch_script_escapes_percent_and_rolls_back_on_move_failure() {
+        assert_eq!(
+            escape_batch_percent(Path::new(r"D:\100%Dir\%OS%\QuickTrans.exe")),
+            r"D:\100%%Dir\%%OS%%\QuickTrans.exe"
+        );
+
+        // 在带 `%` 字符的真实目录中验证：当 .new 不存在导致覆盖失败时，.old 自动回滚回 QuickTrans.exe
+        let dir = std::env::temp_dir().join(format!("qt_upd_100%OS%_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("QuickTrans.exe");
+        let old_exe = dir.join("QuickTrans.exe.old");
+        let missing_new = dir.join("QuickTrans.exe.new");
+        fs::write(&exe, b"original-v3.1.0-binary").unwrap();
+
+        let script = build_apply_update_batch_script(&exe, &old_exe, &missing_new, false);
+        let script_path = dir.join("rollback_test.cmd");
+        fs::write(&script_path, script.as_bytes()).unwrap();
+
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("cmd.exe")
+            .env("QT_UPD_SCRIPT", &script_path)
+            .raw_arg("/v:on /d /c \"\"!QT_UPD_SCRIPT!\"\"")
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!script_path.exists());
+        assert!(exe.is_file(), "QuickTrans.exe must be restored on failure");
+        assert_eq!(fs::read(&exe).unwrap(), b"original-v3.1.0-binary");
+        assert!(!old_exe.exists(), ".old should have been moved back");
+
+        // 再测正常替换成功路径（同样在带 `%OS%` 的目录内）
+        let valid_new = dir.join("QuickTrans.exe.new");
+        fs::write(&valid_new, b"upgraded-v3.1.1-binary").unwrap();
+        let ok_script = build_apply_update_batch_script(&exe, &old_exe, &valid_new, false);
+        let ok_script_path = dir.join("upgrade_ok_test.cmd");
+        fs::write(&ok_script_path, ok_script.as_bytes()).unwrap();
+        let ok_status = std::process::Command::new("cmd.exe")
+            .env("QT_UPD_SCRIPT", &ok_script_path)
+            .raw_arg("/v:on /d /c \"\"!QT_UPD_SCRIPT!\"\"")
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(ok_status.success());
+        assert!(!ok_script_path.exists());
+        assert_eq!(fs::read(&exe).unwrap(), b"upgraded-v3.1.1-binary");
+        assert!(!old_exe.exists());
+        assert!(!valid_new.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

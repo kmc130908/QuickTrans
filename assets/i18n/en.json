@@ -828,6 +828,8 @@
   "Str_AutoSaveUndone": "Session changes undone",
   "Str_AutoSaveIdle": "Auto-save enabled",
   "Str_AutoSaveIdleChangedFmt": "Auto-save enabled · {0} changed",
+  "Str_AutoSaveFailedFmt": "Auto-save failed: {0}",
+  "Str_MsgCorruptConfigReset": "Config file was corrupted; backed up as .bad and reset to defaults",
   "Str_BtnUndoSession": "Undo Changes",
   "Str_P5LblRepo": "Repository",
   "Str_BtnOpen": "Open"

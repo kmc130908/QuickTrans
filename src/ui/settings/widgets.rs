@@ -201,7 +201,7 @@ pub(super) fn decode_icon_preview(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let mut bgra = img
         .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
         .into_rgba8();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let frame = image::Frame::new(bgra);
@@ -213,7 +213,7 @@ pub(super) fn rgba_24_to_render_image(rgba: &[u8]) -> Option<Arc<RenderImage>> {
         return None;
     }
     let mut bgra = rgba.to_vec();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let buf = image::RgbaImage::from_raw(24, 24, bgra)?;

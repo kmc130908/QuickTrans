@@ -710,12 +710,14 @@ impl LlamaEngineManager {
         }
     }
 
-    /// 非阻塞卸载：立即清空就绪状态与句柄并在后台线程终止进程（供 UI 线程秒切/关窗调用）
+    /// 非阻塞卸载：立即清空就绪状态与句柄并在后台线程终止进程（供 UI 线程秒切/关窗/定时卸载调用）
     pub fn unload_background(&self) {
         if let Some(mut ch) = self.take_running_child() {
             std::thread::spawn(move || {
                 let _ = ch.kill();
-                let _ = wait_child_bounded(&mut ch, Duration::from_secs(3));
+                if !wait_child_bounded(&mut ch, Duration::from_secs(3)) {
+                    let _ = ch.wait();
+                }
             });
         }
     }

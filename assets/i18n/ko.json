@@ -828,6 +828,8 @@
   "Str_AutoSaveUndone": "이번 변경 사항을 되돌렸습니다",
   "Str_AutoSaveIdle": "자동 저장 켜짐",
   "Str_AutoSaveIdleChangedFmt": "자동 저장 켜짐 · {0}개 변경",
+  "Str_AutoSaveFailedFmt": "자동 저장 실패: {0}",
+  "Str_MsgCorruptConfigReset": "설정 파일이 손상되어 .bad로 백업하고 기본값으로 복원했습니다",
   "Str_BtnUndoSession": "이번 변경 되돌리기",
   "Str_P5LblRepo": "프로젝트 저장소",
   "Str_BtnOpen": "열기"

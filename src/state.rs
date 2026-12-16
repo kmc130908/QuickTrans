@@ -1,17 +1,41 @@
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use async_channel::Sender;
 use gpui_kit::Global;
 
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, VisionModelEntry};
 use crate::core::downloader::DownloadQueueService;
 use crate::core::{i18n, logger, updater};
 use crate::engine::gguf::{self, ModelInfo};
 use crate::engine::llama::LlamaEngineManager;
-use crate::engine::ocr_worker;
+use crate::engine::ocr_worker::{self, OcrModelSetInfo};
 use crate::styles::{AppStyleState, StylePreset};
 use crate::win_bridge::{BridgeCommand, NativeEvent, TrayMenuSnapshot};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelScanCacheKey {
+    custom_model_paths: Vec<String>,
+    hidden_text_models: Vec<String>,
+    custom_vision_models: Vec<VisionModelEntry>,
+    hidden_vision_models: Vec<String>,
+    custom_ocr_model_dirs: Vec<String>,
+    hidden_ocr_models: Vec<String>,
+    ocr_model_sort_order: String,
+    dir_stamp: u64,
+}
+
+#[derive(Clone)]
+struct CachedModelScan {
+    key: ModelScanCacheKey,
+    text_models: Vec<ModelInfo>,
+    vision_models: Vec<ModelInfo>,
+    ocr_models: Vec<OcrModelSetInfo>,
+}
 
 /// 单进程全局运行时中枢：彻底替代原 C# 版 20+ 条命名管道 IPC 与 7 种 UI 子进程胶水
 pub struct AppRuntime {
@@ -26,6 +50,7 @@ pub struct AppRuntime {
     pub downloader: Arc<DownloadQueueService>,
     pub native_tx: Sender<NativeEvent>,
     pub bridge_cmd_tx: Mutex<Option<std::sync::mpsc::Sender<BridgeCommand>>>,
+    model_scan_cache: Mutex<Option<CachedModelScan>>,
 }
 
 #[derive(Clone)]
@@ -72,6 +97,7 @@ impl AppRuntime {
             downloader,
             native_tx,
             bridge_cmd_tx: Mutex::new(None),
+            model_scan_cache: Mutex::new(None),
         }))
     }
 
@@ -79,46 +105,99 @@ impl AppRuntime {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn update_config(&self, mutate: impl FnOnce(&mut AppConfig)) -> AppConfig {
-        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        mutate(&mut cfg);
-        cfg.normalize();
-        let _ = cfg.save_to(&self.config_path);
-        let snap = cfg.clone();
-        drop(cfg);
-        i18n::apply(&snap.ui_language);
-        self.engine.set_variant(&snap.engine_variant);
-        self.refresh_tray();
-        snap
+    pub fn invalidate_model_scan_cache(&self) {
+        *self
+            .model_scan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    pub fn save_full_config(&self, mut next: AppConfig) -> AppConfig {
+    pub fn update_config(
+        &self,
+        mutate: impl FnOnce(&mut AppConfig),
+    ) -> Result<AppConfig, String> {
+        let (snap, icon_changed, lang_changed, model_scan_changed) = {
+            let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.clone();
+            let mut candidate = prev.clone();
+            mutate(&mut candidate);
+            candidate.normalize();
+
+            let icon_changed = prev.tray_icon_style != candidate.tray_icon_style
+                || prev.custom_tray_icon_path != candidate.custom_tray_icon_path;
+            let lang_changed = !prev.ui_language.eq_ignore_ascii_case(&candidate.ui_language);
+            let model_scan_changed = model_scan_config_changed(&prev, &candidate);
+
+            candidate
+                .save_to(&self.config_path)
+                .map_err(|e| e.to_string())?;
+            *guard = candidate.clone();
+            (candidate, icon_changed, lang_changed, model_scan_changed)
+        };
+
+        if lang_changed {
+            i18n::apply(&snap.ui_language);
+        }
+        self.engine.set_variant(&snap.engine_variant);
+        if model_scan_changed {
+            self.invalidate_model_scan_cache();
+        }
+        if icon_changed || lang_changed {
+            self.refresh_tray();
+        }
+        Ok(snap)
+    }
+
+    pub fn save_full_config(&self, mut next: AppConfig) -> Result<AppConfig, String> {
         next.normalize();
-        let prev = self.config_snapshot();
-        let engine_or_mode_changed = !prev.local_work_mode.eq_ignore_ascii_case(&next.local_work_mode)
-            || !prev.engine.eq_ignore_ascii_case(&next.engine)
-            || !prev.engine_variant.eq_ignore_ascii_case(&next.engine_variant)
-            || !prev.selected_model.eq_ignore_ascii_case(&next.selected_model)
-            || !prev
-                .selected_vision_model
-                .eq_ignore_ascii_case(&next.selected_vision_model)
-            || prev.use_gpu != next.use_gpu
-            || prev.gpu_layers != next.gpu_layers
-            || prev.context_size != next.context_size;
+        let (
+            prev_history_max,
+            engine_or_mode_changed,
+            icon_changed,
+            hotkeys_changed,
+            lang_changed,
+            autostart_changed,
+            model_scan_changed,
+        ) = {
+            let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.clone();
+            let engine_or_mode_changed =
+                !prev.local_work_mode.eq_ignore_ascii_case(&next.local_work_mode)
+                    || !prev.engine.eq_ignore_ascii_case(&next.engine)
+                    || !prev.engine_variant.eq_ignore_ascii_case(&next.engine_variant)
+                    || !prev.selected_model.eq_ignore_ascii_case(&next.selected_model)
+                    || !prev
+                        .selected_vision_model
+                        .eq_ignore_ascii_case(&next.selected_vision_model)
+                    || prev.use_gpu != next.use_gpu
+                    || prev.gpu_layers != next.gpu_layers
+                    || prev.context_size != next.context_size;
 
-        let icon_changed = prev.tray_icon_style != next.tray_icon_style
-            || prev.custom_tray_icon_path != next.custom_tray_icon_path;
-        let hotkeys_changed = prev.hotkey != next.hotkey
-            || prev.ocr_hotkey != next.ocr_hotkey
-            || prev.ocr_copy_hotkey != next.ocr_copy_hotkey
-            || prev.replace_hotkey != next.replace_hotkey
-            || prev.double_ctrl_c_enabled != next.double_ctrl_c_enabled;
-        let lang_changed = !prev.ui_language.eq_ignore_ascii_case(&next.ui_language);
-        let autostart_changed = prev.auto_start != next.auto_start;
+            let icon_changed = prev.tray_icon_style != next.tray_icon_style
+                || prev.custom_tray_icon_path != next.custom_tray_icon_path;
+            let hotkeys_changed = prev.hotkey != next.hotkey
+                || prev.ocr_hotkey != next.ocr_hotkey
+                || prev.ocr_copy_hotkey != next.ocr_copy_hotkey
+                || prev.replace_hotkey != next.replace_hotkey
+                || prev.double_ctrl_c_enabled != next.double_ctrl_c_enabled;
+            let lang_changed = !prev.ui_language.eq_ignore_ascii_case(&next.ui_language);
+            let autostart_changed = prev.auto_start != next.auto_start;
+            let model_scan_changed = model_scan_config_changed(&prev, &next);
 
-        let _ = next.save_to(&self.config_path);
-        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-        if next.history_max_items < prev.history_max_items {
+            next.save_to(&self.config_path).map_err(|e| e.to_string())?;
+            *guard = next.clone();
+            (
+                prev.history_max_items,
+                engine_or_mode_changed,
+                icon_changed,
+                hotkeys_changed,
+                lang_changed,
+                autostart_changed,
+                model_scan_changed,
+            )
+        };
+
+        if next.history_max_items < prev_history_max {
             crate::core::history::trim_to_limit(
                 &self.history_path,
                 &self.ocr_history_path,
@@ -127,6 +206,9 @@ impl AppRuntime {
         }
         if lang_changed {
             i18n::apply(&next.ui_language);
+        }
+        if model_scan_changed {
+            self.invalidate_model_scan_cache();
         }
         self.engine.set_variant(&next.engine_variant);
         if engine_or_mode_changed {
@@ -157,11 +239,34 @@ impl AppRuntime {
         if autostart_changed {
             crate::platform::autostart::sync(next.auto_start);
         }
-        next
+        Ok(next)
     }
 
-    pub fn build_tray_snapshot(&self) -> TrayMenuSnapshot {
-        let cfg = self.config_snapshot();
+    fn scanned_models_cached(
+        &self,
+        cfg: &AppConfig,
+    ) -> (Vec<ModelInfo>, Vec<ModelInfo>, Vec<OcrModelSetInfo>) {
+        let key = ModelScanCacheKey {
+            custom_model_paths: cfg.custom_model_paths.clone(),
+            hidden_text_models: cfg.hidden_text_models.clone(),
+            custom_vision_models: cfg.custom_vision_models.clone(),
+            hidden_vision_models: cfg.hidden_vision_models.clone(),
+            custom_ocr_model_dirs: cfg.custom_ocr_model_dirs.clone(),
+            hidden_ocr_models: cfg.hidden_ocr_models.clone(),
+            ocr_model_sort_order: cfg.ocr_model_sort_order.clone(),
+            dir_stamp: compute_model_dirs_stamp(&self.base_dir),
+        };
+        if let Some(hit) = self
+            .model_scan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.key == key)
+            .cloned()
+        {
+            return (hit.text_models, hit.vision_models, hit.ocr_models);
+        }
+
         let text_models =
             gguf::scan_text_models(&self.base_dir, &cfg.custom_model_paths, &cfg.hidden_text_models);
         let vision_models = gguf::scan_vision_models(
@@ -175,12 +280,35 @@ impl AppRuntime {
             &cfg.hidden_ocr_models,
         );
         ocr_worker::sort_ocr_models(&mut ocr_models, &cfg.ocr_model_sort_order);
+
+        *self
+            .model_scan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedModelScan {
+            key,
+            text_models: text_models.clone(),
+            vision_models: vision_models.clone(),
+            ocr_models: ocr_models.clone(),
+        });
+        (text_models, vision_models, ocr_models)
+    }
+
+    pub fn build_tray_snapshot(&self) -> TrayMenuSnapshot {
+        let cfg = self.config_snapshot();
+        let (text_models, vision_models, ocr_models) = self.scanned_models_cached(&cfg);
         let is_local = !cfg.engine.eq_ignore_ascii_case("api");
         let is_vision = cfg.is_vision_work_mode();
-        let vision_takeover = is_local
-            && is_vision
-            && gguf::resolve_selected_model(&self.base_dir, &cfg)
-                .is_some_and(|m| m.has_vision());
+        let vision_takeover = is_local && is_vision && {
+            if !cfg.selected_vision_model.trim().is_empty() {
+                vision_models
+                    .iter()
+                    .find(|m| m.display_name.eq_ignore_ascii_case(&cfg.selected_vision_model))
+                    .or_else(|| vision_models.first())
+                    .is_some_and(|m| m.has_vision())
+            } else {
+                vision_models.first().is_some_and(|m| m.has_vision())
+            }
+        };
 
         let selected_ocr = if cfg.selected_ocr_model.is_empty() {
             ocr_models.first().map(|m| m.display_name.clone()).unwrap_or_default()
@@ -237,7 +365,25 @@ impl AppRuntime {
     }
 
     pub fn refresh_tray(&self) {
-        let snap = self.build_tray_snapshot();
+        // BridgeCommand::RefreshTray 仅更新 Win32 托盘图标与 Tooltip，无需扫描磁盘模型文件
+        let cfg = self.config_snapshot();
+        let snap = TrayMenuSnapshot {
+            tray_icon_style: cfg.tray_icon_style.clamp(1, 5),
+            custom_tray_icon_path: cfg.custom_tray_icon_path,
+            hotkey_ocr: String::new(),
+            hotkey_ocr_copy: String::new(),
+            is_local_engine: false,
+            is_vision_mode: false,
+            vision_takeover: false,
+            text_models: Vec::new(),
+            vision_models: Vec::new(),
+            ocr_models: Vec::new(),
+            api_profiles: Vec::new(),
+            version: updater::CURRENT_VERSION.to_string(),
+            has_pending_update: false,
+            open_popup_count: 0,
+            last_fullscreen_blocked: None,
+        };
         if let Some(tx) = self
             .bridge_cmd_tx
             .lock()
@@ -294,15 +440,12 @@ impl AppRuntime {
     }
 
     /// 秒切模型：只改配置并立即卸载旧引擎，不在点击瞬间拉起新 llama-server（防回退 §6.1）
-    pub fn switch_model_instant(&self, model_name: &str, is_vision: bool) {
-        self.engine.unload_background();
-        if is_vision {
-            let rt_handle = self.tokio.handle().clone();
-            rt_handle.spawn(async {
-                ocr_worker::shutdown_worker().await;
-            });
-        }
-        self.update_config(|c| {
+    pub fn switch_model_instant(
+        &self,
+        model_name: &str,
+        is_vision: bool,
+    ) -> Result<AppConfig, String> {
+        let res = self.update_config(|c| {
             c.engine = "local".into();
             if is_vision {
                 c.local_work_mode = "vision".into();
@@ -311,7 +454,15 @@ impl AppRuntime {
                 c.local_work_mode = "text_ocr".into();
                 c.selected_model = model_name.to_string();
             }
-        });
+        })?;
+        self.engine.unload_background();
+        if is_vision {
+            let rt_handle = self.tokio.handle().clone();
+            rt_handle.spawn(async {
+                ocr_worker::shutdown_worker().await;
+            });
+        }
+        Ok(res)
     }
 
     /// 确保本地引擎按当前配置就绪，返回 baseUrl（复用已加载实例，防回退 §6.1）
@@ -335,13 +486,15 @@ impl AppRuntime {
         if need_writeback {
             let resolved_name = model.display_name.clone();
             let is_vision = cfg.is_vision_work_mode();
-            self.update_config(|c| {
+            if let Err(e) = self.update_config(|c| {
                 if is_vision {
                     c.selected_vision_model = resolved_name;
                 } else {
                     c.selected_model = resolved_name;
                 }
-            });
+            }) {
+                logger::log(format!("ensure_local_engine writeback config failed: {e}"));
+            }
         }
 
         let gpu_layers = if cfg.use_gpu && self.engine.has_gpu_backend() {
@@ -412,13 +565,64 @@ impl AppRuntime {
             logger::log(format!(
                 "Idle unload triggered for local llama-server (vision={is_vision}, model={model_name})"
             ));
-            self.engine.unload();
+            // 异步非阻塞卸载，防止同步等待子进程退出阻塞 2 个 tokio worker
+            self.engine.unload_background();
             if cfg.model_unload_toast_enabled {
                 let dark = Self::style_from_config(&cfg).dark;
                 let msg = format_unload_toast(is_vision, &model_name, false);
                 crate::platform::toast::show_toast(msg, cfg.model_unload_toast_seconds, dark);
             }
         }
+    }
+}
+
+fn model_scan_config_changed(a: &AppConfig, b: &AppConfig) -> bool {
+    a.custom_model_paths != b.custom_model_paths
+        || a.hidden_text_models != b.hidden_text_models
+        || a.custom_vision_models != b.custom_vision_models
+        || a.hidden_vision_models != b.hidden_vision_models
+        || a.custom_ocr_model_dirs != b.custom_ocr_model_dirs
+        || a.hidden_ocr_models != b.hidden_ocr_models
+        || a.ocr_model_sort_order != b.ocr_model_sort_order
+}
+
+fn compute_model_dirs_stamp(base_dir: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for rel in ["text-models", "vision-models", "ocr-models"] {
+        let dir = base_dir.join(rel);
+        hash_dir_meta(&dir, true, &mut hasher);
+    }
+    hasher.finish()
+}
+
+fn hash_dir_meta(dir: &Path, include_subdirs: bool, hasher: &mut DefaultHasher) {
+    let Ok(meta) = fs::metadata(dir) else {
+        0u8.hash(hasher);
+        return;
+    };
+    1u8.hash(hasher);
+    if let Ok(m) = meta.modified()
+        && let Ok(dur) = m.duration_since(UNIX_EPOCH)
+    {
+        dur.as_nanos().hash(hasher);
+    }
+    if include_subdirs
+        && let Ok(rd) = fs::read_dir(dir)
+    {
+        let mut count = 0usize;
+        for entry in rd.filter_map(|e| e.ok()) {
+            count += 1;
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && let Ok(sub_meta) = entry.metadata()
+                && let Ok(m) = sub_meta.modified()
+                && let Ok(dur) = m.duration_since(UNIX_EPOCH)
+            {
+                entry.file_name().hash(hasher);
+                dur.as_nanos().hash(hasher);
+            }
+        }
+        count.hash(hasher);
     }
 }
 
@@ -486,5 +690,59 @@ pub fn is_windows_dark_mode() -> bool {
         .is_ok();
         let _ = RegCloseKey(hkey);
         ok && data == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_failure_does_not_overwrite_in_memory_config() {
+        let dir = std::env::temp_dir().join(format!("qt_state_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        // 将 config_path 故意指向一个目录，模拟写盘替换失败
+        let bad_config_path = dir.join("config_is_dir");
+        fs::create_dir_all(&bad_config_path).unwrap();
+
+        let (tx, _rx) = async_channel::unbounded();
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let init_cfg = AppConfig {
+            hotkey: "Ctrl+Q".into(),
+            popup_opacity: 1.0,
+            ..Default::default()
+        };
+        let rt = AppRuntime {
+            base_dir: dir.clone(),
+            config_path: bad_config_path,
+            history_path: dir.join("history.json"),
+            ocr_history_path: dir.join("ocr_history.json"),
+            config: Mutex::new(init_cfg.clone()),
+            tokio,
+            engine: Arc::new(LlamaEngineManager::new(dir.clone(), "gpu")),
+            local_infer_lock: Arc::new(tokio::sync::Mutex::new(())),
+            downloader: Arc::new(DownloadQueueService::new(dir.clone())),
+            native_tx: tx,
+            bridge_cmd_tx: Mutex::new(None),
+            model_scan_cache: Mutex::new(None),
+        };
+
+        let mut next = init_cfg.clone();
+        next.hotkey = "Alt+X".into();
+        next.popup_opacity = 0.75;
+        assert!(rt.save_full_config(next).is_err());
+        assert_eq!(rt.config_snapshot().hotkey, "Ctrl+Q");
+        assert_eq!(rt.config_snapshot().popup_opacity, 1.0);
+
+        assert!(
+            rt.update_config(|c| c.hotkey = "Alt+Z".into()).is_err(),
+            "update_config must propagate save error"
+        );
+        assert_eq!(rt.config_snapshot().hotkey, "Ctrl+Q");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

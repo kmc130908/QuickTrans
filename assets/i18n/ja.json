@@ -828,6 +828,8 @@
   "Str_AutoSaveUndone": "今回の変更を元に戻しました",
   "Str_AutoSaveIdle": "自動保存オン",
   "Str_AutoSaveIdleChangedFmt": "自動保存オン · {0} 件変更",
+  "Str_AutoSaveFailedFmt": "自動保存に失敗しました：{0}",
+  "Str_MsgCorruptConfigReset": "設定ファイルが破損していたため .bad にバックアップし初期設定に戻しました",
   "Str_BtnUndoSession": "今回の変更を元に戻す",
   "Str_P5LblRepo": "リポジトリ",
   "Str_BtnOpen": "開く"

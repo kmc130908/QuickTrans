@@ -504,7 +504,7 @@ fn hicon_to_rgba_24(hicon: HICON) -> Option<Vec<u8>> {
         // BGRA -> RGBA，并兼容不含 Alpha 通道的传统图标
         let mut any_alpha = false;
         let mut any_rgb = false;
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if px[3] != 0 {
                 any_alpha = true;
@@ -517,7 +517,7 @@ fn hicon_to_rgba_24(hicon: HICON) -> Option<Vec<u8>> {
             return None;
         }
         if !any_alpha {
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 if px[0] != 0 || px[1] != 0 || px[2] != 0 {
                     px[3] = 255;
                 }

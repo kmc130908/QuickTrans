@@ -834,7 +834,7 @@ fn close_unpinned_popups(registry: &Rc<RefCell<WindowRegistry>>, rt: &Arc<AppRun
 fn close_all_popups(registry: &Rc<RefCell<WindowRegistry>>, rt: &Arc<AppRuntime>, cx: &mut App) {
     let to_close = {
         let mut reg = registry.borrow_mut();
-        let removed: Vec<PopupSlot> = reg.popups.drain(..).collect();
+        let removed: Vec<PopupSlot> = std::mem::take(&mut reg.popups);
         reg.sync_popup_bridge_state();
         removed
     };
@@ -1244,12 +1244,14 @@ fn main() {
     // --install-lang=<lang>：安装器首次预配置界面语言与默认目标语言
     if let Some(ref lang) = startup_args.install_lang {
         let lang_owned = lang.clone();
-        runtime.update_config(|c| {
+        if let Err(e) = runtime.update_config(|c| {
             c.ui_language = lang_owned.clone();
             c.target_language = i18n::default_target_language_for_ui(&lang_owned).into();
             c.quick_languages = i18n::default_quick_languages_for_ui(&lang_owned)
                 .into_iter().collect();
-        });
+        }) {
+            logger::log(format!("apply --install-lang failed: {e}"));
+        }
     }
 
     runtime.engine.kill_orphan_servers();
@@ -1288,7 +1290,7 @@ fn main() {
     );
     runtime.set_bridge_cmd_tx(cmd_tx);
 
-    // 后台闲置卸载定时器（每 15 秒检查一次，配合翻译忙租约防误杀 §6.3）
+    // 后台闲置卸载定时器（每 2 秒检查一次，配合翻译忙租约防误杀 §6.3）
     let rt_idle = runtime.clone();
     runtime.tokio.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -1437,35 +1439,83 @@ fn main() {
                             handle_trigger_replace(rt_ev.clone());
                         }
                         NativeEvent::TraySwitchTextModel(name) => {
-                            rt_ev.switch_model_instant(&name, false);
                             let dark = AppRuntime::style_from_config(&rt_ev.config_snapshot()).dark;
-                            toast::show_toast(format!("已切换本地模型：{name}"), 1.8, dark);
+                            match rt_ev.switch_model_instant(&name, false) {
+                                Ok(_) => {
+                                    toast::show_toast(format!("已切换本地模型：{name}"), 1.8, dark);
+                                }
+                                Err(e) => {
+                                    toast::show_toast_categorized(
+                                        "config",
+                                        format!("保存模型配置失败：{e}"),
+                                        2.5,
+                                        dark,
+                                        true,
+                                    );
+                                }
+                            }
                         }
                         NativeEvent::TraySwitchVisionModel(name) => {
-                            rt_ev.switch_model_instant(&name, true);
                             let dark = AppRuntime::style_from_config(&rt_ev.config_snapshot()).dark;
-                            toast::show_toast(format!("已切换视觉模型：{name}"), 1.8, dark);
+                            match rt_ev.switch_model_instant(&name, true) {
+                                Ok(_) => {
+                                    toast::show_toast(format!("已切换视觉模型：{name}"), 1.8, dark);
+                                }
+                                Err(e) => {
+                                    toast::show_toast_categorized(
+                                        "config",
+                                        format!("保存模型配置失败：{e}"),
+                                        2.5,
+                                        dark,
+                                        true,
+                                    );
+                                }
+                            }
                         }
                         NativeEvent::TraySwitchOcrModel(name) => {
-                            let cfg = rt_ev.update_config(|c| {
+                            let dark = AppRuntime::style_from_config(&rt_ev.config_snapshot()).dark;
+                            match rt_ev.update_config(|c| {
                                 c.selected_ocr_model = name.clone();
-                            });
-                            let dark = AppRuntime::style_from_config(&cfg).dark;
-                            toast::show_toast(
-                                i18n::format("Str_MsgOcrUsedFmt", &[&name]),
-                                1.8,
-                                dark,
-                            );
+                            }) {
+                                Ok(_) => {
+                                    toast::show_toast(
+                                        i18n::format("Str_MsgOcrUsedFmt", &[&name]),
+                                        1.8,
+                                        dark,
+                                    );
+                                }
+                                Err(e) => {
+                                    toast::show_toast_categorized(
+                                        "config",
+                                        format!("保存 OCR 配置失败：{e}"),
+                                        2.5,
+                                        dark,
+                                        true,
+                                    );
+                                }
+                            }
                         }
                         NativeEvent::TraySwitchApiProfile(name) => {
-                            rt_ev.engine.unload_background();
-                            let cfg = rt_ev.update_config(|c| {
+                            let dark = AppRuntime::style_from_config(&rt_ev.config_snapshot()).dark;
+                            match rt_ev.update_config(|c| {
                                 c.engine = "api".into();
                                 c.active_profile = name.clone();
                                 c.sync_active_profile_to_top_level();
-                            });
-                            let dark = AppRuntime::style_from_config(&cfg).dark;
-                            toast::show_toast(format!("已切换在线接口：{name}"), 1.8, dark);
+                            }) {
+                                Ok(_) => {
+                                    rt_ev.engine.unload_background();
+                                    toast::show_toast(format!("已切换在线接口：{name}"), 1.8, dark);
+                                }
+                                Err(e) => {
+                                    toast::show_toast_categorized(
+                                        "config",
+                                        format!("保存在线接口失败：{e}"),
+                                        2.5,
+                                        dark,
+                                        true,
+                                    );
+                                }
+                            }
                         }
                         NativeEvent::TrayCheckUpdate => {
                             let rt_u = rt_ev.clone();
@@ -1508,22 +1558,34 @@ fn main() {
                         NativeEvent::TrayAllowFullscreenApp(proc_name, display_name) => {
                             let norm = dnd::normalize_process_name(&proc_name);
                             if !norm.is_empty() {
-                                let cfg = rt_ev.update_config(|c| {
+                                let dark = AppRuntime::style_from_config(&rt_ev.config_snapshot()).dark;
+                                match rt_ev.update_config(|c| {
                                     if !c.dnd_fullscreen_whitelist.iter().any(|x| x == &norm) {
                                         c.dnd_fullscreen_whitelist.push(norm.clone());
                                     }
-                                });
-                                let dark = AppRuntime::style_from_config(&cfg).dark;
-                                let shown = if display_name.trim().is_empty() {
-                                    norm
-                                } else {
-                                    display_name
-                                };
-                                toast::show_toast(
-                                    i18n::format("Str_MsgFullscreenAllowedFmt", &[&shown]),
-                                    2.2,
-                                    dark,
-                                );
+                                }) {
+                                    Ok(_) => {
+                                        let shown = if display_name.trim().is_empty() {
+                                            norm
+                                        } else {
+                                            display_name
+                                        };
+                                        toast::show_toast(
+                                            i18n::format("Str_MsgFullscreenAllowedFmt", &[&shown]),
+                                            2.2,
+                                            dark,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        toast::show_toast_categorized(
+                                            "config",
+                                            format!("保存放行白名单失败：{e}"),
+                                            2.5,
+                                            dark,
+                                            true,
+                                        );
+                                    }
+                                }
                             }
                         }
                         NativeEvent::PopupPinChanged { hwnd, pinned } => {
