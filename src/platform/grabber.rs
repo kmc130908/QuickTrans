@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,7 +52,24 @@ pub struct GrabResult {
 }
 
 static GRAB_GEN: AtomicI32 = AtomicI32::new(0);
+static GRAB_OP_BUSY: AtomicBool = AtomicBool::new(false);
 static LAST_SEL_RECT: Mutex<Option<SelectionRect>> = Mutex::new(None);
+
+/// 全局取词/回填互斥守卫：防止并发热键交错发送 `VK_CONTROL` + `VK_C`/`VK_V` 误删选区或互相覆盖剪贴板快照
+pub struct GrabOpGuard;
+
+impl Drop for GrabOpGuard {
+    fn drop(&mut self) {
+        GRAB_OP_BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub fn try_acquire_grab_op() -> Option<GrabOpGuard> {
+    GRAB_OP_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| GrabOpGuard)
+}
 
 fn is_console_window(hwnd: HWND) -> bool {
     let cls = dnd::get_window_class(hwnd);
@@ -284,17 +301,16 @@ fn grab_via_clipboard(fg: HWND) -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // 无损还原原剪贴板（支持多格式，并排除 Win+V 历史污染）
-    if !backup.is_empty() {
-        clipboard::suppress_for(700);
-        let _ = clipboard::restore_clipboard(&backup);
-    }
+    // 无损还原原剪贴板（原剪贴板本就为空时同样显式清空，避免残留临时取词内容；并排除 Win+V 历史污染）
+    clipboard::suppress_for(700);
+    let _ = clipboard::restore_clipboard(&backup);
 
     grabbed
 }
 
-/// 读取当前选中文本（auto = UIA 800ms 超时 + 剪贴板降级，严格遵循 §6.8 / §6.19）
-pub fn grab_selection(mode: &str) -> GrabResult {
+/// 读取当前选中文本（auto = UIA 800ms 超时 + 剪贴板降级，严格遵循 §6.8 / §6.19）。
+/// 调用方通过 `try_acquire_grab_op()` 持锁后调用，彻底杜绝并发热键交错注入按键。
+pub fn grab_selection_guarded(mode: &str, _guard: &GrabOpGuard) -> GrabResult {
     let fg = unsafe { GetForegroundWindow() };
     let generation = GRAB_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if let Ok(mut g) = LAST_SEL_RECT.lock() {
@@ -336,6 +352,9 @@ pub fn replace_selection_in_window(target_hwnd: isize, replacement: &str) -> boo
     if replacement.is_empty() {
         return false;
     }
+    let Some(_op_guard) = try_acquire_grab_op() else {
+        return false;
+    };
     if target_hwnd != 0 {
         let hwnd = HWND(target_hwnd as *mut _);
         let valid = unsafe { IsWindow(Some(hwnd)).as_bool() };
@@ -361,9 +380,26 @@ pub fn replace_selection_in_window(target_hwnd: isize, replacement: &str) -> boo
     send_ctrl_key(VK_V);
     thread::sleep(Duration::from_millis(120));
 
-    if !backup.is_empty() {
-        clipboard::suppress_for(700);
-        let _ = clipboard::restore_clipboard(&backup);
-    }
+    clipboard::suppress_for(700);
+    let _ = clipboard::restore_clipboard(&backup);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grab_op_guard_blocks_concurrent_reentry_and_releases_on_drop() {
+        let g1 = try_acquire_grab_op().expect("first grab op guard should succeed");
+        assert!(
+            try_acquire_grab_op().is_none(),
+            "concurrent grab op must be rejected while first guard is held"
+        );
+        // 并发期间回填粘贴必须直接拒绝，不交错发 Ctrl+V
+        assert!(!replace_selection_in_window(0, "hello"));
+        drop(g1);
+        let g2 = try_acquire_grab_op().expect("guard must be re-acquirable after drop");
+        drop(g2);
+    }
 }

@@ -362,6 +362,12 @@ pub fn build_prompt(text: &str, target_language: &str, mode: &str, word_dict: bo
     )
 }
 
+/// 判断本地翻译是否启用重复复读熔断器：与 `build_messages` 同口径，
+/// 仅在翻译模式且未实际进入单英文单词词典模式时开启，避免误杀词典/润色/解释输出。
+fn should_detect_repetition(text: &str, mode: &str, allow_word_dict: bool) -> bool {
+    mode.eq_ignore_ascii_case("translate") && !(allow_word_dict && is_single_english_word(text))
+}
+
 pub fn build_messages(
     text: &str,
     target: &str,
@@ -369,8 +375,7 @@ pub fn build_messages(
     allow_word_dict: bool,
     model_name: Option<&str>,
 ) -> Vec<Value> {
-    let is_trans_req =
-        mode.eq_ignore_ascii_case("translate") && !(allow_word_dict && is_single_english_word(text));
+    let is_trans_req = should_detect_repetition(text, mode, allow_word_dict);
 
     if is_trans_req {
         if is_sakura_model(model_name) && target == "简体中文" && is_mostly_japanese(text) {
@@ -1281,9 +1286,36 @@ async fn stream_llama(
         "chat_template_kwargs": { "enable_thinking": !profile.disable_thinking }
     });
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
-    // 重复熔断仅对普通翻译模式开启，避免误杀润色/解释/词典的结构化输出
-    let detect_rep = mode == "translate" && !allow_word_dict;
+    // 重复熔断与 build_messages 保持同口径：仅对普通翻译模式开启，单英文词典/润色/解释关闭
+    let detect_rep = should_detect_repetition(text, mode, allow_word_dict);
     post_sse_stream(&url, &payload, None, detect_rep, true, tx).await
+}
+
+/// 构造 OpenAI 兼容 `/chat/completions` 接口 URL：正确将路径段插入到 `?query` 之前，已包含则不重复拼接
+fn build_openai_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let (before_frag, frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let (path_part, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
+        None => (before_frag.trim_end_matches('/'), None),
+    };
+    let mut out = if path_part.to_ascii_lowercase().ends_with("/chat/completions") {
+        path_part.to_string()
+    } else {
+        format!("{path_part}/chat/completions")
+    };
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 async fn stream_openai(
@@ -1297,13 +1329,8 @@ async fn stream_openai(
     if cfg.api_base_url.trim().is_empty() {
         return Err("还没配置在线接口地址。打开设置，填写 Base URL、密钥和模型名。".into());
     }
-    let base = cfg.api_base_url.trim().trim_end_matches('/');
-    let url = if base.to_ascii_lowercase().ends_with("/chat/completions") {
-        base.to_string()
-    } else {
-        format!("{base}/chat/completions")
-    };
-    let base_lo = base.to_ascii_lowercase();
+    let url = build_openai_completions_url(&cfg.api_base_url);
+    let base_lo = cfg.api_base_url.trim().to_ascii_lowercase();
     let model_lo = cfg.api_model.trim().to_ascii_lowercase();
     let api_temp = if mode.eq_ignore_ascii_case("translate") {
         0.3
@@ -1346,6 +1373,9 @@ pub async fn run_vision_translate(
     local_base_url: String,
     tx: mpsc::UnboundedSender<TranslateEvent>,
 ) {
+    if tx.is_closed() {
+        return;
+    }
     let model_name = Some(cfg.active_local_model_name());
     let url = format!("{}/v1/chat/completions", local_base_url.trim_end_matches('/'));
 
@@ -1379,23 +1409,39 @@ pub async fn run_vision_translate(
         };
         let mut extracted = String::new();
         let ocr_collect = async {
-            while let Some(ev) = ocr_rx.recv().await {
+            loop {
+                let next_ev = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    ev = ocr_rx.recv() => ev,
+                };
+                let Some(ev) = next_ev else {
+                    break;
+                };
                 if let TranslateEvent::Chunk(piece) = ev {
                     extracted.push_str(&piece);
                     let cleaned = clean_vision_segment(&extracted);
-                    if !cleaned.is_empty() {
-                        let _ = tx.send(TranslateEvent::SourceProgress(cleaned));
+                    if !cleaned.is_empty()
+                        && tx.send(TranslateEvent::SourceProgress(cleaned)).is_err()
+                    {
+                        break;
                     }
                 }
             }
+            drop(ocr_rx);
         };
         let (ocr_res, ()) = tokio::join!(ocr_stream, ocr_collect);
+        if tx.is_closed() {
+            return;
+        }
         if let Err(e) = ocr_res {
             let _ = tx.send(TranslateEvent::Error(e));
             return;
         }
         let src = clean_vision_segment(&extracted);
-        let _ = tx.send(TranslateEvent::SourceComplete(src.clone()));
+        if tx.send(TranslateEvent::SourceComplete(src.clone())).is_err() {
+            return;
+        }
         if src.is_empty() {
             let _ = tx.send(TranslateEvent::Error("视觉模型未识别到任何文字".into()));
             return;
@@ -1477,7 +1523,18 @@ pub async fn run_vision_translate(
         let mut emitted_tgt = false;
         let mut tgt_think = StreamThinkFilter::default();
 
-        while let Some(ev) = raw_rx.recv().await {
+        loop {
+            let next_ev = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    drop(raw_rx);
+                    return;
+                }
+                ev = raw_rx.recv() => ev,
+            };
+            let Some(ev) = next_ev else {
+                break;
+            };
             let TranslateEvent::Chunk(piece) = ev else {
                 continue;
             };
@@ -1485,7 +1542,10 @@ pub async fn run_vision_translate(
                 let clean_piece = tgt_think.push(&piece);
                 if !clean_piece.is_empty() {
                     emitted_tgt = true;
-                    let _ = tx.send(TranslateEvent::Chunk(clean_piece));
+                    if tx.send(TranslateEvent::Chunk(clean_piece)).is_err() {
+                        drop(raw_rx);
+                        return;
+                    }
                 }
                 continue;
             }
@@ -1504,23 +1564,35 @@ pub async fn run_vision_translate(
                 };
                 let src = clean_vision_segment(raw_src);
                 src_done = true;
-                let _ = tx.send(TranslateEvent::SourceComplete(src));
+                if tx.send(TranslateEvent::SourceComplete(src)).is_err() {
+                    drop(raw_rx);
+                    return;
+                }
                 in_target = true;
                 let lead = tgt_think.push(after.trim_start());
                 if !lead.is_empty() {
                     emitted_tgt = true;
-                    let _ = tx.send(TranslateEvent::Chunk(lead));
+                    if tx.send(TranslateEvent::Chunk(lead)).is_err() {
+                        drop(raw_rx);
+                        return;
+                    }
                 }
                 buffer.clear();
             } else if let Some(si) = cleaned.to_ascii_uppercase().find(VISION_SRC_MARKER) {
                 let body = trim_trailing_tgt_marker_prefix(&cleaned[si + VISION_SRC_MARKER.len()..]);
                 let partial = clean_vision_segment(body);
-                if !partial.is_empty() {
-                    let _ = tx.send(TranslateEvent::SourceProgress(partial));
+                if !partial.is_empty()
+                    && tx.send(TranslateEvent::SourceProgress(partial)).is_err()
+                {
+                    drop(raw_rx);
+                    return;
                 }
             }
         }
 
+        if tx.is_closed() {
+            return;
+        }
         if in_target {
             if let Some(rem) = tgt_think.finish() {
                 let _ = tx.send(TranslateEvent::Chunk(rem));
@@ -1537,6 +1609,9 @@ pub async fn run_vision_translate(
     };
 
     let (res, ()) = tokio::join!(stream_fut, parse_fut);
+    if tx.is_closed() {
+        return;
+    }
     match res {
         Ok(()) => {
             let _ = tx.send(TranslateEvent::Done);
@@ -1547,6 +1622,74 @@ pub async fn run_vision_translate(
     }
 }
 
+enum SseFrameAction {
+    Continue,
+    Done,
+    Stop,
+}
+
+fn handle_sse_data_frame(
+    data: &str,
+    think_filter: &mut Option<StreamThinkFilter>,
+    fixer: &mut SlashNStreamFixer,
+    guard: &mut Option<RepetitionGuard>,
+    tx: &mpsc::UnboundedSender<TranslateEvent>,
+) -> Result<SseFrameAction, String> {
+    if tx.is_closed() {
+        return Ok(SseFrameAction::Stop);
+    }
+    if data == "[DONE]" {
+        if let Some(rem_t) = think_filter.as_mut().and_then(|f| f.finish()) {
+            let fixed = fixer.push(&rem_t);
+            if !fixed.is_empty() {
+                let _ = tx.send(TranslateEvent::Chunk(fixed));
+            }
+        }
+        if let Some(rem) = fixer.finish() {
+            let _ = tx.send(TranslateEvent::Chunk(rem));
+        }
+        return Ok(SseFrameAction::Done);
+    }
+    let Ok(doc) = serde_json::from_str::<Value>(data) else {
+        return Ok(SseFrameAction::Continue);
+    };
+    if let Some(err) = doc.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("服务端错误：{err}"));
+    }
+    if let Some(piece) = doc
+        .pointer("/choices/0/delta/content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let filtered = if let Some(tf) = think_filter.as_mut() {
+            tf.push(piece)
+        } else {
+            piece.to_string()
+        };
+        if filtered.is_empty() {
+            return Ok(if tx.is_closed() {
+                SseFrameAction::Stop
+            } else {
+                SseFrameAction::Continue
+            });
+        }
+        let fixed = fixer.push(&filtered);
+        if !fixed.is_empty() {
+            let stop = guard
+                .as_mut()
+                .is_some_and(|g| g.push_and_should_stop(&fixed));
+            if tx.send(TranslateEvent::Chunk(fixed)).is_err() || stop {
+                return Ok(SseFrameAction::Stop);
+            }
+        }
+    }
+    Ok(if tx.is_closed() {
+        SseFrameAction::Stop
+    } else {
+        SseFrameAction::Continue
+    })
+}
+
 async fn post_sse_stream(
     url: &str,
     payload: &Value,
@@ -1555,12 +1698,19 @@ async fn post_sse_stream(
     strip_think: bool,
     tx: &mpsc::UnboundedSender<TranslateEvent>,
 ) -> Result<(), String> {
+    if tx.is_closed() {
+        return Ok(());
+    }
     let mut req = http_client().post(url).json(payload);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
 
-    let resp = req.send().await.map_err(|e| format!("请求失败：{e}"))?;
+    let resp = tokio::select! {
+        biased;
+        _ = tx.closed() => return Ok(()),
+        r = req.send() => r.map_err(|e| format!("请求失败：{e}"))?,
+    };
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
@@ -1574,8 +1724,21 @@ async fn post_sse_stream(
     let mut think_filter = strip_think.then(StreamThinkFilter::default);
     let mut fixer = SlashNStreamFixer::default();
     let mut guard = detect_repetition.then(RepetitionGuard::default);
+    let mut saw_sse_data = false;
+    let mut raw_non_sse = String::new();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        if tx.is_closed() {
+            return Ok(());
+        }
+        let next_chunk = tokio::select! {
+            biased;
+            _ = tx.closed() => return Ok(()),
+            c = stream.next() => c,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let bytes = chunk_res.map_err(|e| format!("读取流失败：{e}"))?;
         let text = utf8_dec.push(&bytes);
         line_buf.push_str(&text);
@@ -1584,30 +1747,53 @@ async fn post_sse_stream(
             let line = line_buf[..pos].trim().to_string();
             line_buf.drain(..=pos);
 
-            if line.is_empty() || !line.starts_with("data:") {
+            if line.is_empty() {
                 continue;
             }
-            let data = line[5..].trim();
-            if data == "[DONE]" {
-                if let Some(rem_t) = think_filter.as_mut().and_then(|f| f.finish()) {
-                    let fixed = fixer.push(&rem_t);
-                    if !fixed.is_empty() {
-                        let _ = tx.send(TranslateEvent::Chunk(fixed));
-                    }
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                if !saw_sse_data && raw_non_sse.len() < 16 * 1024 {
+                    raw_non_sse.push_str(&line);
+                    raw_non_sse.push('\n');
                 }
-                if let Some(rem) = fixer.finish() {
-                    let _ = tx.send(TranslateEvent::Chunk(rem));
-                }
-                return Ok(());
-            }
-            let Ok(doc) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            if let Some(err) = doc.get("error") {
+            saw_sse_data = true;
+            match handle_sse_data_frame(data, &mut think_filter, &mut fixer, &mut guard, tx)? {
+                SseFrameAction::Continue => {}
+                SseFrameAction::Done | SseFrameAction::Stop => return Ok(()),
+            }
+        }
+    }
+
+    if tx.is_closed() {
+        return Ok(());
+    }
+    let tail = utf8_dec.finish();
+    if !tail.is_empty() {
+        line_buf.push_str(&tail);
+    }
+    let last_line = line_buf.trim();
+    if let Some(data) = last_line.strip_prefix("data:").map(str::trim) {
+        saw_sse_data = true;
+        match handle_sse_data_frame(data, &mut think_filter, &mut fixer, &mut guard, tx)? {
+            SseFrameAction::Continue => {}
+            SseFrameAction::Done | SseFrameAction::Stop => return Ok(()),
+        }
+    } else if !last_line.is_empty() && !saw_sse_data && raw_non_sse.len() < 16 * 1024 {
+        raw_non_sse.push_str(last_line);
+    }
+
+    // 兜底：部分代理在 HTTP 200 下返回非 SSE 纯 JSON 错误体（或非流式响应），绝不静默吞掉
+    if !saw_sse_data {
+        let raw_trimmed = raw_non_sse.trim();
+        if !raw_trimmed.is_empty()
+            && let Ok(doc) = serde_json::from_str::<Value>(raw_trimmed)
+        {
+            if let Some(err) = doc.get("error").filter(|v| !v.is_null()) {
                 return Err(format!("服务端错误：{err}"));
             }
             if let Some(piece) = doc
-                .pointer("/choices/0/delta/content")
+                .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
@@ -1616,44 +1802,15 @@ async fn post_sse_stream(
                 } else {
                     piece.to_string()
                 };
-                if filtered.is_empty() {
-                    continue;
-                }
-                let fixed = fixer.push(&filtered);
-                if !fixed.is_empty() {
-                    let stop = guard
-                        .as_mut()
-                        .is_some_and(|g| g.push_and_should_stop(&fixed));
-                    if tx.send(TranslateEvent::Chunk(fixed)).is_err() || stop {
-                        return Ok(());
+                if !filtered.is_empty() {
+                    let fixed = fixer.push(&filtered);
+                    if !fixed.is_empty() {
+                        let _ = tx.send(TranslateEvent::Chunk(fixed));
                     }
                 }
-            }
-        }
-    }
-
-    let tail = utf8_dec.finish();
-    if !tail.is_empty() {
-        line_buf.push_str(&tail);
-    }
-    let last_line = line_buf.trim();
-    if let Some(data) = last_line.strip_prefix("data:").map(str::trim)
-        && data != "[DONE]"
-        && let Ok(doc) = serde_json::from_str::<Value>(data)
-        && let Some(piece) = doc
-            .pointer("/choices/0/delta/content")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-    {
-        let filtered = if let Some(tf) = think_filter.as_mut() {
-            tf.push(piece)
-        } else {
-            piece.to_string()
-        };
-        if !filtered.is_empty() {
-            let fixed = fixer.push(&filtered);
-            if !fixed.is_empty() {
-                let _ = tx.send(TranslateEvent::Chunk(fixed));
+            } else if doc.is_object() {
+                let brief: String = raw_trimmed.chars().take(240).collect();
+                return Err(format!("服务端返回异常响应：{brief}"));
             }
         }
     }
@@ -1862,13 +2019,32 @@ async fn translate_youdao(text: &str, target: &str, cfg: &AppConfig) -> Result<S
     }
 }
 
+fn build_google_translate_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    text: &str,
+    tl: &str,
+) -> reqwest::RequestBuilder {
+    // 改用 POST 表单发送 `q`，避免长中文经 URL 编码后超 GET URL 长度上限（HTTP 414）
+    client
+        .post(endpoint)
+        .timeout(Duration::from_secs(20))
+        .query(&[
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", tl),
+            ("dt", "t"),
+        ])
+        .form(&[("q", text)])
+}
+
 async fn translate_google(text: &str, target: &str) -> Result<String, String> {
     let tl = match target {
         "简体中文" => "zh-CN",
-        "繁体中文" => "zh-TW",
-        "英语" => "en",
-        "日语" => "ja",
-        "韩语" => "ko",
+        "繁体中文" | "繁體中文" => "zh-TW",
+        "英语" | "英文" => "en",
+        "日语" | "日文" => "ja",
+        "韩语" | "韩文" => "ko",
         "法语" => "fr",
         "德语" => "de",
         "西班牙语" => "es",
@@ -1881,19 +2057,15 @@ async fn translate_google(text: &str, target: &str) -> Result<String, String> {
         _ => "zh-CN",
     };
 
-    let resp = http_client()
-        .get("https://translate.googleapis.com/translate_a/single")
-        .timeout(Duration::from_secs(20))
-        .query(&[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", tl),
-            ("dt", "t"),
-            ("q", text),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("谷歌翻译请求失败：{e}"))?;
+    let resp = build_google_translate_request(
+        http_client(),
+        "https://translate.googleapis.com/translate_a/single",
+        text,
+        tl,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("谷歌翻译请求失败：{e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("谷歌翻译返回 HTTP {}", resp.status().as_u16()));
@@ -2266,5 +2438,237 @@ mod tests {
         assert_eq!(detect_tts_lang_code("Straße über"), "de");
         assert_eq!(detect_tts_lang_code("¿Cómo estás? España"), "es");
         assert_eq!(detect_tts_lang_code("Bonjour, ça va très bien"), "fr");
+    }
+
+    #[test]
+    fn repetition_detection_matches_word_dict_eligibility() {
+        // 默认配置 allow_word_dict = true：普通句子/段落必须开启复读熔断，单英文词典模式关闭
+        assert!(should_detect_repetition(
+            "This is a normal English paragraph for translation.",
+            "translate",
+            true
+        ));
+        assert!(should_detect_repetition("这是一段普通中文文本。", "Translate", true));
+        assert!(!should_detect_repetition("apple", "translate", true));
+        assert!(should_detect_repetition("apple", "translate", false));
+        assert!(!should_detect_repetition("Hello world.", "polish", true));
+        assert!(!should_detect_repetition("Hello world.", "explain", true));
+    }
+
+    #[test]
+    fn sse_handles_error_null_unterminated_eof_and_http200_json_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            async fn serve_once(body: &'static str, content_type: &'static str) -> String {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    if let Ok((mut s, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+                format!("http://{addr}/v1/chat/completions")
+            }
+
+            // 1. `"error": null` 不得误报，正常输出译文
+            let url1 = serve_once(
+                "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n",
+                "text/event-stream",
+            )
+            .await;
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            post_sse_stream(&url1, &json!({}), None, false, true, &tx1)
+                .await
+                .expect("error:null must succeed");
+            drop(tx1);
+            let mut got1 = String::new();
+            while let Some(ev) = rx1.recv().await {
+                if let TranslateEvent::Chunk(c) = ev {
+                    got1.push_str(&c);
+                }
+            }
+            assert_eq!(got1, "你好");
+
+            // 2. 无末尾换行符的残余尾帧内容与错误均被处理
+            let url2 = serve_once(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"尾帧内容\"}}]}",
+                "text/event-stream",
+            )
+            .await;
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            post_sse_stream(&url2, &json!({}), None, false, true, &tx2)
+                .await
+                .unwrap();
+            drop(tx2);
+            let mut got2 = String::new();
+            while let Some(ev) = rx2.recv().await {
+                if let TranslateEvent::Chunk(c) = ev {
+                    got2.push_str(&c);
+                }
+            }
+            assert_eq!(got2, "尾帧内容");
+
+            let url2_err = serve_once(
+                "data: {\"error\":{\"message\":\"eof_boom\"}}",
+                "text/event-stream",
+            )
+            .await;
+            let (tx2e, _rx2e) = mpsc::unbounded_channel();
+            let err2 = post_sse_stream(&url2_err, &json!({}), None, false, true, &tx2e)
+                .await
+                .expect_err("EOF error frame must not be dropped");
+            assert!(err2.contains("eof_boom"), "got: {err2}");
+
+            // 3. HTTP 200 非 SSE 纯 JSON 错误体不得静默吞掉
+            let url3 = serve_once(
+                "{\"error\":{\"message\":\"invalid_api_key\",\"code\":401}}",
+                "application/json",
+            )
+            .await;
+            let (tx3, _rx3) = mpsc::unbounded_channel();
+            let err3 = post_sse_stream(&url3, &json!({}), None, false, true, &tx3)
+                .await
+                .expect_err("HTTP 200 JSON error body must return Err");
+            assert!(err3.contains("invalid_api_key"), "got: {err3}");
+        });
+    }
+
+    #[test]
+    fn dropped_receiver_cancels_think_and_vision_streams_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            async fn start_slow_think_server() -> String {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    if let Ok((mut s, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let _ = s.write_all(headers.as_bytes()).await;
+                        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>reasoning\"}}]}\n\n";
+                        let frame = format!("{:x}\r\n{}\r\n", first.len(), first);
+                        let _ = s.write_all(frame.as_bytes()).await;
+                        // 持续缓慢发送 think token 长达 10 秒
+                        for _ in 0..100 {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"...\"}}]}\n\n";
+                            let chunk = format!("{:x}\r\n{}\r\n", piece.len(), piece);
+                            if s.write_all(chunk.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                format!("http://{addr}")
+            }
+
+            // 1. `<think>` 阶段 drop rx 后 post_sse_stream 立刻中止
+            let base1 = start_slow_think_server().await;
+            let url1 = format!("{base1}/v1/chat/completions");
+            let (tx1, rx1) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(rx1);
+            });
+            let t0 = std::time::Instant::now();
+            let _ = post_sse_stream(&url1, &json!({}), None, false, true, &tx1).await;
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "post_sse_stream in <think> did not cancel promptly: {:?}",
+                t0.elapsed()
+            );
+
+            // 2. 视觉翻译转发在 drop rx 后立刻中止，释放上游流与锁
+            let base2 = start_slow_think_server().await;
+            let (tx2, rx2) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(rx2);
+            });
+            let cfg = AppConfig {
+                selected_vision_model: "Qwen3-VL-4B".into(),
+                local_work_mode: "vision".into(),
+                ..Default::default()
+            };
+            let t1 = std::time::Instant::now();
+            run_vision_translate("data:image/png;base64,AA==".into(), cfg, base2, tx2).await;
+            assert!(
+                t1.elapsed() < Duration::from_secs(2),
+                "run_vision_translate did not cancel promptly: {:?}",
+                t1.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn openai_url_preserves_query_and_google_uses_post_form_for_long_cjk() {
+        assert_eq!(
+            build_openai_completions_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_openai_completions_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_openai_completions_url("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_openai_completions_url(
+                "https://my.openai.azure.com/openai/deployments/gpt4o?api-version=2024-02-01"
+            ),
+            "https://my.openai.azure.com/openai/deployments/gpt4o/chat/completions?api-version=2024-02-01"
+        );
+        assert_eq!(
+            build_openai_completions_url(
+                "https://my.openai.azure.com/openai/deployments/gpt4o/chat/completions?api-version=2024-02-01"
+            ),
+            "https://my.openai.azure.com/openai/deployments/gpt4o/chat/completions?api-version=2024-02-01"
+        );
+
+        let long_cjk = "测".repeat(2500);
+        let client = reqwest::Client::new();
+        let req = build_google_translate_request(
+            &client,
+            "https://translate.googleapis.com/translate_a/single",
+            &long_cjk,
+            "en",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert!(
+            req.url().as_str().len() < 120,
+            "URL must stay short and not carry q in query: {}",
+            req.url()
+        );
+        assert!(!req.url().as_str().contains("q="));
+        let body = req
+            .body()
+            .and_then(|b| b.as_bytes())
+            .expect("POST form body must be present");
+        let body_str = std::str::from_utf8(body).unwrap();
+        assert!(body_str.starts_with("q="));
+        assert!(body_str.len() > 20_000);
     }
 }

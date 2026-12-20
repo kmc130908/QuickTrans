@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -11,9 +12,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+use windows::Win32::Foundation::HANDLE;
 
 use crate::core::config::AppConfig;
 use crate::core::logger;
+use crate::engine::llama::assign_process_to_global_job;
 
 pub const PIPE_NAME_PREFIX: &str = "QuickTrans_OcrWorker_";
 const ORT_DLL_NAME: &str = "onnxruntime.dll";
@@ -41,9 +44,44 @@ const PIPE_OCR_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const RUN_ONCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 static PIPE_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static ACTIVE_WORKER_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 
 fn pipe_lock() -> &'static AsyncMutex<()> {
     PIPE_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn worker_child_slot() -> &'static Mutex<Option<Child>> {
+    ACTIVE_WORKER_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn register_worker_child(child: Child) {
+    assign_process_to_global_job(HANDLE(child.as_raw_handle() as *mut _));
+    let mut slot = worker_child_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(mut prev) = slot.replace(child) {
+        let _ = prev.try_wait();
+    }
+}
+
+fn kill_active_worker_child() {
+    let mut slot = worker_child_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(mut ch) = slot.take() {
+        let _ = ch.kill();
+        let _ = ch.try_wait();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PipeCallError {
+    /// 管道尚未创建或连接阶段忙（仅此场景允许在启动阶段短重试）
+    NotReady,
+    /// 已连上并发送请求，但单次推理响应超时（不可重试，需立即中止并回收卡死 worker）
+    IoTimeout,
+    /// 已连上但管道读写中途断开
+    IoFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +359,9 @@ async fn run_once(
     let child = cmd
         .spawn()
         .map_err(|e| format!("无法启动离线 OCR 子进程：{e}"))?;
+    if let Some(raw) = child.raw_handle() {
+        assign_process_to_global_job(HANDLE(raw));
+    }
 
     let out = match tokio::time::timeout(RUN_ONCE_TIMEOUT, child.wait_with_output()).await {
         Ok(res) => res.map_err(|e| format!("等待离线 OCR 子进程失败：{e}"))?,
@@ -402,9 +443,12 @@ async fn run_via_pipe(
                 &format!("--use-cls={}", if use_cls { "1" } else { "0" }),
             ])
             .spawn();
-        if let Err(e) = spawn_res {
-            logger::log(format!("Failed to spawn Rust --ocr-worker: {e}"));
-            return Err(format!("无法启动离线 OCR 子进程：{e}"));
+        match spawn_res {
+            Ok(child) => register_worker_child(child),
+            Err(e) => {
+                logger::log(format!("Failed to spawn Rust --ocr-worker: {e}"));
+                return Err(format!("无法启动离线 OCR 子进程：{e}"));
+            }
         }
     }
 
@@ -414,16 +458,57 @@ async fn run_via_pipe(
     })
     .to_string();
 
-    for _ in 0..15 {
-        if let Some(reply) =
-            send_pipe_json_timeout(&req, PIPE_OCR_CONNECT_TIMEOUT, PIPE_OCR_IO_TIMEOUT).await
-        {
-            return parse_worker_reply(&reply);
+    let pipe_path = format!(r"\\.\pipe\{}", session_pipe_name());
+    match send_ocr_request_with_connect_retry(
+        &pipe_path,
+        &req,
+        15,
+        Duration::from_millis(150),
+        PIPE_OCR_CONNECT_TIMEOUT,
+        PIPE_OCR_IO_TIMEOUT,
+    )
+    .await
+    {
+        Ok(reply) => parse_worker_reply(&reply),
+        Err(PipeCallError::IoTimeout) => {
+            logger::log("Rust --ocr-worker inference timed out after 30s; killing hung worker");
+            kill_active_worker_child();
+            Err("离线 OCR 识别超时（30 秒）".into())
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        Err(PipeCallError::IoFailed) => {
+            logger::log("Rust --ocr-worker pipe I/O broken during inference");
+            kill_active_worker_child();
+            Err("离线 OCR 子进程通信中断".into())
+        }
+        Err(PipeCallError::NotReady) => {
+            logger::log("Rust --ocr-worker named pipe did not become ready after retries");
+            Err("离线 OCR 子进程启动超时".into())
+        }
     }
-    logger::log("Rust --ocr-worker named pipe response timed out");
-    Err("离线 OCR 子进程响应超时".into())
+}
+
+/// 拆分“连接就绪重试”与“单次推理 I/O 超时”：仅 `NotReady` 才重试；
+/// 一旦连上进入推理阶段发生 `IoTimeout` / `IoFailed` 立刻中止返回，杜绝重发 15 次霸占 `PIPE_LOCK`。
+async fn send_ocr_request_with_connect_retry(
+    pipe_path: &str,
+    req: &str,
+    max_connect_retries: usize,
+    retry_delay: Duration,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<String, PipeCallError> {
+    for attempt in 0..max_connect_retries.max(1) {
+        match send_pipe_json_detailed(pipe_path, req, connect_timeout, io_timeout).await {
+            Ok(reply) => return Ok(reply),
+            Err(PipeCallError::NotReady) => {
+                if attempt + 1 < max_connect_retries.max(1) {
+                    tokio::time::sleep(retry_delay).await;
+                }
+            }
+            Err(err @ (PipeCallError::IoTimeout | PipeCallError::IoFailed)) => return Err(err),
+        }
+    }
+    Err(PipeCallError::NotReady)
 }
 
 /// 后台预热常驻离线 OCR Worker（仅在启用常驻/非用完即退且离线 OCR 就绪时拉起）
@@ -456,7 +541,7 @@ pub async fn prewarm_worker(base_dir: &Path, cfg: &AppConfig) {
     let pipe_idle = if eff_idle < 0 { 0 } else { eff_idle };
     let pipe_name = session_pipe_name();
     let parent_pid = std::process::id();
-    let _ = Command::new(&worker_exe)
+    if let Ok(child) = Command::new(&worker_exe)
         .current_dir(ort_dll.parent().unwrap_or_else(|| Path::new(".")))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -471,7 +556,10 @@ pub async fn prewarm_worker(base_dir: &Path, cfg: &AppConfig) {
             &format!("--model-dir={}", model.dir_path.display()),
             &format!("--use-cls={}", if cfg.ocr_use_cls { "1" } else { "0" }),
         ])
-        .spawn();
+        .spawn()
+    {
+        register_worker_child(child);
+    }
     logger::log(format!(
         "Offline OCR worker prewarmed (model={}, idle={pipe_idle}s)",
         model.display_name
@@ -493,33 +581,55 @@ async fn send_pipe_json_timeout(
     io_timeout: Duration,
 ) -> Option<String> {
     let pipe_path = format!(r"\\.\pipe\{}", session_pipe_name());
+    send_pipe_json_detailed(&pipe_path, json_line, connect_timeout, io_timeout)
+        .await
+        .ok()
+}
+
+async fn send_pipe_json_detailed(
+    pipe_path: &str,
+    json_line: &str,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<String, PipeCallError> {
     let deadline = Instant::now() + connect_timeout;
 
     let client = loop {
-        match ClientOptions::new().open(&pipe_path) {
+        match ClientOptions::new().open(pipe_path) {
             Ok(c) => break c,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 if Instant::now() >= deadline {
                     logger::log("OCR pipe connect timed out (ERROR_PIPE_BUSY)");
-                    return None;
+                    return Err(PipeCallError::NotReady);
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            Err(_) => return None,
+            Err(_) => return Err(PipeCallError::NotReady),
         }
     };
 
     let payload = format!("{json_line}\n");
     let io_fut = async move {
         let mut reader = AsyncBufReader::new(client);
-        reader.get_mut().write_all(payload.as_bytes()).await.ok()?;
-        reader.get_mut().flush().await.ok()?;
+        reader
+            .get_mut()
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|_| PipeCallError::IoFailed)?;
+        reader
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|_| PipeCallError::IoFailed)?;
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await.ok()?;
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|_| PipeCallError::IoFailed)?;
         if n == 0 {
-            None
+            Err(PipeCallError::IoFailed)
         } else {
-            Some(line.trim().to_string())
+            Ok(line.trim().to_string())
         }
     };
 
@@ -527,7 +637,7 @@ async fn send_pipe_json_timeout(
         Ok(res) => res,
         Err(_) => {
             logger::log(format!("OCR pipe I/O timed out after {:?}", io_timeout));
-            None
+            Err(PipeCallError::IoTimeout)
         }
     }
 }
@@ -592,5 +702,90 @@ mod tests {
         assert!(pipe.len() > PIPE_NAME_PREFIX.len() + 16);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ocr_pipe_inference_timeout_does_not_retry_15_times() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. 推理阶段超时（服务端连上后挂起不回包）必须仅尝试 1 次即返回 IoTimeout，不得重发 15 次
+            let pipe_hang = format!(r"\\.\pipe\QuickTrans_OcrTestHang_{}", Uuid::new_v4().simple());
+            let pipe_hang_srv = pipe_hang.clone();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_bg = accepts.clone();
+            let srv_task = tokio::spawn(async move {
+                let server = ServerOptions::new()
+                    .max_instances(1)
+                    .create(&pipe_hang_srv)
+                    .unwrap();
+                if server.connect().await.is_ok() {
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    let mut br = AsyncBufReader::new(server);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let t0 = Instant::now();
+            let res = send_ocr_request_with_connect_retry(
+                &pipe_hang,
+                r#"{"cmd":"ocr","image":"a.png"}"#,
+                15,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                Duration::from_millis(180),
+            )
+            .await;
+            let elapsed = t0.elapsed();
+            srv_task.abort();
+
+            assert_eq!(res, Err(PipeCallError::IoTimeout));
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "IoTimeout retried unnecessarily: {elapsed:?}"
+            );
+
+            // 2. 启动阶段管道尚未创建（NotReady）则正常重试并在就绪后成功
+            let pipe_late = format!(r"\\.\pipe\QuickTrans_OcrTestLate_{}", Uuid::new_v4().simple());
+            let pipe_late_srv = pipe_late.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let server = ServerOptions::new()
+                    .max_instances(1)
+                    .create(&pipe_late_srv)
+                    .unwrap();
+                if server.connect().await.is_ok() {
+                    let mut br = AsyncBufReader::new(server);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    let _ = br
+                        .get_mut()
+                        .write_all(b"{\"ok\":true,\"text\":\"ok\"}\n")
+                        .await;
+                    let _ = br.get_mut().flush().await;
+                }
+            });
+            let ok_reply = send_ocr_request_with_connect_retry(
+                &pipe_late,
+                r#"{"cmd":"ocr","image":"a.png"}"#,
+                10,
+                Duration::from_millis(40),
+                Duration::from_millis(100),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("NotReady connect retry should succeed once server starts");
+            assert_eq!(parse_worker_reply(&ok_reply).unwrap(), "ok");
+        });
     }
 }

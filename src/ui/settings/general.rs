@@ -23,25 +23,109 @@ impl SettingsWindow {
         }
         self.running_apps = apps;
     }
+    fn hotkey_slot_entity(&self, slot: usize) -> &Entity<gpui_kit::component::input::InputState> {
+        match slot {
+            0 => &self.hk_translate,
+            1 => &self.hk_ocr,
+            2 => &self.hk_ocr_copy,
+            _ => &self.hk_replace,
+        }
+    }
+
+    fn record_hotkey_keydown(
+        &mut self,
+        slot: usize,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.is_held {
+            return;
+        }
+        let mods = ev.keystroke.modifiers;
+        let key_lower = ev.keystroke.key.trim().to_ascii_lowercase();
+        if !mods.control && !mods.alt && !mods.shift && !mods.platform && key_lower == "escape" {
+            cx.stop_propagation();
+            self.focused_hotkey_slot = None;
+            self.rt.set_hotkeys_suspended(false);
+            window.blur(cx);
+            cx.notify();
+            return;
+        }
+
+        let shift = mods.shift || hotkey::is_shift_key_down();
+        let numpad_add = ev.keystroke.key == "+" && hotkey::is_numpad_add_key_down();
+        let Some(recorded) = hotkey::format_recorded_keystroke(
+            mods.control,
+            mods.alt,
+            shift,
+            mods.platform,
+            &ev.keystroke.key,
+            numpad_add,
+        ) else {
+            return;
+        };
+
+        cx.stop_propagation();
+        let current = [
+            self.hk_translate.read(cx).value().trim().to_string(),
+            self.hk_ocr.read(cx).value().trim().to_string(),
+            self.hk_ocr_copy.read(cx).value().trim().to_string(),
+            self.hk_replace.read(cx).value().trim().to_string(),
+        ];
+        let (next, swapped_with) = hotkey::resolve_recorded_hotkey_update(&current, slot, &recorded);
+
+        self.suppress_input_dirty = true;
+        let slot_val = next[slot].clone();
+        self.hotkey_slot_entity(slot)
+            .update(cx, |s, cx| s.set_value(slot_val, window, cx));
+        if let Some(peer) = swapped_with {
+            let peer_val = next[peer].clone();
+            self.hotkey_slot_entity(peer)
+                .update(cx, |s, cx| s.set_value(peer_val, window, cx));
+        }
+        self.suppress_input_dirty = false;
+
+        self.hotkey_probe_cache.borrow_mut().clear();
+        self.commit_auto_save(Some(window), cx);
+        if let Some(peer) = swapped_with {
+            const SLOT_NAMES: [&str; 4] = ["划词", "截图", "纯OCR", "替换"];
+            self.show_capsule_toast(
+                format!("已自动互换快捷键：{} ↔ {}", SLOT_NAMES[slot], SLOT_NAMES[peer]),
+                false,
+                2200,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     fn hotkey_hint(
         &self,
         spec: &str,
         all_specs: &[&str],
         self_idx: usize,
+        allow_empty: bool,
         cx: &mut Context<Self>,
     ) -> (String, bool) {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
-            return ("已禁用".into(), false);
+            return if allow_empty {
+                ("已禁用".into(), false)
+            } else {
+                ("热键不能为空".into(), true)
+            };
         }
-        if let Ok(parsed) = hotkey::parse_hotkey(trimmed) {
-            for (i, other) in all_specs.iter().enumerate() {
-                if i != self_idx
-                    && let Ok(op) = hotkey::parse_hotkey(other)
-                    && op == parsed
-                {
-                    return ("与其他热键重复".into(), true);
-                }
+        let parsed = match hotkey::parse_hotkey(trimmed) {
+            Ok(p) => p,
+            Err(e) => return (e, true),
+        };
+        for (i, other) in all_specs.iter().enumerate() {
+            if i != self_idx
+                && let Ok(op) = hotkey::parse_hotkey(other)
+                && op == parsed
+            {
+                return ("与其他热键重复".into(), true);
             }
         }
         if let Some(common) = hotkey::common_conflict_label(trimmed) {
@@ -110,10 +194,10 @@ impl SettingsWindow {
             hk3_val.as_ref(),
             hk4_val.as_ref(),
         ];
-        let (h1_msg, h1_warn) = self.hotkey_hint(&hk1_val, &all_hks, 0, cx);
-        let (h2_msg, h2_warn) = self.hotkey_hint(&hk2_val, &all_hks, 1, cx);
-        let (h3_msg, h3_warn) = self.hotkey_hint(&hk3_val, &all_hks, 2, cx);
-        let (h4_msg, h4_warn) = self.hotkey_hint(&hk4_val, &all_hks, 3, cx);
+        let (h1_msg, h1_warn) = self.hotkey_hint(&hk1_val, &all_hks, 0, false, cx);
+        let (h2_msg, h2_warn) = self.hotkey_hint(&hk2_val, &all_hks, 1, false, cx);
+        let (h3_msg, h3_warn) = self.hotkey_hint(&hk3_val, &all_hks, 2, true, cx);
+        let (h4_msg, h4_warn) = self.hotkey_hint(&hk4_val, &all_hks, 3, false, cx);
 
         let is_local = !self.draft.engine.eq_ignore_ascii_case("api");
         let quick_langs = self.draft.quick_languages.clone();
@@ -180,6 +264,9 @@ impl SettingsWindow {
                                     .border_color(rgb(0xE11D48))
                                     .rounded(px(6.0))
                             })
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                this.record_hotkey_keydown(0, ev, window, cx);
+                            }))
                             .child(Input::new(&self.hk_translate))
                             .into_any_element(),
                         pal,
@@ -200,6 +287,9 @@ impl SettingsWindow {
                                     .border_color(rgb(0xE11D48))
                                     .rounded(px(6.0))
                             })
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                this.record_hotkey_keydown(1, ev, window, cx);
+                            }))
                             .child(Input::new(&self.hk_ocr))
                             .into_any_element(),
                         pal,
@@ -220,6 +310,9 @@ impl SettingsWindow {
                                     .border_color(rgb(0xE11D48))
                                     .rounded(px(6.0))
                             })
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                this.record_hotkey_keydown(2, ev, window, cx);
+                            }))
                             .child(Input::new(&self.hk_ocr_copy))
                             .into_any_element(),
                         pal,
@@ -240,6 +333,9 @@ impl SettingsWindow {
                                     .border_color(rgb(0xE11D48))
                                     .rounded(px(6.0))
                             })
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                this.record_hotkey_keydown(3, ev, window, cx);
+                            }))
                             .child(Input::new(&self.hk_replace))
                             .into_any_element(),
                         pal,

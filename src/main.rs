@@ -184,6 +184,7 @@ fn schedule_idle_memory_trim(rt: &Arc<AppRuntime>) {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StartupArgs {
     autostart: bool,
+    after_update: bool,
     open_settings: bool,
     open_components: bool,
     open_components_tab: Option<ComponentTab>,
@@ -202,6 +203,8 @@ impl StartupArgs {
             let a = raw.as_ref().trim();
             if a.eq_ignore_ascii_case("--autostart") {
                 out.autostart = true;
+            } else if a.eq_ignore_ascii_case("--after-update") {
+                out.after_update = true;
             } else if a.eq_ignore_ascii_case("--settings") {
                 out.open_settings = true;
             } else if a.eq_ignore_ascii_case("--components")
@@ -232,18 +235,27 @@ impl StartupArgs {
     }
 }
 
-/// 单实例互斥量保护（与原版 C# 统一使用 `Local\QuickTrans_SingleInstance`）
-fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
+/// 单实例互斥量保护（与原版 C# 统一使用 `Local\QuickTrans_SingleInstance`），
+/// 支持在退出/更新重启竞态窗口内短暂重试等待旧实例释放互斥量。
+fn acquire_single_instance_mutex(
+    wait_timeout: Duration,
+) -> Option<windows::Win32::Foundation::HANDLE> {
     let name: Vec<u16> = "Local\\QuickTrans_SingleInstance\0"
         .encode_utf16()
         .collect();
-    unsafe {
-        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
-        if GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+    let deadline = std::time::Instant::now() + wait_timeout;
+    loop {
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+            if GetLastError() != windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+                return Some(handle);
+            }
             let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+        if std::time::Instant::now() >= deadline {
             return None;
         }
-        Some(handle)
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -852,29 +864,9 @@ fn close_all_popups(registry: &Rc<RefCell<WindowRegistry>>, rt: &Arc<AppRuntime>
 fn on_popup_closed_side_effects(rt: &Arc<AppRuntime>) {
     rt.engine.set_popup_open(false);
     let cfg = rt.config_snapshot();
-    if !cfg.prewarm_model
-        && cfg.active_unload_policy().eq_ignore_ascii_case("onPopupClose")
-        && rt.engine.is_ready()
-        && !rt.engine.is_translate_lease_active()
-    {
-        // 关浮窗即卸载统一静默释放显存，不弹胶囊提示
-        rt.engine.unload_background();
-    }
-}
-
-fn on_replace_translate_finished(rt: &Arc<AppRuntime>, cfg: &crate::core::config::AppConfig) {
-    rt.engine.end_translate_lease();
-    let policy = cfg.active_unload_policy();
-    if !rt.engine.is_popup_open()
-        && !cfg.prewarm_model
-        && policy.eq_ignore_ascii_case("onPopupClose")
-        && rt.engine.is_ready()
-        && !rt.engine.is_translate_lease_active()
-    {
-        rt.engine.unload_background();
-    } else if policy.eq_ignore_ascii_case("afterMinutes") {
-        rt.engine.mark_used();
-    }
+    // 关浮窗即卸载统一静默释放显存，不弹胶囊提示；若正在加载或持有活跃租约，由租约 Drop 及闲置巡检兜底补卸
+    rt.engine
+        .maybe_unload_on_popup_close(cfg.active_unload_policy(), cfg.prewarm_model);
 }
 
 /// 划词翻译主链路：免打扰检测 → 后台线程取词（UIA 800ms + 剪贴板降级）→ 有字弹译文浮窗，无字弹手动输入
@@ -890,10 +882,14 @@ fn handle_trigger_translate(
         return;
     }
 
+    let Some(op_guard) = grabber::try_acquire_grab_op() else {
+        return;
+    };
     let grab_mode = cfg.grab_mode.clone();
     let (res_tx, res_rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        let grabbed = grabber::grab_selection(&grab_mode);
+        let grabbed = grabber::grab_selection_guarded(&grab_mode, &op_guard);
+        drop(op_guard);
         let _ = res_tx.try_send(grabbed);
     });
 
@@ -1088,14 +1084,62 @@ fn handle_trigger_ocr_copy(rt: Arc<AppRuntime>) {
     });
 }
 
+static REPLACE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 替换翻译（Alt+T）全链路防重入 RAII 守卫：覆盖触发 → 取词 → 异步翻译 → 回填粘贴完成。
+/// 无论正常结束、提前 return、任务取消还是 panic，离开作用域必定释放。
+#[derive(Debug)]
+struct ReplaceInFlightGuard {
+    flag: &'static std::sync::atomic::AtomicBool,
+}
+
+impl ReplaceInFlightGuard {
+    fn try_acquire(flag: &'static std::sync::atomic::AtomicBool) -> Option<Self> {
+        if flag
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            Some(Self { flag })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ReplaceInFlightGuard {
+    fn drop(&mut self) {
+        self.flag
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_acquire_replace_in_flight() -> Option<ReplaceInFlightGuard> {
+    ReplaceInFlightGuard::try_acquire(&REPLACE_IN_FLIGHT)
+}
+
 /// 一键翻译并粘贴替换选区（Alt+T）
 fn handle_trigger_replace(rt: Arc<AppRuntime>) {
     let cfg = rt.config_snapshot();
     if dnd::should_block(&cfg).is_some() {
         return;
     }
+    let Some(replace_guard) = try_acquire_replace_in_flight() else {
+        logger::log("Replace translate already in flight; ignoring duplicate trigger");
+        return;
+    };
+    let Some(op_guard) = grabber::try_acquire_grab_op() else {
+        return;
+    };
     std::thread::spawn(move || {
-        let grabbed = grabber::grab_selection(&cfg.grab_mode);
+        let replace_guard = replace_guard;
+        let grabbed = grabber::grab_selection_guarded(&cfg.grab_mode, &op_guard);
+        drop(op_guard);
         let Some(raw) = grabbed.text.filter(|s| !s.trim().is_empty()) else {
             return;
         };
@@ -1108,6 +1152,7 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
         let rt_bg = rt.clone();
 
         rt.tokio.spawn(async move {
+            let _replace_guard = replace_guard;
             let cfg_now = rt_bg.config_snapshot();
             let dark = AppRuntime::style_from_config(&cfg_now).dark;
             let target = translator::resolve_target(&text, &cfg_now, None);
@@ -1117,7 +1162,11 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
             } else {
                 Some(rt_bg.local_infer_lock.lock().await)
             };
-            rt_bg.engine.begin_translate_lease(15 * 60);
+            let lease = rt_bg.engine.acquire_translate_lease(
+                15 * 60,
+                cfg_now.active_unload_policy(),
+                cfg_now.prewarm_model,
+            );
 
             let local_url = if is_api {
                 String::new()
@@ -1125,7 +1174,7 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
                 match rt_bg.ensure_local_engine().await {
                     Ok((u, _)) => u,
                     Err(err) => {
-                        on_replace_translate_finished(&rt_bg, &cfg_now);
+                        drop(lease);
                         toast::show_toast(format!("替换翻译失败：{err}"), 2.5, dark);
                         return;
                     }
@@ -1143,7 +1192,7 @@ fn handle_trigger_replace(rt: Arc<AppRuntime>) {
                 tx,
             )
             .await;
-            on_replace_translate_finished(&rt_bg, &cfg_now);
+            drop(lease);
 
             let mut out = String::new();
             let mut err_msg = None;
@@ -1210,7 +1259,12 @@ fn main() {
 
     let startup_args = StartupArgs::parse(&raw_args);
 
-    let _single_instance = match acquire_single_instance_mutex() {
+    let mutex_wait = if startup_args.after_update {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_millis(600)
+    };
+    let _single_instance = match acquire_single_instance_mutex(mutex_wait) {
         Some(h) => h,
         None => {
             if !win_bridge::notify_existing_instance(startup_args.open_components) {
@@ -1671,7 +1725,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::StartupArgs;
+    use super::{ReplaceInFlightGuard, StartupArgs};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[::core::prelude::v1::test]
     fn startup_args_parse_all_cli_flags() {
@@ -1691,6 +1746,61 @@ mod tests {
 
         let b = StartupArgs::parse(["--autostart"]);
         assert!(b.autostart);
+        assert!(!b.after_update);
         assert!(!b.open_settings);
+
+        let c = StartupArgs::parse(["--after-update"]);
+        assert!(c.after_update);
+        assert!(!c.autostart);
+    }
+
+    #[::core::prelude::v1::test]
+    fn replace_in_flight_guard_blocks_concurrent_and_releases_on_drop_panic_abort() {
+        static TEST_FLAG: AtomicBool = AtomicBool::new(false);
+
+        // 1. 正常持有期间阻止并发触发，Drop 后立即释放
+        let g1 = ReplaceInFlightGuard::try_acquire(&TEST_FLAG).expect("first acquire must succeed");
+        assert!(TEST_FLAG.load(Ordering::Acquire));
+        assert!(
+            ReplaceInFlightGuard::try_acquire(&TEST_FLAG).is_none(),
+            "concurrent replace trigger must be ignored while in flight"
+        );
+        drop(g1);
+        assert!(!TEST_FLAG.load(Ordering::Acquire));
+
+        // 2. 持锁期间发生 panic，unwind Drop 必须释放守卫不死锁
+        let res = std::panic::catch_unwind(|| {
+            let _g = ReplaceInFlightGuard::try_acquire(&TEST_FLAG).expect("re-acquire after drop");
+            assert!(ReplaceInFlightGuard::try_acquire(&TEST_FLAG).is_none());
+            panic!("simulated replace translate panic");
+        });
+        assert!(res.is_err());
+        assert!(!TEST_FLAG.load(Ordering::Acquire));
+
+        // 3. 移入 tokio 异步任务并在取消/abort 后自动 Drop 释放
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let g_async =
+                ReplaceInFlightGuard::try_acquire(&TEST_FLAG).expect("acquire for async task");
+            let handle = tokio::spawn(async move {
+                let _guard = g_async;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+            tokio::task::yield_now().await;
+            assert!(
+                ReplaceInFlightGuard::try_acquire(&TEST_FLAG).is_none(),
+                "must stay locked across async translation"
+            );
+            handle.abort();
+            let _ = handle.await;
+            assert!(
+                !TEST_FLAG.load(Ordering::Acquire),
+                "aborting async task must release replace guard"
+            );
+        });
+        assert!(ReplaceInFlightGuard::try_acquire(&TEST_FLAG).is_some());
     }
 }

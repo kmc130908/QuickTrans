@@ -5,7 +5,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +69,18 @@ fn global_job_handle() -> Option<HANDLE> {
         .map(|h| h.0)
 }
 
+/// 将外部子进程句柄加入全局 Windows Job Object（主进程退出/崩溃时由 OS 级联终止，防孤儿残留）
+pub(crate) fn assign_process_to_global_job(raw_handle: HANDLE) {
+    if raw_handle.is_invalid() {
+        return;
+    }
+    if let Some(job) = global_job_handle() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job, raw_handle);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuProbeResult {
     pub ok: bool,
@@ -79,6 +91,7 @@ pub struct GpuProbeResult {
 #[derive(Default)]
 struct ProcState {
     child: Option<Child>,
+    child_gen: u64,
     loaded_model_path: Option<PathBuf>,
     loaded_mmproj_path: Option<PathBuf>,
     loaded_gpu_layers: i32,
@@ -93,6 +106,7 @@ pub struct LlamaEngineManager {
     http: reqwest::Client,
     load_gate: AsyncMutex<()>,
     state: Arc<Mutex<ProcState>>,
+    child_gen: AtomicU64,
     port: AtomicU16,
     loading: AtomicBool,
     ready: AtomicBool,
@@ -106,6 +120,24 @@ pub struct LlamaEngineManager {
     /// 翻译忙租约到期时间戳（毫秒），保护长文本翻译不被闲置定时器误卸载（防回退 §6.3）
     lease_until_epoch_ms: AtomicI64,
     gpu_cache: Mutex<Option<GpuProbeResult>>,
+}
+
+/// 翻译忙租约 RAII 守卫：无论正常结束、提前 return、任务取消还是 panic，
+/// 离开作用域必定递减租约计数；若计数归零且浮窗已关闭、策略为 `onPopupClose`，立即补触发非阻塞卸载。
+pub struct TranslateLeaseGuard {
+    engine: Arc<LlamaEngineManager>,
+    unload_policy: String,
+    prewarm_model: bool,
+}
+
+impl Drop for TranslateLeaseGuard {
+    fn drop(&mut self) {
+        let remaining = self.engine.end_translate_lease_returning_remaining();
+        if remaining == 0 {
+            self.engine
+                .maybe_unload_on_popup_close(&self.unload_policy, self.prewarm_model);
+        }
+    }
 }
 
 /// 异步 `load()` 取消/Drop 安全守卫：无论提前返回还是任务被 drop，都释放 `loading` 并在未就绪时清理残留子进程
@@ -141,6 +173,7 @@ impl LlamaEngineManager {
             http,
             load_gate: AsyncMutex::new(()),
             state: Arc::new(Mutex::new(ProcState::default())),
+            child_gen: AtomicU64::new(0),
             port: AtomicU16::new(8771),
             loading: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -246,6 +279,21 @@ impl LlamaEngineManager {
         Duration::from_millis(diff)
     }
 
+    /// 获取翻译忙租约 RAII 守卫（离开作用域自动释放，计数归零时补检 `onPopupClose`）
+    pub fn acquire_translate_lease(
+        self: &Arc<Self>,
+        duration_secs: i64,
+        unload_policy: impl Into<String>,
+        prewarm_model: bool,
+    ) -> TranslateLeaseGuard {
+        self.begin_translate_lease(duration_secs);
+        TranslateLeaseGuard {
+            engine: self.clone(),
+            unload_policy: unload_policy.into(),
+            prewarm_model,
+        }
+    }
+
     /// 开始一次长翻译忙租约（默认 15 分钟），支持多任务并发计数且到期时间取最大值
     pub fn begin_translate_lease(&self, duration_secs: i64) {
         self.mark_used();
@@ -259,15 +307,22 @@ impl LlamaEngineManager {
         self.lease_until_epoch_ms.fetch_max(until, Ordering::AcqRel);
     }
 
-    pub fn end_translate_lease(&self) {
+    fn end_translate_lease_returning_remaining(&self) -> u32 {
         let prev = self
             .lease_count
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(1)))
             .unwrap_or(0);
-        if prev <= 1 {
+        let remaining = prev.saturating_sub(1);
+        if remaining == 0 {
             self.lease_until_epoch_ms.store(0, Ordering::Release);
         }
         self.mark_used();
+        remaining
+    }
+
+    #[cfg(test)]
+    pub fn end_translate_lease(&self) {
+        let _ = self.end_translate_lease_returning_remaining();
     }
 
     pub fn is_translate_lease_active(&self) -> bool {
@@ -275,7 +330,33 @@ impl LlamaEngineManager {
             && self.lease_until_epoch_ms.load(Ordering::Acquire) > now_epoch_ms()
     }
 
-    /// 是否允许闲置卸载：必须在就绪、未加载中、浮窗已关闭、未开启常驻预热且无活跃翻译租约时才返回 true
+    pub fn has_running_child(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ch) = st.child.as_mut() {
+            matches!(ch.try_wait(), Ok(None))
+        } else {
+            false
+        }
+    }
+
+    /// 浮窗关闭或租约归零后的统一补卸载检查（静默非阻塞释放显存）
+    pub fn maybe_unload_on_popup_close(&self, policy: &str, prewarm_model: bool) -> bool {
+        if prewarm_model
+            || self.is_popup_open()
+            || !policy.eq_ignore_ascii_case("onPopupClose")
+            || self.is_translate_lease_active()
+        {
+            return false;
+        }
+        if self.is_ready() || self.has_running_child() {
+            self.unload_background();
+            return true;
+        }
+        false
+    }
+
+    /// 是否允许闲置卸载：必须在就绪、未加载中、浮窗已关闭、未开启常驻预热且无活跃翻译租约时才返回 true；
+    /// 对 `onPopupClose` 策略同样做兜底回收，防止加载中/租约期关窗漏卸载。
     pub fn should_idle_unload(
         &self,
         policy: &str,
@@ -289,6 +370,9 @@ impl LlamaEngineManager {
             || self.is_translate_lease_active()
         {
             return false;
+        }
+        if policy.eq_ignore_ascii_case("onPopupClose") {
+            return true;
         }
         if !policy.eq_ignore_ascii_case("afterMinutes") {
             return false;
@@ -620,10 +704,8 @@ impl LlamaEngineManager {
         let raw_handle = HANDLE(child.as_raw_handle() as *mut _);
         unsafe {
             let _ = SetPriorityClass(raw_handle, IDLE_PRIORITY_CLASS);
-            if let Some(job) = global_job_handle() {
-                let _ = AssignProcessToJobObject(job, raw_handle);
-            }
         }
+        assign_process_to_global_job(raw_handle);
 
         // 后台线程持续吸收 stdout/stderr，防止管道写满阻塞 llama-server
         if let Some(stdout) = child.stdout.take() {
@@ -633,10 +715,12 @@ impl LlamaEngineManager {
             spawn_log_drainer(stderr, self.state.clone());
         }
 
+        let my_child_gen = self.child_gen.fetch_add(1, Ordering::AcqRel) + 1;
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.logs.clear();
             st.child = Some(child);
+            st.child_gen = my_child_gen;
             st.loaded_model_path = Some(gguf_path.to_path_buf());
             st.loaded_mmproj_path = mmproj_path.map(Path::to_path_buf);
             st.loaded_gpu_layers = gpu_layers;
@@ -648,6 +732,9 @@ impl LlamaEngineManager {
 
             let exited = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.child_gen != my_child_gen {
+                    return Err("加载被中断".into());
+                }
                 match st.child.as_mut() {
                     None => return Err("加载被中断".into()),
                     Some(ch) => matches!(ch.try_wait(), Ok(Some(_))),
@@ -670,9 +757,10 @@ impl LlamaEngineManager {
             }
 
             if self.health_ok().await {
-                self.ready.store(true, Ordering::Release);
-                self.mark_used();
-                return Ok("加载完成".into());
+                if self.try_mark_ready_if_current(my_child_gen) {
+                    return Ok("加载完成".into());
+                }
+                return Err("加载被中断".into());
             }
         }
 
@@ -722,9 +810,32 @@ impl LlamaEngineManager {
         }
     }
 
+    /// 在锁内复查当前子进程是否仍为 `expected_gen` 且存活，避免并发 `unload` 后误标为就绪
+    fn try_mark_ready_if_current(&self, expected_gen: u64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.child_gen != expected_gen {
+            return false;
+        }
+        let alive = match st.child.as_mut() {
+            Some(ch) => matches!(ch.try_wait(), Ok(None)),
+            None => false,
+        };
+        if !alive {
+            st.child = None;
+            st.child_gen = 0;
+            self.ready.store(false, Ordering::Release);
+            return false;
+        }
+        self.ready.store(true, Ordering::Release);
+        self.mark_used();
+        true
+    }
+
     fn take_running_child(&self) -> Option<Child> {
         self.ready.store(false, Ordering::Release);
+        self.child_gen.fetch_add(1, Ordering::AcqRel);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.child_gen = 0;
         st.loaded_model_path = None;
         st.loaded_mmproj_path = None;
         st.loaded_gpu_layers = 0;
@@ -903,5 +1014,116 @@ Available devices:\n\
             parse_gpu_device_line(sample),
             "Vulkan0: NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB, 7300 MiB free)"
         );
+    }
+
+    fn spawn_dummy_child() -> Child {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "ping -n 10 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().expect("spawn dummy cmd child");
+        assign_process_to_global_job(HANDLE(child.as_raw_handle() as *mut _));
+        child
+    }
+
+    fn install_dummy_ready(mgr: &LlamaEngineManager) -> u64 {
+        let child = spawn_dummy_child();
+        let g = mgr.child_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.child = Some(child);
+            st.child_gen = g;
+        }
+        mgr.ready.store(true, Ordering::Release);
+        g
+    }
+
+    #[test]
+    fn lease_raii_drop_releases_on_normal_panic_cancel_and_unloads_on_popup_close() {
+        let mgr = Arc::new(LlamaEngineManager::new(std::env::temp_dir(), "gpu"));
+
+        // 1. 正常释放：租约期内关浮窗不误杀，租约 Drop 归零立即补卸
+        install_dummy_ready(&mgr);
+        mgr.set_popup_open(true);
+        let lease = mgr.acquire_translate_lease(60, "onPopupClose", false);
+        mgr.set_popup_open(false);
+        assert!(!mgr.maybe_unload_on_popup_close("onPopupClose", false));
+        assert!(mgr.is_ready());
+        drop(lease);
+        assert!(!mgr.is_translate_lease_active());
+        assert!(!mgr.is_ready(), "dropping last lease must unload onPopupClose");
+
+        // 2. panic 退栈同样释放租约并补卸
+        install_dummy_ready(&mgr);
+        mgr.set_popup_open(false);
+        let mgr_panic = mgr.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _lease = mgr_panic.acquire_translate_lease(60, "onPopupClose", false);
+            assert!(mgr_panic.is_translate_lease_active());
+            panic!("simulated translation panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(!mgr.is_translate_lease_active());
+        assert!(!mgr.is_ready(), "panic unwind must release lease and unload");
+
+        // 3. Tokio 任务被 abort 取消时，Drop 守卫自动释放租约并补卸
+        install_dummy_ready(&mgr);
+        mgr.set_popup_open(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr_cancel = mgr.clone();
+        let mgr_check = mgr.clone();
+        rt.block_on(async move {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                let _lease = mgr_cancel.acquire_translate_lease(60, "onPopupClose", false);
+                let _ = ready_tx.send(());
+                std::future::pending::<()>().await;
+            });
+            ready_rx.await.unwrap();
+            assert!(mgr_check.is_translate_lease_active());
+            handle.abort();
+            let _ = handle.await;
+            assert!(!mgr_check.is_translate_lease_active());
+            assert!(!mgr_check.is_ready(), "aborted task must drop lease and unload");
+        });
+
+        // 4. should_idle_unload 对 onPopupClose 兜底回收
+        install_dummy_ready(&mgr);
+        mgr.set_popup_open(false);
+        assert!(mgr.should_idle_unload("onPopupClose", 30, false));
+        assert!(!mgr.should_idle_unload("onPopupClose", 30, true));
+        mgr.unload();
+    }
+
+    #[test]
+    fn launch_and_wait_concurrent_unload_prevents_stale_ready_mark() {
+        let mgr = LlamaEngineManager::new(std::env::temp_dir(), "gpu");
+        let child = spawn_dummy_child();
+        let g1 = mgr.child_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.child = Some(child);
+            st.child_gen = g1;
+        }
+        // 模拟 health_ok().await 期间并发调用 unload()
+        mgr.unload();
+        assert!(!mgr.try_mark_ready_if_current(g1));
+        assert!(!mgr.is_ready());
+
+        // 正常代次匹配且存活时允许标记就绪
+        let child2 = spawn_dummy_child();
+        let g2 = mgr.child_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.child = Some(child2);
+            st.child_gen = g2;
+        }
+        assert!(mgr.try_mark_ready_if_current(g2));
+        assert!(mgr.is_ready());
+        mgr.unload();
     }
 }

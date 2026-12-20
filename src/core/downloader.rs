@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ pub struct DownloadSnapshot {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub message: String,
+    pub(crate) generation: u64,
 }
 
 impl DownloadSnapshot {
@@ -41,9 +43,123 @@ impl DownloadSnapshot {
     }
 }
 
+/// 严格解析 HTTP `Content-Range: bytes <start>-<end>/<total|*>` 响应头，返回起始字节偏移 `start`。
+pub(crate) fn parse_content_range_start(header_value: &str) -> Option<u64> {
+    let trimmed = header_value.trim();
+    let rest = trimmed
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| trimmed.get(6..))?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total_part = total_part.trim();
+    let total_opt = if total_part == "*" {
+        None
+    } else {
+        Some(total_part.parse::<u64>().ok()?)
+    };
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    if let Some(total) = total_opt
+        && end >= total
+    {
+        return None;
+    }
+    Some(start)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeResponseAction {
+    /// 服务端返回 206 且 `Content-Range` 起始偏移严格等于本地 `existing`：安全追加
+    Append,
+    /// 服务端忽略 `Range`（如返回 200 OK）或本地无缓存：从 0 覆盖重写
+    OverwriteFromZero,
+    /// 服务端返回 206 但缺少或 `Content-Range` 起始偏移与 `existing` 不匹配：丢弃损坏续传
+    Mismatch,
+}
+
+pub(crate) fn decide_resume_action(
+    status: reqwest::StatusCode,
+    existing: u64,
+    content_range: Option<&str>,
+) -> ResumeResponseAction {
+    if existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        match content_range.and_then(parse_content_range_start) {
+            Some(start) if start == existing => ResumeResponseAction::Append,
+            _ => ResumeResponseAction::Mismatch,
+        }
+    } else {
+        ResumeResponseAction::OverwriteFromZero
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
 struct TaskControl {
+    generation: u64,
     cancel_tx: watch::Sender<bool>,
     pause_requested: bool,
+}
+
+/// 锁序统一为 `snapshots` -> `controls`：仅当 `controls[id].generation == my_gen` 时才允许结算状态或返回清理标记，
+/// 防止取消后立刻重下时，旧任务延迟退出反杀新任务的 `controls` / `snapshots` / `.part`。
+fn finalize_download_task(
+    snapshots: &Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
+    controls: &Arc<Mutex<HashMap<String, TaskControl>>>,
+    id: &str,
+    my_gen: u64,
+    res: Result<(), String>,
+) -> bool {
+    let mut map = snapshots.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctrls = controls.lock().unwrap_or_else(|e| e.into_inner());
+    let ctrl_is_mine = ctrls.get(id).is_some_and(|c| c.generation == my_gen);
+    if !ctrl_is_mine {
+        return false;
+    }
+    let was_paused = ctrls.get(id).is_some_and(|c| c.pause_requested);
+    ctrls.remove(id);
+
+    let mut need_cleanup_parts = false;
+    if let Some(snap) = map.get_mut(id) {
+        if snap.generation != my_gen {
+            return false;
+        }
+        match res {
+            Ok(()) => {
+                snap.status = DownloadStatus::Completed;
+                snap.downloaded_bytes = snap.total_bytes.max(snap.downloaded_bytes);
+                snap.message = "安装完成".into();
+            }
+            Err(e) if e == "__CANCELLED__" => {
+                if was_paused {
+                    snap.status = DownloadStatus::Paused;
+                    snap.message = "已暂停（保留断点续传缓存）".into();
+                } else {
+                    map.remove(id);
+                    need_cleanup_parts = true;
+                }
+            }
+            Err(e) => {
+                snap.status = DownloadStatus::Failed;
+                snap.message = e;
+            }
+        }
+    } else if matches!(&res, Err(e) if e == "__CANCELLED__") && !was_paused {
+        need_cleanup_parts = true;
+    }
+    need_cleanup_parts
 }
 
 /// 主进程后台下载队列：支持双镜像断点续传、暂停保留 `.download-{id}.part`（§6.25）、Zip Slip 防护（§6.29）
@@ -51,6 +167,7 @@ pub struct DownloadQueueService {
     base_dir: PathBuf,
     snapshots: Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
     controls: Arc<Mutex<HashMap<String, TaskControl>>>,
+    next_gen: AtomicU64,
     http: reqwest::Client,
 }
 
@@ -71,6 +188,7 @@ impl DownloadQueueService {
             base_dir,
             snapshots: Arc::new(Mutex::new(HashMap::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
+            next_gen: AtomicU64::new(1),
             http,
         }
     }
@@ -96,44 +214,41 @@ impl DownloadQueueService {
             return;
         };
 
-        // 避免重复并发启动同一个 ID
-        if let Some(snap) = self
-            .snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            && matches!(
-                snap.status,
-                DownloadStatus::Downloading | DownloadStatus::Extracting
-            )
-        {
-            return;
-        }
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.controls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        // 在同一临界区（锁序 snapshots -> controls）内防重入、分配单调递增代次并注册控制句柄
+        let (my_gen, cancel_rx) = {
+            let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = map.get(id)
+                && matches!(
+                    snap.status,
+                    DownloadStatus::Downloading | DownloadStatus::Extracting
+                )
+            {
+                return;
+            }
+            let my_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let mut ctrls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            ctrls.insert(
                 id.to_string(),
                 TaskControl {
+                    generation: my_gen,
                     cancel_tx,
                     pause_requested: false,
                 },
             );
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-            id.to_string(),
-            DownloadSnapshot {
-                id: item.id.clone(),
-                status: DownloadStatus::Downloading,
-                downloaded_bytes: 0,
-                total_bytes: item.size_bytes,
-                message: "准备连接…".into(),
-            },
-        );
+            map.insert(
+                id.to_string(),
+                DownloadSnapshot {
+                    id: item.id.clone(),
+                    status: DownloadStatus::Downloading,
+                    downloaded_bytes: 0,
+                    total_bytes: item.size_bytes,
+                    message: "准备连接…".into(),
+                    generation: my_gen,
+                },
+            );
+            (my_gen, cancel_rx)
+        };
 
         let base_dir = self.base_dir.clone();
         let snapshots = self.snapshots.clone();
@@ -147,53 +262,27 @@ impl DownloadQueueService {
                 &base_dir,
                 &item,
                 &source_owned,
+                my_gen,
                 &snapshots,
                 cancel_rx,
             )
             .await;
 
-            let was_paused = controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&item.id)
-                .is_some_and(|c| c.pause_requested);
-            controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&item.id);
-
-            let mut need_cleanup_parts = false;
-            {
-                let mut map = snapshots.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(snap) = map.get_mut(&item.id) {
-                    match res {
-                        Ok(()) => {
-                            snap.status = DownloadStatus::Completed;
-                            snap.downloaded_bytes = snap.total_bytes.max(snap.downloaded_bytes);
-                            snap.message = "安装完成".into();
-                        }
-                        Err(e) if e == "__CANCELLED__" => {
-                            if was_paused {
-                                snap.status = DownloadStatus::Paused;
-                                snap.message = "已暂停（保留断点续传缓存）".into();
-                            } else {
-                                map.remove(&item.id);
-                                need_cleanup_parts = true;
-                            }
-                        }
-                        Err(e) => {
-                            snap.status = DownloadStatus::Failed;
-                            snap.message = e;
-                        }
-                    }
-                } else if matches!(&res, Err(e) if e == "__CANCELLED__") && !was_paused {
-                    need_cleanup_parts = true;
-                }
-            }
+            let need_cleanup_parts =
+                finalize_download_task(&snapshots, &controls, &item.id, my_gen, res);
             if need_cleanup_parts {
                 let bd = base_dir.clone();
                 let it = item.clone();
-                let _ = tokio::task::spawn_blocking(move || cleanup_item_parts(&bd, &it)).await;
+                let snaps = snapshots.clone();
+                let ctrls = controls.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let map = snaps.lock().unwrap_or_else(|e| e.into_inner());
+                    let c = ctrls.lock().unwrap_or_else(|e| e.into_inner());
+                    if !map.contains_key(&it.id) && !c.contains_key(&it.id) {
+                        cleanup_item_parts(&bd, &it);
+                    }
+                })
+                .await;
             }
         });
     }
@@ -211,14 +300,17 @@ impl DownloadQueueService {
     /// 取消下载：若任务运行中则先发取消信号，由任务退出释放句柄后清理全部单/多文件 `.part`；
     /// 若任务已暂停/结束则立即清理全部 `.part` 文件。
     pub fn cancel(&self, id: &str) {
-        let had_active = if let Ok(mut ctrls) = self.controls.lock()
-            && let Some(ctrl) = ctrls.get_mut(id)
-        {
-            ctrl.pause_requested = false;
-            let _ = ctrl.cancel_tx.send(true);
-            true
-        } else {
-            false
+        let had_active = {
+            let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(id);
+            let mut ctrls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = ctrls.get_mut(id) {
+                ctrl.pause_requested = false;
+                let _ = ctrl.cancel_tx.send(true);
+                true
+            } else {
+                false
+            }
         };
         if !had_active {
             if let Some(item) = default_components().into_iter().find(|c| c.id == id) {
@@ -227,18 +319,16 @@ impl DownloadQueueService {
                 let _ = fs::remove_file(self.part_path(id));
             }
         }
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_download_item(
     http: &reqwest::Client,
     base_dir: &Path,
     item: &ComponentItem,
     source: &str,
+    my_gen: u64,
     snapshots: &Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -267,6 +357,7 @@ async fn run_download_item(
                 f.size_bytes,
                 completed_prefix,
                 item.size_bytes,
+                my_gen,
                 snapshots,
                 cancel_rx.clone(),
             )
@@ -315,6 +406,7 @@ async fn run_download_item(
         item.size_bytes,
         0,
         item.size_bytes,
+        my_gen,
         snapshots,
         cancel_rx,
     )
@@ -341,6 +433,7 @@ async fn run_download_item(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&item.id)
+            && snap.generation == my_gen
         {
             snap.status = DownloadStatus::Extracting;
             snap.message = "正在安全解压…".into();
@@ -382,12 +475,13 @@ async fn download_with_resume(
     expected_file_size: u64,
     base_offset: u64,
     total_hint: u64,
+    my_gen: u64,
     snapshots: &Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut last_err = String::from("没有可用的下载地址");
     for url in urls.iter().filter(|u| !u.trim().is_empty()) {
-        // 每个镜像最多尝试 2 次（用于 416 清理损坏 .part 后从 0 重下）
+        // 每个镜像最多尝试 2 次（用于 416 / Content-Range 不匹配清理损坏 .part 后从 0 重下）
         for attempt in 0..2 {
             if *cancel_rx.borrow() {
                 return Err("__CANCELLED__".into());
@@ -403,7 +497,12 @@ async fn download_with_resume(
                 req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
             }
 
-            let resp = match req.send().await {
+            let send_res = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => return Err("__CANCELLED__".into()),
+                r = req.send() => r,
+            };
+            let resp = match send_res {
                 Ok(r) => r,
                 Err(e) => {
                     last_err = format!("连接失败：{e}");
@@ -453,7 +552,26 @@ async fn download_with_resume(
                 break;
             }
 
-            let append = status == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
+            let content_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            let append = match decide_resume_action(status, existing, content_range) {
+                ResumeResponseAction::Append => true,
+                ResumeResponseAction::OverwriteFromZero => false,
+                ResumeResponseAction::Mismatch => {
+                    let del = part_path.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = fs::remove_file(&del);
+                    })
+                    .await;
+                    last_err = "断点续传 Content-Range 偏移不匹配，已清理缓存重下".into();
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+            };
             let mut written = if append { existing } else { 0 };
             let content_len = resp.content_length().unwrap_or(0);
             let expected_stream_total = if content_len > 0 {
@@ -494,11 +612,18 @@ async fn download_with_resume(
 
             let mut stream = resp.bytes_stream();
             let mut stream_err: Option<String> = None;
-            while let Some(chunk) = stream.next().await {
-                if *cancel_rx.borrow() {
-                    stream_err = Some("__CANCELLED__".into());
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => {
+                        stream_err = Some("__CANCELLED__".into());
+                        break;
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(chunk) = next_item else {
                     break;
-                }
+                };
                 let bytes = match chunk {
                     Ok(b) => b,
                     Err(e) => {
@@ -507,7 +632,15 @@ async fn download_with_resume(
                     }
                 };
                 let len = bytes.len() as u64;
-                if wr_tx.send(bytes.to_vec()).await.is_err() {
+                let send_ok = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => {
+                        stream_err = Some("__CANCELLED__".into());
+                        break;
+                    }
+                    r = wr_tx.send(bytes.to_vec()) => r.is_ok(),
+                };
+                if !send_ok {
                     break;
                 }
                 written += len;
@@ -515,6 +648,7 @@ async fn download_with_resume(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_mut(item_id)
+                    && snap.generation == my_gen
                 {
                     snap.downloaded_bytes = base_offset + written;
                     snap.total_bytes = total;
@@ -777,6 +911,173 @@ mod tests {
         for idx in 0..item.files.len() {
             assert!(!target_dir.join(format!(".download-{}-{idx}.part", item.id)).exists());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_range_validation_and_200_fallback() {
+        assert_eq!(parse_content_range_start("bytes 100-199/200"), Some(100));
+        assert_eq!(parse_content_range_start("BYTES 100-199/*"), Some(100));
+        assert_eq!(parse_content_range_start("bytes 0-0/1"), Some(0));
+        assert_eq!(parse_content_range_start("bytes */200"), None);
+        assert_eq!(parse_content_range_start("bytes 100-50/200"), None);
+        assert_eq!(parse_content_range_start("bytes 100-200/200"), None);
+        assert_eq!(parse_content_range_start("invalid"), None);
+
+        assert_eq!(
+            decide_resume_action(
+                reqwest::StatusCode::PARTIAL_CONTENT,
+                100,
+                Some("bytes 100-199/200")
+            ),
+            ResumeResponseAction::Append
+        );
+        assert_eq!(
+            decide_resume_action(
+                reqwest::StatusCode::PARTIAL_CONTENT,
+                100,
+                Some("bytes 0-199/200")
+            ),
+            ResumeResponseAction::Mismatch
+        );
+        assert_eq!(
+            decide_resume_action(reqwest::StatusCode::PARTIAL_CONTENT, 100, None),
+            ResumeResponseAction::Mismatch
+        );
+        assert_eq!(
+            decide_resume_action(reqwest::StatusCode::OK, 100, None),
+            ResumeResponseAction::OverwriteFromZero
+        );
+        assert_eq!(
+            decide_resume_action(reqwest::StatusCode::OK, 0, None),
+            ResumeResponseAction::OverwriteFromZero
+        );
+    }
+
+    #[test]
+    fn stale_generation_finalize_does_not_clobber_new_task() {
+        let dir = std::env::temp_dir().join(format!("qt_dl_gen_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let id = "test-item";
+        let part = dir.join(format!(".download-{id}.part"));
+        fs::write(&part, b"new-task-bytes").unwrap();
+
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let controls = Arc::new(Mutex::new(HashMap::new()));
+        let (tx2, _rx2) = watch::channel(false);
+
+        controls.lock().unwrap().insert(
+            id.to_string(),
+            TaskControl {
+                generation: 2,
+                cancel_tx: tx2,
+                pause_requested: false,
+            },
+        );
+        snapshots.lock().unwrap().insert(
+            id.to_string(),
+            DownloadSnapshot {
+                id: id.to_string(),
+                status: DownloadStatus::Downloading,
+                downloaded_bytes: 512,
+                total_bytes: 1024,
+                message: "downloading".into(),
+                generation: 2,
+            },
+        );
+
+        // 旧代次 1 无论取消、失败还是成功退出，都严禁修改/删除新代次 2 的控制句柄、快照或 .part
+        assert!(!finalize_download_task(
+            &snapshots,
+            &controls,
+            id,
+            1,
+            Err("__CANCELLED__".into())
+        ));
+        assert!(!finalize_download_task(
+            &snapshots,
+            &controls,
+            id,
+            1,
+            Err("old error".into())
+        ));
+        assert!(!finalize_download_task(&snapshots, &controls, id, 1, Ok(())));
+        assert_eq!(controls.lock().unwrap().get(id).unwrap().generation, 2);
+        let snap = snapshots.lock().unwrap().get(id).unwrap().clone();
+        assert_eq!(snap.generation, 2);
+        assert_eq!(snap.status, DownloadStatus::Downloading);
+        assert!(part.exists());
+
+        // 当前代次 2 取消退出后才正常移除控制句柄并标记需清理 .part
+        snapshots.lock().unwrap().remove(id);
+        assert!(finalize_download_task(
+            &snapshots,
+            &controls,
+            id,
+            2,
+            Err("__CANCELLED__".into())
+        ));
+        assert!(controls.lock().unwrap().get(id).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_with_resume_cancels_immediately_when_server_stalls() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("qt_dl_stall_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let elapsed = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            // 服务端接受连接后永久挂起不响应，模拟网络卡死
+            let _server = tokio::spawn(async move {
+                if let Ok((_sock, _)) = listener.accept().await {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+
+            let http = reqwest::Client::builder()
+                .read_timeout(Duration::from_secs(30))
+                .build()
+                .unwrap();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let snapshots = Arc::new(Mutex::new(HashMap::new()));
+            let urls = vec![format!("http://{addr}/stall.gguf")];
+            let part = dir.join(".download-stall.part");
+
+            let cancel_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = cancel_tx.send(true);
+            });
+            let t0 = std::time::Instant::now();
+            let res = download_with_resume(
+                &http,
+                &urls,
+                &part,
+                "stall",
+                "stall.gguf",
+                100,
+                0,
+                100,
+                1,
+                &snapshots,
+                cancel_rx,
+            )
+            .await;
+            let _ = cancel_task.await;
+            assert_eq!(res, Err("__CANCELLED__".into()));
+            t0.elapsed()
+        });
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation stalled for {elapsed:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

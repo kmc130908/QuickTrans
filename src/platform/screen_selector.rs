@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, IDC_ARROW, IDC_CROSS, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
     SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_SHOW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -419,13 +419,24 @@ unsafe extern "system" fn selector_wnd_proc(
                 return LRESULT(0);
             }
         }
-        WM_RBUTTONUP | WM_CANCELMODE => {
+        WM_RBUTTONUP | WM_CANCELMODE | WM_KILLFOCUS => {
             unsafe {
                 let _ = ReleaseCapture();
                 restore_normal_cursor();
                 let _ = DestroyWindow(hwnd);
             }
             return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            // WA_INACTIVE (0)：被 Alt+Tab / Win 等切走焦点时安全取消并销毁全屏置顶蒙层，防止困死桌面
+            if (wparam.0 & 0xFFFF) == 0 {
+                unsafe {
+                    let _ = ReleaseCapture();
+                    restore_normal_cursor();
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
         }
         WM_CAPTURECHANGED => {
             let was_dragging = SELECTOR_STATE
@@ -483,10 +494,12 @@ unsafe extern "system" fn selector_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut was_dragging = false;
             if let Ok(mut guard) = SELECTOR_STATE.lock()
                 && let Some(st) = guard.as_mut()
                 && st.dragging
             {
+                was_dragging = true;
                 st.dragging = false;
                 let left = st.start.x.min(x).clamp(0, st.buffers.width);
                 let top = st.start.y.min(y).clamp(0, st.buffers.height);
@@ -501,10 +514,13 @@ unsafe extern "system" fn selector_wnd_proc(
                     });
                 }
             }
-            unsafe {
-                let _ = ReleaseCapture();
-                restore_normal_cursor();
-                let _ = DestroyWindow(hwnd);
+            // 仅在真正处于拖拽态时才结束框选销毁窗口；忽略未开始拖拽时的杂散抬起
+            if was_dragging {
+                unsafe {
+                    let _ = ReleaseCapture();
+                    restore_normal_cursor();
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             return LRESULT(0);
         }
@@ -661,7 +677,7 @@ pub fn run_screen_selector_blocking() -> Option<CaptureResult> {
         let _ = SetFocus(Some(hwnd));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

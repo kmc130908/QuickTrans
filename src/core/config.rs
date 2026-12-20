@@ -495,14 +495,8 @@ impl AppConfig {
             }
         }
         self.dnd_fullscreen_whitelist = norm_wl;
-        if !self.auto_direction
-            && (self.secondary_target_language.trim().is_empty()
-                || self.secondary_target_language == "英语")
-        {
-            self.secondary_target_language.clear();
-        }
         self.secondary_target_language = self.secondary_target_language.trim().to_string();
-        if self.secondary_target_language == self.target_language {
+        if !self.auto_direction || self.secondary_target_language == self.target_language {
             self.secondary_target_language.clear();
         }
         self.auto_direction = !self.secondary_target_language.is_empty();
@@ -518,18 +512,27 @@ impl AppConfig {
                 let _ = created.save_to(path);
                 return created;
             }
-            match fs::read_to_string(path) {
-                Ok(raw) => match parse_app_config_json(&raw) {
-                    Ok(mut cfg) => {
-                        cfg.normalize();
-                        return cfg;
-                    }
+            match fs::read(path) {
+                Ok(bytes) => match std::str::from_utf8(&bytes) {
+                    Ok(raw) => match parse_app_config_json(raw) {
+                        Ok(mut cfg) => {
+                            cfg.normalize();
+                            return cfg;
+                        }
+                        Err(e) => {
+                            logger::log(format!(
+                                "config.json parse failed ({}): {e}",
+                                path.display()
+                            ));
+                            break; // 损坏，走备份兜底
+                        }
+                    },
                     Err(e) => {
                         logger::log(format!(
-                            "config.json parse failed ({}): {e}",
+                            "config.json invalid UTF-8 ({}): {e}",
                             path.display()
                         ));
-                        break; // 损坏，走备份兜底
+                        break; // 非 UTF-8 编码损坏，走 .bad-* 备份与恢复提示
                     }
                 },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -608,55 +611,6 @@ impl AppConfig {
         }
     }
 
-    /// 原子读-改-写：防止并发修改互相覆盖（遵循 §6.2 约束），遇 Windows 锁定自动重试 3 次。
-    #[cfg(test)]
-    pub fn update_at(path: &Path, mutate: impl FnOnce(&mut AppConfig)) -> io::Result<AppConfig> {
-        let mut mutate_opt = Some(mutate);
-        let mut last_err = None;
-        for attempt in 0..3 {
-            let read_res: io::Result<AppConfig> = if path.exists() {
-                match fs::read_to_string(path) {
-                    Ok(raw) => parse_app_config_json(&raw)
-                        .map(|mut parsed| {
-                            parsed.normalize();
-                            parsed
-                        })
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-                    Err(e) => Err(e),
-                }
-            } else {
-                let mut def = Self::default();
-                def.normalize();
-                Ok(def)
-            };
-
-            let mut cfg = match read_res {
-                Ok(c) => c,
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 2 {
-                        thread::sleep(Duration::from_millis(30));
-                        continue;
-                    }
-                    break;
-                }
-            };
-
-            if let Some(f) = mutate_opt.take() {
-                f(&mut cfg);
-            }
-            cfg.normalize();
-            match cfg.save_to(path) {
-                Ok(()) => return Ok(cfg),
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| io::Error::other("config update failed")))
-    }
 }
 
 fn normalize_tts_lang_key(code: &str) -> String {
@@ -1148,31 +1102,6 @@ mod tests {
     }
 
     #[test]
-    fn atomic_update_preserves_other_fields() {
-        let dir = std::env::temp_dir().join(format!("qt_cfg_upd_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
-
-        let mut init = AppConfig {
-            selected_model: "Qwen3-4B.gguf".into(),
-            ..Default::default()
-        };
-        init.save_to(&path).unwrap();
-
-        let updated = AppConfig::update_at(&path, |c| {
-            c.theme = "dark".into();
-            c.ui_skin = "capsule".into();
-        })
-        .unwrap();
-
-        assert_eq!(updated.selected_model, "Qwen3-4B.gguf");
-        assert_eq!(updated.theme, "dark");
-        assert_eq!(updated.ui_skin, "capsule");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn csharp_config_with_explicit_nulls_and_legacy_tts_migrates_cleanly() {
         let dir = std::env::temp_dir().join(format!("qt_cfg_null_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1365,5 +1294,35 @@ mod tests {
         assert_eq!(cfg.dnd_fullscreen_whitelist, vec!["yuanshen", "chrome"]);
         assert!(cfg.popup_hide_source);
         assert!(cfg.popup_show_mode_tabs);
+    }
+
+    #[test]
+    fn non_utf8_config_backs_up_bad_and_auto_direction_false_respected() {
+        let dir = std::env::temp_dir().join(format!("qt_cfg_gbk_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        // 写入 GBK/非法 UTF-8 字节（模拟记事本 ANSI 保存）
+        fs::write(
+            &cfg_path,
+            b"{\"TargetLanguage\":\"\xbc\xf2\xcc\xe5\xd6\xd0\xce\xc4\"}",
+        )
+        .unwrap();
+        let _cfg = AppConfig::load_from(&cfg_path);
+        let has_bad = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".bad-"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(has_bad, "non-UTF8 config.json must trigger .bad-* backup");
+
+        let mut cfg = AppConfig {
+            auto_direction: false,
+            target_language: "简体中文".into(),
+            secondary_target_language: "日语".into(),
+            ..Default::default()
+        };
+        cfg.normalize();
+        assert!(!cfg.auto_direction);
+        assert_eq!(cfg.secondary_target_language, "");
     }
 }

@@ -21,8 +21,9 @@ use ort::value::{Tensor, ValueType};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use super::ocr_worker::{PIPE_NAME_PREFIX, ocr_temp_dir};
 
@@ -1076,6 +1077,22 @@ pub fn run_cli(args: &[String]) -> i32 {
     0
 }
 
+fn is_parent_process_alive(parent_pid: u32) -> bool {
+    if parent_pid == 0 {
+        return false;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+            Ok(handle) => {
+                let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(handle);
+                alive
+            }
+            Err(_) => GetLastError() == ERROR_ACCESS_DENIED,
+        }
+    }
+}
+
 async fn run_pipe_server(
     mut pipeline: OcrPipeline,
     pipe_name: &str,
@@ -1089,6 +1106,10 @@ async fn run_pipe_server(
     let idle_ms = idle_seconds.saturating_mul(1000);
 
     loop {
+        // 即使 idle_seconds == 0（常驻模式），若父进程已退出/被强杀也立即退出，防孤儿残留
+        if !is_parent_process_alive(expected_parent_pid) {
+            break;
+        }
         if idle_seconds > 0
             && !busy.load(Ordering::Acquire)
             && now_epoch_ms() - last_used_ms.load(Ordering::Acquire) >= idle_ms
@@ -1104,16 +1125,40 @@ async fn run_pipe_server(
             }
         };
 
-        let connected = if idle_seconds > 0 {
-            let elapsed = (now_epoch_ms() - last_used_ms.load(Ordering::Acquire)).max(0);
-            let remain = (idle_ms - elapsed).max(1) as u64;
-            match tokio::time::timeout(Duration::from_millis(remain), server.connect()).await {
-                Ok(Ok(())) => true,
-                Ok(Err(_)) => false,
-                Err(_) => break, // 空闲超时自动退出，由 OS 彻底释放内存
+        let connected = {
+            let connect_fut = server.connect();
+            tokio::pin!(connect_fut);
+            let mut parent_check = tokio::time::interval(Duration::from_secs(2));
+            parent_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            parent_check.tick().await;
+
+            loop {
+                if idle_seconds > 0 {
+                    let elapsed = (now_epoch_ms() - last_used_ms.load(Ordering::Acquire)).max(0);
+                    if elapsed >= idle_ms {
+                        return;
+                    }
+                    let remain = Duration::from_millis((idle_ms - elapsed).max(1) as u64);
+                    tokio::select! {
+                        res = &mut connect_fut => break res.is_ok(),
+                        _ = tokio::time::sleep(remain) => return,
+                        _ = parent_check.tick() => {
+                            if !is_parent_process_alive(expected_parent_pid) {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        res = &mut connect_fut => break res.is_ok(),
+                        _ = parent_check.tick() => {
+                            if !is_parent_process_alive(expected_parent_pid) {
+                                return;
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            server.connect().await.is_ok()
         };
 
         if !connected {
@@ -1337,5 +1382,19 @@ mod tests {
         });
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parent_process_liveness_detects_live_and_exited_pid() {
+        assert!(is_parent_process_alive(std::process::id()));
+        assert!(!is_parent_process_alive(0));
+
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let exited_pid = child.id();
+        let _ = child.wait();
+        assert!(!is_parent_process_alive(exited_pid));
     }
 }

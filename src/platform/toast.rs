@@ -425,12 +425,15 @@ fn ensure_host_thread() {
                 )
                 .unwrap_or_default();
 
+                if host.0.is_null() {
+                    return;
+                }
                 *HOST_HWND.lock().unwrap_or_else(|e| e.into_inner()) = host.0 as isize;
                 // 先消化线程启动前排入的请求
                 let _ = PostMessageW(Some(host), WM_TOAST_ENQUEUE, WPARAM(0), LPARAM(0));
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }

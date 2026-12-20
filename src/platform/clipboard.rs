@@ -72,11 +72,37 @@ pub struct ClipboardBackup {
     pub open_failed: bool,
 }
 
+const CF_OWNERDISPLAY: u32 = 0x0080;
+const CF_DSPBITMAP: u32 = 0x0082;
+const CF_DSPMETAFILEPICT: u32 = 0x0083;
+const CF_DSPENHMETAFILE: u32 = 0x008E;
+const CF_GDIOBJFIRST: u32 = 0x0300;
+const CF_GDIOBJLAST: u32 = 0x03FF;
+
+fn is_gdi_or_non_hglobal_format(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        CF_BITMAP
+            | CF_METAFILEPICT
+            | CF_PALETTE
+            | CF_ENHMETAFILE
+            | CF_OWNERDISPLAY
+            | CF_DSPBITMAP
+            | CF_DSPMETAFILEPICT
+            | CF_DSPENHMETAFILE
+    ) || (CF_GDIOBJFIRST..=CF_GDIOBJLAST).contains(&fmt)
+}
+
 impl ClipboardBackup {
     pub fn is_safe_to_overwrite(&self) -> bool {
         !self.open_failed && !self.has_unbackupable
     }
 
+    pub fn mark_unbackupable(&mut self) {
+        self.has_unbackupable = true;
+    }
+
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.formats.is_empty() && !self.has_unbackupable
     }
@@ -85,7 +111,15 @@ impl ClipboardBackup {
 pub fn backup_clipboard() -> ClipboardBackup {
     let mut backup = ClipboardBackup::default();
     unsafe {
-        if OpenClipboard(None).is_err() {
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
             backup.open_failed = true;
             return backup;
         }
@@ -97,27 +131,27 @@ pub fn backup_clipboard() -> ClipboardBackup {
             if fmt == 0 {
                 break;
             }
-            // GDI 句柄格式无法按 GlobalLock 拷贝；若有 DIB/DIBV5 可无损还原图片，否则标记为不可备份
-            if matches!(fmt, CF_BITMAP | CF_METAFILEPICT | CF_PALETTE | CF_ENHMETAFILE) {
+            // GDI / 非 HGLOBAL 句柄格式无法按 GlobalLock 拷贝；若有 DIB/DIBV5 可无损还原图片，否则标记为不可备份
+            if is_gdi_or_non_hglobal_format(fmt) {
                 if !(fmt == CF_BITMAP && has_dib) {
-                    backup.has_unbackupable = true;
+                    backup.mark_unbackupable();
                 }
                 continue;
             }
+            // 延迟渲染（Office/Photoshop/Chrome）或非 HGLOBAL 格式读取失败时，必须标记为不可备份，防止后续误覆写
             let Ok(handle) = GetClipboardData(fmt) else {
+                backup.mark_unbackupable();
                 continue;
             };
             let hmem = HGLOBAL(handle.0);
             let sz = GlobalSize(hmem);
-            if sz == 0 {
-                continue;
-            }
-            if sz > MAX_BACKUP_BYTES_PER_FMT {
-                backup.has_unbackupable = true;
+            if sz == 0 || sz > MAX_BACKUP_BYTES_PER_FMT {
+                backup.mark_unbackupable();
                 continue;
             }
             let ptr = GlobalLock(hmem) as *const u8;
             if ptr.is_null() {
+                backup.mark_unbackupable();
                 continue;
             }
             let data = std::slice::from_raw_parts(ptr, sz).to_vec();
@@ -129,9 +163,40 @@ pub fn backup_clipboard() -> ClipboardBackup {
     backup
 }
 
-pub fn restore_clipboard(backup: &ClipboardBackup) -> bool {
+fn restore_clipboard_with_ops<E, W, M>(
+    backup: &ClipboardBackup,
+    mut empty_fn: E,
+    mut write_fn: W,
+    mut mark_exclusion_fn: M,
+) -> bool
+where
+    E: FnMut() -> bool,
+    W: FnMut(u32, &[u8]) -> bool,
+    M: FnMut(),
+{
+    if !backup.is_safe_to_overwrite() {
+        return false;
+    }
+    if !empty_fn() {
+        return false;
+    }
+    // 若原剪贴板本就为空，显式 EmptyClipboard 清空临时取词内容后直接成功返回
     if backup.formats.is_empty() {
         return true;
+    }
+    let mut wrote_any = false;
+    for (fmt, bytes) in &backup.formats {
+        if write_fn(*fmt, bytes) {
+            wrote_any = true;
+        }
+    }
+    mark_exclusion_fn();
+    wrote_any
+}
+
+pub fn restore_clipboard(backup: &ClipboardBackup) -> bool {
+    if !backup.is_safe_to_overwrite() {
+        return false;
     }
     for _ in 0..8 {
         unsafe {
@@ -139,19 +204,12 @@ pub fn restore_clipboard(backup: &ClipboardBackup) -> bool {
                 thread::sleep(Duration::from_millis(15));
                 continue;
             }
-            let ok = (|| -> bool {
-                if EmptyClipboard().is_err() {
-                    return false;
-                }
-                let mut wrote_any = false;
-                for (fmt, bytes) in &backup.formats {
-                    if write_clipboard_bytes(*fmt, bytes) {
-                        wrote_any = true;
-                    }
-                }
-                write_history_exclusion_markers();
-                wrote_any
-            })();
+            let ok = restore_clipboard_with_ops(
+                backup,
+                || EmptyClipboard().is_ok(),
+                |fmt, bytes| write_clipboard_bytes(fmt, bytes),
+                || write_history_exclusion_markers(),
+            );
             let _ = CloseClipboard();
             if ok {
                 return true;
@@ -281,4 +339,80 @@ pub fn try_set_clipboard_text_ex(text: &str, exclude_from_history: bool) -> bool
         thread::sleep(Duration::from_millis(15));
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_backup_marks_unbackupable_and_restores_empty_by_clearing() {
+        // 1. GDI / 显示器私有 / 非 HGLOBAL 格式识别
+        assert!(is_gdi_or_non_hglobal_format(CF_BITMAP));
+        assert!(is_gdi_or_non_hglobal_format(CF_OWNERDISPLAY));
+        assert!(is_gdi_or_non_hglobal_format(CF_DSPBITMAP));
+        assert!(is_gdi_or_non_hglobal_format(CF_GDIOBJFIRST));
+        assert!(is_gdi_or_non_hglobal_format(CF_GDIOBJLAST));
+        assert!(!is_gdi_or_non_hglobal_format(CF_UNICODETEXT));
+
+        // 2. 不可备份标记（如延迟渲染读取失败）必须阻断覆写与还原
+        let mut unbackupable = ClipboardBackup::default();
+        unbackupable.mark_unbackupable();
+        assert!(!unbackupable.is_safe_to_overwrite());
+        assert!(!unbackupable.is_empty());
+        let mut touched = false;
+        assert!(!restore_clipboard_with_ops(
+            &unbackupable,
+            || {
+                touched = true;
+                true
+            },
+            |_, _| true,
+            || {},
+        ));
+        assert!(!touched, "unbackupable backup must never empty clipboard");
+
+        // 3. 原剪贴板为空时，还原必须显式调用 EmptyClipboard 清空临时取词内容
+        let empty_backup = ClipboardBackup::default();
+        assert!(empty_backup.is_safe_to_overwrite());
+        assert!(empty_backup.is_empty());
+        let mut emptied = false;
+        let mut writes = 0usize;
+        assert!(restore_clipboard_with_ops(
+            &empty_backup,
+            || {
+                emptied = true;
+                true
+            },
+            |_, _| {
+                writes += 1;
+                true
+            },
+            || {},
+        ));
+        assert!(emptied, "empty original clipboard must be explicitly emptied");
+        assert_eq!(writes, 0);
+
+        // 4. 非空原剪贴板：先清空再写回格式与排除历史标记
+        let mut text_backup = ClipboardBackup::default();
+        text_backup.formats.push((CF_UNICODETEXT, vec![b'A', 0, 0, 0]));
+        let mut emptied2 = false;
+        let mut writes2 = 0usize;
+        let mut marked = false;
+        assert!(restore_clipboard_with_ops(
+            &text_backup,
+            || {
+                emptied2 = true;
+                true
+            },
+            |_, _| {
+                writes2 += 1;
+                true
+            },
+            || marked = true,
+        ));
+        assert!(emptied2);
+        assert_eq!(writes2, 1);
+        assert!(marked);
+    }
 }

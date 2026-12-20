@@ -430,6 +430,12 @@ impl FastGgufReader {
     }
 }
 
+const MAX_GGUF_ARRAY_DEPTH: usize = 64;
+
+fn is_int_scalar_type(t: u32) -> bool {
+    matches!(t, 0..=5 | 10 | 11)
+}
+
 fn scalar_size(t: u32) -> Option<u64> {
     match t {
         0 | 1 | 7 => Some(1),
@@ -441,6 +447,16 @@ fn scalar_size(t: u32) -> Option<u64> {
 }
 
 fn skip_value(r: &mut FastGgufReader, t: u32) -> io::Result<()> {
+    skip_value_depth(r, t, 0)
+}
+
+fn skip_value_depth(r: &mut FastGgufReader, t: u32, depth: usize) -> io::Result<()> {
+    if depth > MAX_GGUF_ARRAY_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gguf array nesting too deep",
+        ));
+    }
     if let Some(sz) = scalar_size(t) {
         return r.skip(sz);
     }
@@ -464,7 +480,7 @@ fn skip_value(r: &mut FastGgufReader, t: u32) -> io::Result<()> {
             return r.skip(total);
         }
         for _ in 0..count {
-            skip_value(r, elem_type)?;
+            skip_value_depth(r, elem_type, depth + 1)?;
         }
         return Ok(());
     }
@@ -481,7 +497,17 @@ fn read_int_scalar(r: &mut FastGgufReader, t: u32) -> io::Result<i32> {
         5 => r.read_i32()?,
         10 => i32::try_from(r.read_u64()?).unwrap_or(0),
         11 => i32::try_from(r.read_i64()?).unwrap_or(0),
-        _ => 0,
+        other => {
+            if let Some(sz) = scalar_size(other) {
+                r.skip(sz)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-integer scalar type {other}"),
+                ));
+            }
+            0
+        }
     })
 }
 
@@ -550,13 +576,13 @@ pub fn read_gguf_metadata(path: &Path) -> Option<GgufHeaderInfo> {
             (8, "general.basename") => info.basename = r.read_string().ok()?,
             (8, "clip.projector_type") => info.projector_type = r.read_string().ok()?,
             (7, "clip.has_vision_encoder") => info.has_vision_encoder = r.read_u8().ok()? != 0,
-            (t, "clip.vision.projection_dim") if scalar_size(t).is_some() => {
+            (t, "clip.vision.projection_dim") if is_int_scalar_type(t) => {
                 info.projection_dim = read_int_scalar(&mut r, t).ok()?;
             }
             (t, k)
                 if k.ends_with(".embedding_length")
                     && !k.starts_with("clip.")
-                    && scalar_size(t).is_some() =>
+                    && is_int_scalar_type(t) =>
             {
                 info.embedding_length = read_int_scalar(&mut r, t).ok()?;
             }
@@ -645,11 +671,29 @@ fn normalize_mmproj_stem(path: &Path) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let joined: String = stem
-        .split(['-', '_', ' '])
-        .filter(|p| !p.is_empty() && !QUANT_SUFFIX_TOKENS.contains(p))
-        .collect();
-    normalize_model_id(&joined)
+    let parts: Vec<&str> = stem.split(['-', '_', ' ']).filter(|p| !p.is_empty()).collect();
+    let mut kept = String::new();
+    let mut i = 0;
+    while i < parts.len() {
+        // 优先匹配多段量化后缀（如 q4_k_xl / q4_k_m / q8_0），避免按 '_' 切分后变成死代码
+        let mut skip = 0;
+        for len in (1..=3).rev() {
+            if i + len <= parts.len() {
+                let cand = parts[i..i + len].join("_");
+                if QUANT_SUFFIX_TOKENS.contains(&cand.as_str()) {
+                    skip = len;
+                    break;
+                }
+            }
+        }
+        if skip > 0 {
+            i += skip;
+        } else {
+            kept.push_str(parts[i]);
+            i += 1;
+        }
+    }
+    normalize_model_id(&kept)
 }
 
 pub fn find_best_matching_mmproj(
@@ -1058,6 +1102,105 @@ mod tests {
 
         let best = find_best_matching_mmproj(&main_qwen, &[mm_gemma.clone(), mm_qwen.clone()], false);
         assert_eq!(best, Some(mm_qwen));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gguf_deeply_nested_array_fails_safely_without_stack_overflow() {
+        let dir = std::env::temp_dir().join(format!("qt_gguf_nest_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("deep_nested.gguf");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+        let k = b"evil.nested";
+        buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k);
+        // 200 层嵌套 GGUF_TYPE_ARRAY(9) of ARRAY(9), count=1
+        for _ in 0..200 {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+        }
+        buf.extend_from_slice(&4u32.to_le_bytes()); // inner u32 array
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(&p, buf).unwrap();
+
+        let info = read_gguf_metadata(&p);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(info.is_none(), "deeply nested array must be rejected safely");
+    }
+
+    #[test]
+    fn mmproj_underscore_quant_suffix_pairing_and_float_projection_dim() {
+        assert_eq!(
+            normalize_mmproj_stem(Path::new("mmproj-Qwen3-VL-4B-Q8_0.gguf")),
+            "qwen3vl4b"
+        );
+        assert_eq!(
+            normalize_mmproj_stem(Path::new("mmproj-Qwen3-VL-4B-UD-Q4_K_XL.gguf")),
+            "qwen3vl4b"
+        );
+        assert_eq!(
+            normalize_mmproj_stem(Path::new("mmproj_Qwen3_VL_4B_Q4_K_M.gguf")),
+            "qwen3vl4b"
+        );
+
+        let dir = std::env::temp_dir().join(format!("qt_gguf_pair_flt_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let main_a = dir.join("Qwen3-VL-4B-Q4_K_M.gguf");
+        let mm_a = dir.join("mmproj-Qwen3-VL-4B-Q8_0.gguf");
+        let mm_b = dir.join("mmproj-Other-VL-2B-F16.gguf");
+        write_test_gguf(
+            &main_a,
+            &[("general.architecture", "qwen3vl")],
+            &[("qwen3vl.embedding_length", 2560)],
+            0,
+        );
+        write_test_gguf(
+            &mm_a,
+            &[("general.architecture", "clip")],
+            &[("clip.vision.projection_dim", 2560)],
+            0,
+        );
+        write_test_gguf(
+            &mm_b,
+            &[("general.architecture", "clip")],
+            &[("clip.vision.projection_dim", 2560)],
+            0,
+        );
+        let matched =
+            find_best_matching_mmproj(&main_a, &[mm_b.clone(), mm_a.clone()], false);
+        assert_eq!(matched.as_deref(), Some(mm_a.as_path()));
+
+        // FLOAT32 类型的 clip.vision.projection_dim 必须正确推进流游标，不破坏后续 KV 读取
+        let p_flt = dir.join("clip_float.gguf");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        let k1 = b"clip.vision.projection_dim";
+        buf.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k1);
+        buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+        buf.extend_from_slice(&2560.0f32.to_le_bytes());
+        let k2 = b"general.architecture";
+        buf.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k2);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(b"clip");
+        fs::write(&p_flt, buf).unwrap();
+
+        let info = read_gguf_metadata(&p_flt).expect("FLOAT32 projection_dim must not desync");
+        assert_eq!(info.architecture, "clip");
 
         let _ = fs::remove_dir_all(&dir);
     }

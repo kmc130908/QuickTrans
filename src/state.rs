@@ -50,6 +50,7 @@ pub struct AppRuntime {
     pub downloader: Arc<DownloadQueueService>,
     pub native_tx: Sender<NativeEvent>,
     pub bridge_cmd_tx: Mutex<Option<std::sync::mpsc::Sender<BridgeCommand>>>,
+    hotkeys_suspended: std::sync::atomic::AtomicBool,
     model_scan_cache: Mutex<Option<CachedModelScan>>,
 }
 
@@ -97,6 +98,7 @@ impl AppRuntime {
             downloader,
             native_tx,
             bridge_cmd_tx: Mutex::new(None),
+            hotkeys_suspended: std::sync::atomic::AtomicBool::new(false),
             model_scan_cache: Mutex::new(None),
         }))
     }
@@ -398,7 +400,33 @@ impl AppRuntime {
         *self.bridge_cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
+    pub fn set_hotkeys_suspended(&self, suspended: bool) {
+        let prev = self
+            .hotkeys_suspended
+            .swap(suspended, std::sync::atomic::Ordering::AcqRel);
+        if suspended {
+            if !prev
+                && let Some(tx) = self
+                    .bridge_cmd_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+            {
+                let _ = tx.send(BridgeCommand::SuspendHotkeys);
+            }
+        } else if prev {
+            let cfg = self.config_snapshot();
+            self.apply_hotkeys_from_config(&cfg);
+        }
+    }
+
     pub fn apply_hotkeys_from_config(&self, cfg: &AppConfig) {
+        if self
+            .hotkeys_suspended
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if let Some(tx) = self
             .bridge_cmd_tx
             .lock()
@@ -696,6 +724,31 @@ pub fn is_windows_dark_mode() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::parse_app_config_json;
+    use std::sync::Barrier;
+
+    fn new_test_runtime(dir: &Path, config_path: PathBuf, init_cfg: AppConfig) -> Arc<AppRuntime> {
+        let (tx, _rx) = async_channel::unbounded();
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        Arc::new(AppRuntime {
+            base_dir: dir.to_path_buf(),
+            config_path,
+            history_path: dir.join("history.json"),
+            ocr_history_path: dir.join("ocr_history.json"),
+            config: Mutex::new(init_cfg),
+            tokio,
+            engine: Arc::new(LlamaEngineManager::new(dir.to_path_buf(), "gpu")),
+            local_infer_lock: Arc::new(tokio::sync::Mutex::new(())),
+            downloader: Arc::new(DownloadQueueService::new(dir.to_path_buf())),
+            native_tx: tx,
+            bridge_cmd_tx: Mutex::new(None),
+            hotkeys_suspended: std::sync::atomic::AtomicBool::new(false),
+            model_scan_cache: Mutex::new(None),
+        })
+    }
 
     #[test]
     fn save_failure_does_not_overwrite_in_memory_config() {
@@ -705,30 +758,12 @@ mod tests {
         let bad_config_path = dir.join("config_is_dir");
         fs::create_dir_all(&bad_config_path).unwrap();
 
-        let (tx, _rx) = async_channel::unbounded();
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let init_cfg = AppConfig {
             hotkey: "Ctrl+Q".into(),
             popup_opacity: 1.0,
             ..Default::default()
         };
-        let rt = AppRuntime {
-            base_dir: dir.clone(),
-            config_path: bad_config_path,
-            history_path: dir.join("history.json"),
-            ocr_history_path: dir.join("ocr_history.json"),
-            config: Mutex::new(init_cfg.clone()),
-            tokio,
-            engine: Arc::new(LlamaEngineManager::new(dir.clone(), "gpu")),
-            local_infer_lock: Arc::new(tokio::sync::Mutex::new(())),
-            downloader: Arc::new(DownloadQueueService::new(dir.clone())),
-            native_tx: tx,
-            bridge_cmd_tx: Mutex::new(None),
-            model_scan_cache: Mutex::new(None),
-        };
+        let rt = new_test_runtime(&dir, bad_config_path, init_cfg.clone());
 
         let mut next = init_cfg.clone();
         next.hotkey = "Alt+X".into();
@@ -742,6 +777,147 @@ mod tests {
             "update_config must propagate save error"
         );
         assert_eq!(rt.config_snapshot().hotkey, "Ctrl+Q");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// §6.2 并发回归测试（主断言）：`save_full_config` 与 `update_config` 并发时，
+    /// 磁盘反序列化结果必须严格等于内存快照。
+    ///
+    /// 修复前的 `save_full_config` 是「① 无锁快照 → ② 写盘 → ③ 覆盖内存」三段式，
+    /// `update_config` 若完整插进 ②③ 之间，会出现「内存是 next、磁盘是 update_config 的结果」
+    /// 的撕裂。修复后两者都把「读 → 改 → 写盘 → 覆盖内存」整段收在同一把锁里，交叉不可能发生。
+    ///
+    /// 若日后有人为「缩短锁持有时间」把 `save_to` 挪出临界区，本测试会失败。
+    #[test]
+    fn concurrent_full_save_and_update_never_tear_memory_and_disk() {
+        let dir = std::env::temp_dir().join(format!("qt_state_race_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let rt = new_test_runtime(&dir, config_path.clone(), AppConfig::default());
+        rt.update_config(|c| c.hotkey = "Ctrl+Q".into()).unwrap();
+
+        const ROUNDS: usize = 120;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let rt_a = rt.clone();
+        let bar_a = barrier.clone();
+        let path_a = config_path.clone();
+        let saver = std::thread::spawn(move || {
+            for i in 0..ROUNDS {
+                // next 取自本轮起跑前的快照，刻意不含本轮 update_config 的修改
+                let mut next = rt_a.config_snapshot();
+                next.theme = if i % 2 == 0 { "dark".into() } else { "light".into() };
+                bar_a.wait(); // 同步起跑，最大化交叉概率
+                rt_a.save_full_config(next).unwrap();
+                bar_a.wait(); // 本轮双方均已返回，此刻无在途操作
+                let mem = rt_a.config_snapshot();
+                let mut disk = parse_app_config_json(&fs::read_to_string(&path_a).unwrap()).unwrap();
+                disk.normalize();
+                assert_eq!(
+                    mem, disk,
+                    "第 {i} 轮内存与磁盘配置撕裂（save_to 是否被移出锁外？）"
+                );
+            }
+        });
+
+        let rt_b = rt.clone();
+        let bar_b = barrier.clone();
+        let updater = std::thread::spawn(move || {
+            for i in 0..ROUNDS {
+                bar_b.wait();
+                rt_b.update_config(|c| c.popup_opacity = 0.60 + (i as f64) * 0.001)
+                    .unwrap();
+                bar_b.wait();
+            }
+        });
+
+        saver.join().unwrap();
+        updater.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 附加保险：两个线程并发 `update_config` 修改不同字段时，两边修改都必须保留。
+    /// （`update_config` 本身一直持锁读改写，此测试防它日后被改坏。）
+    #[test]
+    fn concurrent_update_config_preserves_both_field_changes() {
+        let dir = std::env::temp_dir().join(format!("qt_state_upd_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = new_test_runtime(&dir, dir.join("config.json"), AppConfig::default());
+
+        const ROUNDS: usize = 120;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let rt_a = rt.clone();
+        let bar_a = barrier.clone();
+        let a = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                bar_a.wait();
+                rt_a.update_config(|c| c.theme = "dark".into()).unwrap();
+            }
+        });
+
+        let rt_b = rt.clone();
+        let bar_b = barrier.clone();
+        let b = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                bar_b.wait();
+                rt_b.update_config(|c| c.ui_skin = "capsule".into()).unwrap();
+            }
+        });
+
+        a.join().unwrap();
+        b.join().unwrap();
+
+        let cfg = rt.config_snapshot();
+        assert_eq!(cfg.theme, "dark", "并发 update_config 丢失了 theme 修改");
+        assert_eq!(cfg.ui_skin, "capsule", "并发 update_config 丢失了 ui_skin 修改");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_suspend_defers_reload_until_resume_with_latest_config() {
+        let dir = std::env::temp_dir().join(format!("qt_state_hk_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = new_test_runtime(&dir, dir.join("config.json"), AppConfig::default());
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        rt.set_bridge_cmd_tx(cmd_tx);
+
+        // 进入热键框录制态：下发 SuspendHotkeys，避免自身热键抢占按键
+        rt.set_hotkeys_suspended(true);
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            BridgeCommand::SuspendHotkeys
+        ));
+
+        // 录制态下保存新热键（含 Ctrl++ 与互换），配置应已落盘但不立即重载热键
+        let mut next = rt.config_snapshot();
+        next.hotkey = "Ctrl++".into();
+        next.ocr_hotkey = "Alt+C".into();
+        next.ocr_copy_hotkey = "Alt+S".into();
+        rt.save_full_config(next).unwrap();
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "ReloadHotkeys must stay deferred while recording hotkeys"
+        );
+
+        // 离开热键框/窗口失焦恢复：立即下发包含最新热键的 ReloadHotkeys
+        rt.set_hotkeys_suspended(false);
+        match cmd_rx.try_recv().unwrap() {
+            BridgeCommand::ReloadHotkeys {
+                translate,
+                ocr,
+                ocr_copy,
+                ..
+            } => {
+                assert_eq!(translate, "Ctrl++");
+                assert_eq!(ocr, "Alt+C");
+                assert_eq!(ocr_copy, "Alt+S");
+            }
+            other => panic!("expected ReloadHotkeys on resume, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

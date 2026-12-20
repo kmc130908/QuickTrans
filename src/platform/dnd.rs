@@ -290,13 +290,16 @@ pub fn classify_fullscreen(
         return FullscreenKind::None;
     }
     if VIDEO_OR_BROWSER.contains(&proc.as_str()) {
-        return if covers_monitor || is_d3d_exclusive {
+        // 浏览器/播放器必须满足覆盖整屏且无边框（或当前前景窗本身处于 D3D 独占覆盖整屏），
+        // 避免副屏无任务栏 / 自动隐藏任务栏下的普通最大化带边框浏览器被误判为全屏视频
+        return if covers_monitor && (is_borderless || is_d3d_exclusive) {
             FullscreenKind::Video
         } else {
             FullscreenKind::None
         };
     }
-    if is_d3d_exclusive && !SHELL_OR_PRODUCTIVITY.contains(&proc.as_str()) {
+    // 多屏下 QUNS_RUNNING_D3D_FULL_SCREEN 为系统全局状态，必须同时校验当前前景窗口覆盖所在屏幕
+    if is_d3d_exclusive && covers_monitor && !SHELL_OR_PRODUCTIVITY.contains(&proc.as_str()) {
         return FullscreenKind::Game;
     }
     if covers_monitor && is_borderless && !SHELL_OR_PRODUCTIVITY.contains(&proc.as_str()) {
@@ -820,5 +823,37 @@ mod tests {
             evaluate_dnd_decision(&cfg, "BlockedApp.exe", FullscreenKind::Game),
             DndDecision::Blacklist(_)
         ));
+    }
+
+    #[test]
+    fn maximized_browser_and_non_covering_d3d_window_not_blocked() {
+        // 副屏无任务栏 / 自动隐藏任务栏下的普通最大化带边框浏览器不得误判为全屏视频
+        assert_eq!(
+            classify_fullscreen("msedge.exe", true, false, false),
+            FullscreenKind::None
+        );
+        assert_eq!(
+            classify_fullscreen("chrome.exe", true, false, false),
+            FullscreenKind::None
+        );
+        // 真正无边框全屏（F11 / 全屏播放器）仍正确识别为全屏视频
+        assert_eq!(
+            classify_fullscreen("msedge.exe", true, true, false),
+            FullscreenKind::Video
+        );
+        // 多屏场景：屏幕 1 在跑 D3D 全屏，屏幕 2 的普通非全屏前景窗口（covers_monitor=false）不得被连坐拦截
+        assert_eq!(
+            classify_fullscreen("msedge.exe", false, false, true),
+            FullscreenKind::None
+        );
+        assert_eq!(
+            classify_fullscreen("Discord.exe", false, false, true),
+            FullscreenKind::None
+        );
+        // 当前前景窗口本身处于 D3D 独占且覆盖屏幕时，正常判定为游戏/视频全屏
+        assert_eq!(
+            classify_fullscreen("YuanShen.exe", true, false, true),
+            FullscreenKind::Game
+        );
     }
 }

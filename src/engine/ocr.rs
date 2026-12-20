@@ -49,7 +49,36 @@ pub fn png_bytes_to_data_url(png_bytes: &[u8]) -> String {
     format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&scaled))
 }
 
-/// 系统 OCR 图像预处理：小图 2x 放大、超大图归一、四周采样背景色补 16px 留白，提升 WinRT OCR 识别率
+const OCR_MIN_WINRT_EDGE: u32 = 40;
+const OCR_BASE_PAD: u32 = 16;
+
+/// 计算系统 OCR 等比缩放后的目标尺寸（长边上限 2400px，严禁宽高独立 clamp 造成畸变）
+fn compute_ocr_resize_dims(w: u32, h: u32) -> Option<(u32, u32, FilterType)> {
+    let longest = w.max(h);
+    if longest == 0 {
+        return None;
+    }
+    let scale = if w < 320 || h < 80 {
+        2.0_f64.min(2400.0 / longest as f64)
+    } else if longest > 2400 {
+        2400.0 / longest as f64
+    } else {
+        return None;
+    };
+    if (scale - 1.0).abs() < 1e-6 {
+        return None;
+    }
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    let filter = if scale > 1.0 {
+        FilterType::CatmullRom
+    } else {
+        FilterType::Triangle
+    };
+    Some((nw, nh, filter))
+}
+
+/// 系统 OCR 图像预处理：小图等比放大、超大图等比归一、四周采样背景色补白（满足 WinRT >=40px 要求），提升识别率
 pub fn preprocess_for_system_ocr(png_bytes: &[u8]) -> Vec<u8> {
     let Ok(mut img) = image::load_from_memory(png_bytes) else {
         return png_bytes.to_vec();
@@ -59,19 +88,12 @@ pub fn preprocess_for_system_ocr(png_bytes: &[u8]) -> Vec<u8> {
         return png_bytes.to_vec();
     }
 
-    // 1. 小字/窄条截图 2x 放大；超大截图长边归一到 2400px
-    if w < 320 || h < 80 {
-        let nw = (w * 2).min(2400);
-        let nh = (h * 2).min(2400);
-        img = img.resize_exact(nw, nh, FilterType::CatmullRom);
-    } else if w.max(h) > 2400 {
-        let scale = 2400.0 / w.max(h) as f64;
-        let nw = ((w as f64 * scale).round() as u32).max(1);
-        let nh = ((h as f64 * scale).round() as u32).max(1);
-        img = img.resize_exact(nw, nh, FilterType::Triangle);
+    // 1. 严格等比缩放（避免 3840x50 等超宽/超高窄条截图发生宽高比畸变）
+    if let Some((nw, nh, filter)) = compute_ocr_resize_dims(w, h) {
+        img = img.resize_exact(nw, nh, filter);
     }
 
-    // 2. 四角平均色填充 16px 边距，避免贴边文字漏检
+    // 2. 四角平均色填充留白（基础 16px，必要时补足到 WinRT 最小 40x40 尺寸，绝不拉伸内容）
     let rgba = img.to_rgba8();
     let (rw, rh) = rgba.dimensions();
     let corners = [
@@ -85,9 +107,10 @@ pub fn preprocess_for_system_ocr(png_bytes: &[u8]) -> Vec<u8> {
         (sum / 4) as u8
     };
     let bg = Rgba([avg(0), avg(1), avg(2), 255]);
-    let pad = 16u32;
-    let mut canvas = RgbaImage::from_pixel(rw + pad * 2, rh + pad * 2, bg);
-    image::imageops::overlay(&mut canvas, &rgba, pad as i64, pad as i64);
+    let pad_x = OCR_BASE_PAD.max(OCR_MIN_WINRT_EDGE.saturating_sub(rw).div_ceil(2));
+    let pad_y = OCR_BASE_PAD.max(OCR_MIN_WINRT_EDGE.saturating_sub(rh).div_ceil(2));
+    let mut canvas = RgbaImage::from_pixel(rw + pad_x * 2, rh + pad_y * 2, bg);
+    image::imageops::overlay(&mut canvas, &rgba, pad_x as i64, pad_y as i64);
 
     let mut out = Cursor::new(Vec::new());
     if DynamicImage::ImageRgba8(canvas)
@@ -317,5 +340,34 @@ mod tests {
         let scaled = downscale_png_max_edge(&buf.into_inner(), 1600);
         let decoded = image::load_from_memory(&scaled).unwrap();
         assert_eq!(decoded.dimensions(), (1600, 800));
+    }
+
+    #[test]
+    fn preprocess_for_system_ocr_preserves_aspect_ratio_on_ultra_wide_and_tall_strips() {
+        let (nw, nh, _) = compute_ocr_resize_dims(3840, 50).expect("3840x50 should resize");
+        assert_eq!((nw, nh), (2400, 31));
+        let in_ratio = 3840.0 / 50.0;
+        let out_ratio = nw as f64 / nh as f64;
+        let distortion = (in_ratio / out_ratio).max(out_ratio / in_ratio);
+        assert!(distortion < 1.02, "content distortion={distortion:.3}x");
+
+        let (tw, th, _) = compute_ocr_resize_dims(50, 3840).expect("50x3840 should resize");
+        assert_eq!((tw, th), (31, 2400));
+
+        // 端到端校验 3840x50：等比缩到 2400x31 后四周补 16px 背景留白 -> 2432x63
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(3840, 50, Rgba([255, 255, 255, 255])));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        let processed = preprocess_for_system_ocr(&buf.into_inner());
+        let decoded = image::load_from_memory(&processed).unwrap();
+        assert_eq!(decoded.dimensions(), (2432, 63));
+
+        // 极窄 3840x10 通过补白达到 WinRT 最小 40px 高度，不拉伸内容
+        let thin = DynamicImage::ImageRgba8(RgbaImage::from_pixel(3840, 10, Rgba([255, 255, 255, 255])));
+        let mut thin_buf = Cursor::new(Vec::new());
+        thin.write_to(&mut thin_buf, ImageFormat::Png).unwrap();
+        let thin_processed = preprocess_for_system_ocr(&thin_buf.into_inner());
+        let thin_decoded = image::load_from_memory(&thin_processed).unwrap();
+        assert_eq!(thin_decoded.dimensions(), (2432, 40));
     }
 }

@@ -93,6 +93,7 @@ pub struct SettingsWindow {
     capsule_toast: Option<(SharedString, bool)>,
     capsule_toast_gen: u64,
     hotkey_probe_cache: RefCell<HashMap<String, Option<(String, bool)>>>,
+    focused_hotkey_slot: Option<usize>,
     voices: Vec<speech::VoiceEntry>,
     voices_refreshing: bool,
     tts_natural_fallback_notice: bool,
@@ -736,28 +737,57 @@ impl SettingsWindow {
         );
 
         // 订阅全部文本 InputState 变更：停手 350ms 防抖或失焦/回车立即自动保存
-        for hk_entity in [&hk_translate, &hk_ocr, &hk_ocr_copy, &hk_replace] {
+        // 热键框获得焦点期间临时挂起本软件自身全局热键，避免录制/互换时被自身热键拦截
+        for (slot, hk_entity) in [&hk_translate, &hk_ocr, &hk_ocr_copy, &hk_replace]
+            .into_iter()
+            .enumerate()
+        {
             subs.push(cx.subscribe_in(
                 hk_entity,
                 window,
-                |this, _, ev: &InputEvent, window, cx| {
+                move |this, _, ev: &InputEvent, window, cx| {
                     if this.suppress_input_dirty {
                         return;
                     }
                     match ev {
+                        InputEvent::Focus => {
+                            this.focused_hotkey_slot = Some(slot);
+                            this.rt.set_hotkeys_suspended(true);
+                            cx.notify();
+                        }
                         InputEvent::Change => {
                             this.hotkey_probe_cache.borrow_mut().clear();
                             this.schedule_debounced_save(cx);
                         }
-                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        InputEvent::Blur => {
+                            if this.focused_hotkey_slot == Some(slot) {
+                                this.focused_hotkey_slot = None;
+                            }
                             this.hotkey_probe_cache.borrow_mut().clear();
                             this.commit_auto_save(Some(window), cx);
+                            if this.focused_hotkey_slot.is_none() {
+                                this.rt.set_hotkeys_suspended(false);
+                            }
+                            cx.notify();
                         }
-                        _ => {}
+                        InputEvent::PressEnter { .. } => {
+                            this.focused_hotkey_slot = None;
+                            this.hotkey_probe_cache.borrow_mut().clear();
+                            this.commit_auto_save(Some(window), cx);
+                            this.rt.set_hotkeys_suspended(false);
+                            cx.notify();
+                        }
                     }
                 },
             ));
         }
+        subs.push(cx.observe_window_activation(window, |this, window, _cx| {
+            if !window.is_window_active() {
+                this.rt.set_hotkeys_suspended(false);
+            } else if this.focused_hotkey_slot.is_some() {
+                this.rt.set_hotkeys_suspended(true);
+            }
+        }));
         for txt_entity in [
             &blacklist_input,
             &api_profile_name,
@@ -831,10 +861,12 @@ impl SettingsWindow {
         window.on_window_should_close(cx, move |_window, cx| {
             let _ = weak_close.update(cx, |view, cx| {
                 view.close_preview_popup(cx);
-                // 关闭设置页前立即刷盘尚未落盘的防抖输入改动
+                view.focused_hotkey_slot = None;
+                // 关闭设置页前立即刷盘尚未落盘的防抖输入改动，并恢复全局热键注册
                 if view.save_state == AutoSaveState::Pending {
                     view.commit_auto_save(None, cx);
                 }
+                view.rt.set_hotkeys_suspended(false);
             });
             true
         });
@@ -868,6 +900,7 @@ impl SettingsWindow {
             capsule_toast: None,
             capsule_toast_gen: 0,
             hotkey_probe_cache: RefCell::new(HashMap::new()),
+            focused_hotkey_slot: None,
             voices: Vec::new(),
             voices_refreshing: false,
             tts_natural_fallback_notice: false,
@@ -1375,7 +1408,21 @@ impl SettingsWindow {
     ) {
         self.debounce_gen = self.debounce_gen.wrapping_add(1);
         self.pull_inputs_into_draft(cx);
+        let hotkey_slots = [
+            (self.draft.hotkey.as_str(), false),
+            (self.draft.ocr_hotkey.as_str(), false),
+            (self.draft.ocr_copy_hotkey.as_str(), true),
+            (self.draft.replace_hotkey.as_str(), false),
+        ];
+        let hotkeys_valid = crate::platform::hotkey::validate_hotkey_slots(&hotkey_slots).is_ok();
         let mut candidate = self.draft.clone();
+        if !hotkeys_valid {
+            // 热键尚处于无效/裸键/两步互换暂态重复状态时，不覆盖上次有效热键，也不下发坏热键重载
+            candidate.hotkey = self.last_saved.hotkey.clone();
+            candidate.ocr_hotkey = self.last_saved.ocr_hotkey.clone();
+            candidate.ocr_copy_hotkey = self.last_saved.ocr_copy_hotkey.clone();
+            candidate.replace_hotkey = self.last_saved.replace_hotkey.clone();
+        }
         candidate.normalize();
         if candidate == self.last_saved {
             if self.save_state == AutoSaveState::Pending {
@@ -1589,6 +1636,12 @@ impl SettingsWindow {
         })
         .detach();
         cx.notify();
+    }
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        self.rt.set_hotkeys_suspended(false);
     }
 }
 

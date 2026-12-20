@@ -1096,19 +1096,25 @@ impl TranslatePopup {
                 Some(guard)
             };
 
-            rt_bg.engine.begin_translate_lease(15 * 60);
+            let _lease = rt_bg.engine.acquire_translate_lease(
+                15 * 60,
+                cfg.active_unload_policy(),
+                cfg.prewarm_model,
+            );
             let local_url = if is_api {
                 String::new()
             } else {
                 match rt_bg.ensure_local_engine().await {
                     Ok((url, _)) => url,
                     Err(err) => {
-                        rt_bg.engine.end_translate_lease();
                         let _ = tx.send(TranslateEvent::Error(err));
                         return;
                     }
                 }
             };
+            if tx.is_closed() {
+                return;
+            }
 
             translator::run_translate(
                 text,
@@ -1120,7 +1126,6 @@ impl TranslatePopup {
                 tx,
             )
             .await;
-            rt_bg.engine.end_translate_lease();
         });
 
         self.consume_stream(my_gen, raw_source, rx, cx);
@@ -1155,22 +1160,27 @@ impl TranslatePopup {
             }
             let _ = tx.send(TranslateEvent::Started);
 
-            rt_bg.engine.begin_translate_lease(15 * 60);
+            let _lease = rt_bg.engine.acquire_translate_lease(
+                15 * 60,
+                cfg.active_unload_policy(),
+                cfg.prewarm_model,
+            );
             match rt_bg.ensure_local_engine().await {
                 Ok((url, _)) => {
-                    translator::run_vision_translate(data_url, cfg, url, tx).await;
+                    if !tx.is_closed() {
+                        translator::run_vision_translate(data_url, cfg, url, tx).await;
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(TranslateEvent::Error(err));
                 }
             }
-            rt_bg.engine.end_translate_lease();
         });
 
         self.consume_stream(my_gen, String::new(), rx, cx);
     }
 
-    /// 100ms 批量刷新流式缓冲（遵循 §4.2 低开销渲染原则，避免每个 token 触发全窗重绘）
+    /// 100ms 批量刷新流式缓冲：避免每个 token 触发全窗重绘（低开销渲染原则）
     fn consume_stream(
         &self,
         my_gen: u64,

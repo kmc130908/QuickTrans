@@ -274,7 +274,56 @@ pub fn extract_exe_from_zip(zip_path: &Path, target_exe_path: &Path) -> Result<(
     res
 }
 
-/// 下载新版本到 `base_dir\QuickTrans.exe.new`（支持断点续传、SHA256 校验、ZIP 解包与 PE `MZ` 校验）
+/// 将版本号清洗为安全文件名片段（仅保留 ASCII 字母/数字/`.`/`-`/`_`）
+fn sanitize_version_for_filename(version: &str) -> String {
+    let cleaned: String = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
+}
+
+fn update_temp_part_path(base_dir: &Path, version: &str, expect_zip: bool) -> PathBuf {
+    let ver = sanitize_version_for_filename(version);
+    let suffix = if expect_zip { "zip.part" } else { "new.part" };
+    base_dir.join(format!("QuickTrans-{ver}.exe.{suffix}"))
+}
+
+fn cleanup_stale_update_parts(base_dir: &Path, keep_path: &Path) {
+    let Ok(rd) = fs::read_dir(base_dir) else {
+        return;
+    };
+    let keep_name = keep_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+    for entry in rd.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_legacy = name == "quicktrans.exe.zip.part" || name == "quicktrans.exe.new.part";
+        let is_versioned = name.starts_with("quicktrans-")
+            && (name.ends_with(".exe.zip.part") || name.ends_with(".exe.new.part"));
+        if (is_legacy || is_versioned) && Some(name) != keep_name {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// 下载新版本到 `base_dir\QuickTrans.exe.new`（支持带版本号断点续传、SHA256 校验、ZIP 解包与 PE `MZ` 校验）
 pub async fn download_update<F>(
     info: &UpdateInfo,
     base_dir: &Path,
@@ -285,11 +334,11 @@ where
 {
     let target = base_dir.join("QuickTrans.exe.new");
     let expect_zip = is_zip_url(&info.url);
-    let temp = if expect_zip {
-        base_dir.join("QuickTrans.exe.zip.part")
-    } else {
-        base_dir.join("QuickTrans.exe.new.part")
-    };
+    let temp = update_temp_part_path(base_dir, &info.version, expect_zip);
+    let base_clean = base_dir.to_path_buf();
+    let keep_clean = temp.clone();
+    let _ = tokio::task::spawn_blocking(move || cleanup_stale_update_parts(&base_clean, &keep_clean))
+        .await;
 
     let client = reqwest::Client::builder()
         .user_agent(BROWSER_USER_AGENT)
@@ -393,14 +442,30 @@ where
             return Err("下载断点越界（HTTP 416）".into());
         }
 
-        let append = if existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
-            true
-        } else {
-            if !status.is_success() {
-                return Err(format!("更新服务器返回 HTTP {}", status.as_u16()));
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        let append = match downloader::decide_resume_action(status, existing, content_range) {
+            downloader::ResumeResponseAction::Append => true,
+            downloader::ResumeResponseAction::OverwriteFromZero => {
+                if !status.is_success() {
+                    return Err(format!("更新服务器返回 HTTP {}", status.as_u16()));
+                }
+                existing = 0;
+                false
             }
-            existing = 0;
-            false
+            downloader::ResumeResponseAction::Mismatch => {
+                let del = temp_path.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_file(&del);
+                })
+                .await;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err("断点续传 Content-Range 偏移不匹配，已清理缓存".into());
+            }
         };
 
         let content_len = resp.content_length().unwrap_or(0);
@@ -468,18 +533,31 @@ fn build_apply_update_batch_script(
     exe: &Path,
     old_exe: &Path,
     new_exe: &Path,
+    wait_pid: Option<u32>,
     launch_after: bool,
 ) -> String {
     let exe_esc = escape_batch_percent(exe);
     let old_esc = escape_batch_percent(old_exe);
     let new_esc = escape_batch_percent(new_exe);
+    let wait_pid_block = if let Some(pid) = wait_pid.filter(|&p| p > 0) {
+        format!(
+            "for /L %%i in (1,1,30) do (\r\n\
+    tasklist /FI \"PID eq {pid}\" /NH /FO CSV 2>nul | findstr /C:\",\\\"{pid}\\\",\" >nul\r\n\
+    if errorlevel 1 goto :pid_gone\r\n\
+    ping -n 2 127.0.0.1 >nul\r\n\
+)\r\n\
+:pid_gone\r\n"
+        )
+    } else {
+        String::new()
+    };
     let launch_line = if launch_after {
-        format!("start \"\" \"{exe_esc}\"\r\n")
+        format!("start \"\" \"{exe_esc}\" --after-update\r\n")
     } else {
         String::new()
     };
     let rollback_launch_line = if launch_after {
-        format!("    if exist \"{exe_esc}\" start \"\" \"{exe_esc}\"\r\n")
+        format!("    if exist \"{exe_esc}\" start \"\" \"{exe_esc}\" --after-update\r\n")
     } else {
         String::new()
     };
@@ -488,10 +566,11 @@ fn build_apply_update_batch_script(
         "@echo off\r\n\
 setlocal DisableDelayedExpansion\r\n\
 chcp 65001 >nul\r\n\
+{wait_pid_block}\
 for /L %%i in (1,1,5) do (\r\n\
-    ping -n 2 127.0.0.1 >nul\r\n\
     if exist \"{exe_esc}\" move /y \"{exe_esc}\" \"{old_esc}\" >nul 2>nul\r\n\
     if not exist \"{exe_esc}\" goto :apply\r\n\
+    ping -n 2 127.0.0.1 >nul\r\n\
 )\r\n\
 if exist \"{exe_esc}\" goto :cleanup\r\n\
 :apply\r\n\
@@ -508,8 +587,8 @@ del /f /q \"{old_esc}\" >nul 2>nul\r\n\
     )
 }
 
-/// 启动隐藏批处理脚本：轮询等待本进程释放句柄（最长 ~5 秒）→ 当前 exe 改名 `.old`
-/// → `.new` 覆盖原路径（若失败则自动将 `.old` 回滚回原路径）→ 重启并清理 `.old`
+/// 启动隐藏批处理脚本：先显式轮询等待旧进程 PID 彻底退出（最长 ~30 秒，避免 NTFS 允许重命名运行中 exe 引发“双杀”）
+/// → 当前 exe 改名 `.old` → `.new` 覆盖原路径（失败自动回滚 `.old`）→ 带 `--after-update` 重启并清理 `.old`
 pub fn apply_and_restart(base_dir: &Path) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -523,7 +602,8 @@ pub fn apply_and_restart(base_dir: &Path) -> bool {
     old_os.push(".old");
     let old_exe = PathBuf::from(old_os);
 
-    let script = build_apply_update_batch_script(&exe, &old_exe, &new_exe, true);
+    let script =
+        build_apply_update_batch_script(&exe, &old_exe, &new_exe, Some(std::process::id()), true);
     let script_path = std::env::temp_dir().join(format!(
         "qt_apply_update_{}_{}.cmd",
         std::process::id(),
@@ -693,7 +773,7 @@ mod tests {
         let missing_new = dir.join("QuickTrans.exe.new");
         fs::write(&exe, b"original-v3.1.0-binary").unwrap();
 
-        let script = build_apply_update_batch_script(&exe, &old_exe, &missing_new, false);
+        let script = build_apply_update_batch_script(&exe, &old_exe, &missing_new, None, false);
         let script_path = dir.join("rollback_test.cmd");
         fs::write(&script_path, script.as_bytes()).unwrap();
 
@@ -713,7 +793,7 @@ mod tests {
         // 再测正常替换成功路径（同样在带 `%OS%` 的目录内）
         let valid_new = dir.join("QuickTrans.exe.new");
         fs::write(&valid_new, b"upgraded-v3.1.1-binary").unwrap();
-        let ok_script = build_apply_update_batch_script(&exe, &old_exe, &valid_new, false);
+        let ok_script = build_apply_update_batch_script(&exe, &old_exe, &valid_new, None, false);
         let ok_script_path = dir.join("upgrade_ok_test.cmd");
         fs::write(&ok_script_path, ok_script.as_bytes()).unwrap();
         let ok_status = std::process::Command::new("cmd.exe")
@@ -727,6 +807,180 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"upgraded-v3.1.1-binary");
         assert!(!old_exe.exists());
         assert!(!valid_new.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_batch_script_waits_for_old_pid_before_replacing() {
+        let exe = Path::new(r"D:\QuickTrans\QuickTrans.exe");
+        let old_exe = Path::new(r"D:\QuickTrans\QuickTrans.exe.old");
+        let new_exe = Path::new(r"D:\QuickTrans\QuickTrans.exe.new");
+        let script = build_apply_update_batch_script(exe, old_exe, new_exe, Some(42424), true);
+
+        let wait_pos = script
+            .find("tasklist /FI \"PID eq 42424\"")
+            .expect("script must poll old PID via tasklist");
+        let move_pos = script
+            .find("move /y \"D:\\QuickTrans\\QuickTrans.exe\" \"D:\\QuickTrans\\QuickTrans.exe.old\"")
+            .expect("script must move exe to .old");
+        assert!(wait_pos < move_pos, "PID wait must happen before renaming exe");
+        assert!(script.contains(":pid_gone"));
+        assert!(script.contains("findstr /C:\",\\\"42424\\\",\""));
+        assert!(script.contains("--after-update"));
+
+        // 真实拉起一个短暂子进程，验证脚本确实等待该 PID 退出后才完成替换
+        let dir = std::env::temp_dir().join(format!("qt_upd_pid_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let test_exe = dir.join("QuickTrans.exe");
+        let test_old = dir.join("QuickTrans.exe.old");
+        let test_new = dir.join("QuickTrans.exe.new");
+        fs::write(&test_exe, b"old-bin").unwrap();
+        fs::write(&test_new, b"new-bin").unwrap();
+
+        let mut dummy = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "ping -n 3 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let dummy_pid = dummy.id();
+        let live_script =
+            build_apply_update_batch_script(&test_exe, &test_old, &test_new, Some(dummy_pid), false);
+        let script_path = dir.join("wait_pid.cmd");
+        fs::write(&script_path, live_script.as_bytes()).unwrap();
+
+        let t0 = Instant::now();
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("cmd.exe")
+            .env("QT_UPD_SCRIPT", &script_path)
+            .raw_arg("/v:on /d /c \"\"!QT_UPD_SCRIPT!\"\"")
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let _ = dummy.wait();
+
+        assert!(status.success());
+        assert!(
+            elapsed >= Duration::from_millis(1200),
+            "script returned too early ({elapsed:?}) without waiting for live PID"
+        );
+        assert_eq!(fs::read(&test_exe).unwrap(), b"new-bin");
+        assert!(!test_old.exists());
+        assert!(!test_new.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_part_path_is_versioned_and_cleans_stale_parts() {
+        let dir = std::env::temp_dir().join(format!("qt_upd_verpart_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_312 = update_temp_part_path(&dir, "v3.1.2", true);
+        let p_320 = update_temp_part_path(&dir, "3.2.0", true);
+        let p_exe = update_temp_part_path(&dir, "3.2.0", false);
+        let p_bad = update_temp_part_path(&dir, "../3.2/rc1", true);
+
+        assert_ne!(p_312, p_320);
+        assert_eq!(p_312.file_name().unwrap(), "QuickTrans-3.1.2.exe.zip.part");
+        assert_eq!(p_320.file_name().unwrap(), "QuickTrans-3.2.0.exe.zip.part");
+        assert_eq!(p_exe.file_name().unwrap(), "QuickTrans-3.2.0.exe.new.part");
+        assert_eq!(p_bad.parent(), Some(dir.as_path()));
+
+        let legacy_zip = dir.join("QuickTrans.exe.zip.part");
+        let legacy_new = dir.join("QuickTrans.exe.new.part");
+        let keep_unrelated = dir.join("config.json");
+        fs::write(&p_312, b"old").unwrap();
+        fs::write(&p_320, b"cur").unwrap();
+        fs::write(&legacy_zip, b"leg1").unwrap();
+        fs::write(&legacy_new, b"leg2").unwrap();
+        fs::write(&keep_unrelated, b"{}").unwrap();
+
+        cleanup_stale_update_parts(&dir, &p_320);
+
+        assert!(!p_312.exists());
+        assert!(!legacy_zip.exists());
+        assert!(!legacy_new.exists());
+        assert!(p_320.exists());
+        assert!(keep_unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updater_resume_checks_content_range_and_handles_200_overwrite() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("qt_upd_range_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+
+            // 1. 服务端返回 206 但 Content-Range 起始偏移不匹配（bytes 0-9/10 != existing 4）
+            //    -> 必须丢弃损坏 .part 并重新从 0 下载
+            let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr1 = listener1.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                // Attempt 1: 故意返回错位 206
+                if let Ok((mut s, _)) = listener1.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = b"NEW_CLEAN!";
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                }
+                // Attempt 2: 无 Range，正常返回 200 OK
+                if let Ok((mut s, _)) = listener1.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = b"NEW_CLEAN!";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                }
+            });
+            let temp1 = dir.join("QuickTrans-3.2.0.exe.zip.part");
+            fs::write(&temp1, b"OLD_").unwrap();
+            download_file_with_resume(&client, &format!("http://{addr1}/u.zip"), &temp1, &|_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&temp1).unwrap(), b"NEW_CLEAN!");
+
+            // 2. 服务端忽略 Range 直接返回 200 OK -> 必须从 0 覆盖，不能追加拼接
+            let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr2 = listener2.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut s, _)) = listener2.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = b"FRESH_DATA";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                }
+            });
+            let temp2 = dir.join("QuickTrans-3.2.1.exe.zip.part");
+            fs::write(&temp2, b"STALE").unwrap();
+            download_file_with_resume(&client, &format!("http://{addr2}/u.zip"), &temp2, &|_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&temp2).unwrap(), b"FRESH_DATA");
+        });
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -179,12 +179,20 @@ fn load_core_checked<T: for<'de> Deserialize<'de>>(path: &Path) -> LoadOutcome<T
     if !path.exists() {
         return LoadOutcome::Loaded(Vec::new());
     }
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return LoadOutcome::Loaded(Vec::new()),
         Err(e) => {
             logger::log(format!("History read failed ({}): {e}", path.display()));
             return LoadOutcome::IoError;
+        }
+    };
+    let raw = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            logger::log(format!("History invalid UTF-8 ({}): {e}", path.display()));
+            backup_corrupt_history(path);
+            return LoadOutcome::Corrupt;
         }
     };
     let content = raw.trim_start_matches('\u{feff}');
@@ -504,6 +512,38 @@ mod tests {
         let ocr = load_ocr_from(&bad_path);
         assert!(ocr.is_empty());
         assert!(dir.join("ocr_history.json.bad").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_history_backs_up_and_recovers_writable() {
+        let dir = std::env::temp_dir().join(format!("qt_hist_gbk_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let hist_path = dir.join("history.json");
+        fs::write(&hist_path, b"[{\"Source\":\"\xbc\xf2\xcc\xe5\xff\xfe\"}]").unwrap();
+        add_to(
+            &hist_path,
+            "hello",
+            "你好",
+            "简体中文",
+            "translate",
+            "local",
+            DEFAULT_MAX_ITEMS,
+        );
+        assert!(dir.join("history.json.bad").exists());
+        let list = load_from(&hist_path);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].source, "hello");
+
+        let ocr_path = dir.join("ocr_history.json");
+        fs::write(&ocr_path, b"[{\"Text\":\"\xff\xfe\x80\"}]").unwrap();
+        add_ocr_to(&ocr_path, "ocr recovered", "系统 OCR", DEFAULT_MAX_ITEMS);
+        assert!(dir.join("ocr_history.json.bad").exists());
+        let ocr_list = load_ocr_from(&ocr_path);
+        assert_eq!(ocr_list.len(), 1);
+        assert_eq!(ocr_list[0].text, "ocr recovered");
 
         let _ = fs::remove_dir_all(&dir);
     }

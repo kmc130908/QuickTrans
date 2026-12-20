@@ -8,7 +8,7 @@ use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
 use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceInformation};
 use windows::Win32::Media::Speech::{
-    ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SPCAT_VOICES, SPF_ASYNC,
+    ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SPCAT_VOICES, SPF_ASYNC, SPF_IS_NOT_XML,
     SPF_PURGEBEFORESPEAK, SPRS_DONE, SPRS_IS_SPEAKING, SPVOICESTATUS, SpObjectTokenCategory,
     SpVoice,
 };
@@ -170,12 +170,45 @@ fn list_sapi5_voices() -> Vec<VoiceEntry> {
 
 fn strip_sapi_prefix(name: &str) -> &str {
     let trimmed = name.trim();
-    if trimmed.len() >= SAPI_PREFIX.len()
-        && trimmed[..SAPI_PREFIX.len()].eq_ignore_ascii_case(SAPI_PREFIX)
+    if let Some(prefix) = trimmed.get(..SAPI_PREFIX.len())
+        && prefix.eq_ignore_ascii_case(SAPI_PREFIX)
+        && let Some(rest) = trimmed.get(SAPI_PREFIX.len()..)
     {
-        trimmed[SAPI_PREFIX.len()..].trim()
+        rest.trim()
     } else {
         trimmed
+    }
+}
+
+fn sapi_speak_flags() -> u32 {
+    (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32
+}
+
+/// 仅当代次仍等于 `my_gen` 时才写入播放器槽位；否则返回 `Err(value)` 由调用方立即释放。
+/// 若槽位内存在旧值，一并经 `Ok(Some(prev))` 返回给调用方在锁外销毁，避免覆盖泄漏。
+fn try_install_player_if_current<T>(
+    slot: &Mutex<Option<T>>,
+    generation: &AtomicU64,
+    my_gen: u64,
+    value: T,
+) -> Result<Option<T>, T> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if generation.load(Ordering::Acquire) != my_gen {
+        return Err(value);
+    }
+    Ok(guard.replace(value))
+}
+
+fn take_player_if_current<T>(
+    slot: &Mutex<Option<T>>,
+    generation: &AtomicU64,
+    my_gen: u64,
+) -> Option<T> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if generation.load(Ordering::Acquire) == my_gen {
+        guard.take()
+    } else {
+        None
     }
 }
 
@@ -879,6 +912,13 @@ fn speak_blocking(
         let _ = synth.Close();
         return Err(format!("设置音频源失败：{e}"));
     }
+    if SPEAK_GEN.load(Ordering::Acquire) != my_gen {
+        let _ = player.Close();
+        let _ = source.Close();
+        let _ = stream.Close();
+        let _ = synth.Close();
+        return Ok(());
+    }
     if let Err(e) = player.Play() {
         let _ = player.Close();
         let _ = source.Close();
@@ -887,9 +927,20 @@ fn speak_blocking(
         return Err(format!("开始播放失败：{e}"));
     }
 
-    {
-        let mut guard = player_slot().lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(player.clone());
+    match try_install_player_if_current(player_slot(), &SPEAK_GEN, my_gen, player.clone()) {
+        Ok(Some(prev)) => {
+            let _ = prev.Pause();
+            let _ = prev.Close();
+        }
+        Ok(None) => {}
+        Err(stale) => {
+            let _ = stale.Pause();
+            let _ = stale.Close();
+            let _ = source.Close();
+            let _ = stream.Close();
+            let _ = synth.Close();
+            return Ok(());
+        }
     }
 
     let mut ever_played = false;
@@ -909,7 +960,20 @@ fn speak_blocking(
         {
             break;
         } else if !ever_played && start.elapsed() > STARTUP_TIMEOUT {
-            stop();
+            if SPEAK_GEN
+                .compare_exchange(
+                    my_gen,
+                    my_gen.wrapping_add(1),
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                SPEAKING.store(false, Ordering::Release);
+                let _ = take_player_if_current(player_slot(), &SPEAK_GEN, my_gen.wrapping_add(1));
+            }
+            let _ = player.Pause();
+            let _ = player.Close();
             let _ = source.Close();
             let _ = stream.Close();
             let _ = synth.Close();
@@ -921,10 +985,7 @@ fn speak_blocking(
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    if let Ok(mut guard) = player_slot().lock()
-        && SPEAK_GEN.load(Ordering::Acquire) == my_gen
-        && let Some(p) = guard.take()
-    {
+    if let Some(p) = take_player_if_current(player_slot(), &SPEAK_GEN, my_gen) {
         let _ = p.Close();
     }
     let _ = source.Close();
@@ -980,7 +1041,7 @@ fn speak_via_sapi5(
             let _ = unsafe { sp_voice.SetRate(sapi_rate) };
 
             let wide: Vec<u16> = text_owned.encode_utf16().chain(std::iter::once(0)).collect();
-            let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
+            let flags = sapi_speak_flags();
             unsafe { sp_voice.Speak(PCWSTR(wide.as_ptr()), flags, None) }
                 .map_err(|e| format!("SAPI5 启动朗读失败：{e}"))?;
 
@@ -1101,5 +1162,41 @@ Example: She ate an `apple`.";
         let plain = "你好，**世界**！  这是测试。";
         assert!(!has_dictionary_structure(plain));
         assert_eq!(sanitize_for_speech(plain), "你好，世界！ 这是测试。");
+    }
+
+    #[test]
+    fn strip_sapi_prefix_handles_non_ascii_voice_names() {
+        assert_eq!(strip_sapi_prefix("微软晓晓"), "微软晓晓");
+        assert_eq!(format_voice_short_label("微软晓晓"), "微软晓晓");
+        assert_eq!(strip_sapi_prefix("[SAPI5] 微软晓晓"), "微软晓晓");
+        assert_eq!(strip_sapi_prefix("[sapi5] 微软晓晓"), "微软晓晓");
+        assert_eq!(format_voice_short_label("[SAPI5] 微软晓晓"), "微软晓晓");
+        assert_eq!(strip_sapi_prefix("日本語ボイス"), "日本語ボイス");
+    }
+
+    #[test]
+    fn sapi_flags_include_not_xml_and_slot_guard_prevents_stale_overwrite() {
+        let flags = sapi_speak_flags();
+        assert_ne!(flags & (SPF_ASYNC.0 as u32), 0);
+        assert_ne!(flags & (SPF_PURGEBEFORESPEAK.0 as u32), 0);
+        assert_ne!(flags & (SPF_IS_NOT_XML.0 as u32), 0);
+
+        let slot: Mutex<Option<&'static str>> = Mutex::new(None);
+        let generation = AtomicU64::new(1);
+
+        // 代次匹配：成功写入
+        assert_eq!(try_install_player_if_current(&slot, &generation, 1, "p1"), Ok(None));
+        // 新朗读推进代次并写入 p2，应返回被替换的 p1 供锁外释放
+        generation.store(2, Ordering::Release);
+        assert_eq!(try_install_player_if_current(&slot, &generation, 2, "p2"), Ok(Some("p1")));
+        // 过期代次 1 试图写入 stale：必须拒绝并原样返回，且不得覆盖 p2
+        assert_eq!(
+            try_install_player_if_current(&slot, &generation, 1, "stale_p1"),
+            Err("stale_p1")
+        );
+        // 过期代次 1 试图释放槽位：不得误清 p2
+        assert_eq!(take_player_if_current(&slot, &generation, 1), None);
+        // 当前代次 2 才能正常取出释放
+        assert_eq!(take_player_if_current(&slot, &generation, 2), Some("p2"));
     }
 }

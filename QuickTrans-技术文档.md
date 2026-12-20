@@ -1,15 +1,15 @@
-# QuickTrans 技术文档（v3.1.1 Rust + GPUI 原生架构）
+# QuickTrans 技术文档（v3.1.2 Rust + GPUI 原生架构）
 
-> 最后更新：2026-12-16 ｜ 适用版本：3.1.1 ｜ 作者：kmc130908
+> 最后更新：2026-12-20 ｜ 适用版本：3.1.2 ｜ 作者：kmc130908
 > 源码：`D:\QuickTrans-Dev\rust-gpui` ｜ 安装目录：`D:\QuickTrans` ｜ 公开仓库：https://github.com/kmc130908/QuickTrans
-> 历史变更见 `CHANGELOG.md`；用户说明见 `README.md`。v3.1.1 在 v3.1.0 纯 Rust `ort` 内置离线 OCR、冻结桌面截屏、多浮窗与实时自动保存架构基础上，完成配置并发锁收口与写盘错误态胶囊提示、DPAPI 加密失败保护、损坏配置 `.bad` 滚动备份、自动更新脚本失败回滚与精准解包、离线 OCR 命名管道 PID/白名单加固，以及后台非阻塞卸载与模型扫描缓存优化。
+> 历史变更见 `CHANGELOG.md`；用户说明见 `README.md`。v3.1.2 在 v3.1.1 基础上完成全链路稳定性专项加固（Batch 1–4 及真机热键/替换防重入修复）：涵盖 SAPI5/GGUF/非 UTF-8 配置历史/日志防重入/WinRT 等比补白、PID 等待重启与 `Content-Range` 续传校验、翻译租约 RAII/`onPopupClose` 与 OCR 子进程 Job Object 托管、替换翻译全链路防重入、设置页热键组合录制/一键互换/挂起恢复，以及多屏免打扰与 Win32 钩子/句柄缓存加固。
 
 ---
 
 ## 0. 架构速览与核心特性
 
 - **技术栈**：Rust 2024 + `gpui-kit` 0.13（Direct3D 11 / DirectComposition 硬件加速）+ `ort` 2.0（动态加载 `onnxruntime.dll` 离线 PP-OCR）+ `tokio` + `reqwest` (`rustls-tls`) + `windows` 0.61 Win32/WinRT/COM 原生绑定 + `tray-icon`（已彻底移除未使用的 `muda` 依赖）。
-- **零 .NET 运行时部署**：`cargo build --release` 产出原生 `QuickTrans.exe`（`opt-level = "s"` + `lto = "thin"` + `strip = "symbols"`），离线 OCR 由 `QuickTrans.exe --ocr-worker` 子进程按需动态加载 `onnxruntime.dll` 完成，彻底摆脱 `.NET 8` 依赖；版本号统一取自 `Cargo.toml`（`3.1.1`，纯数字 SemVer，兼容旧版 C# `Version.TryParse` 无缝在线升级）。
+- **零 .NET 运行时部署**：`cargo build --release` 产出原生 `QuickTrans.exe`（`opt-level = "s"` + `lto = "thin"` + `strip = "symbols"`），离线 OCR 由 `QuickTrans.exe --ocr-worker` 子进程按需动态加载 `onnxruntime.dll` 完成，彻底摆脱 `.NET 8` 依赖；版本号统一取自 `Cargo.toml`（`3.1.2`，纯数字 SemVer，兼容旧版 C# `Version.TryParse` 无缝在线升级）。
 - **单进程多窗口 + 闲置内存回收**：主进程按需创建/销毁 GPUI 窗口（翻译浮窗、设置中心、历史记录、组件下载中心、首次引导、GPUI 自绘托盘菜单），所有窗口关闭后按配置延迟（默认 60 秒，支持立即/10s/30s/1m/5m）自动执行 `SetProcessWorkingSetSizeEx` 回收工作集内存，待机工作集可回落至 1 MB 以下。
 - **本地推理与多模态调度**：
   - 内置 `llama-server` 生命周期管理（绑定 Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 防孤儿进程），支持 Vulkan GPU 自动加速（NVIDIA / AMD / Intel）与 CPU 兜底；`probe_gpu()` 带 4 秒超时与设备行解析（型号 + 可用显存）。
@@ -30,10 +30,10 @@
 | 模块路径 | 行数 | 职责说明 |
 |---|---:|---|
 | `main.rs` | 1696 | `--ocr-worker` 早期拦截、单实例互斥量、CLI 参数解析、GPUI `WindowRegistry` 多浮窗/辅助窗调度、3 秒延时截图、空闲内存回收与 `NativeEvent` 事件总线 |
-| `state.rs` | 748 | `AppRuntime` 全局运行时：单 `Mutex` 原子配置读写与错误传播、模型目录时间戳扫描缓存、引擎按需加载与秒切、非阻塞闲置卸载、托盘快照构建 |
+| `state.rs` | 850 | `AppRuntime` 全局运行时：单 `Mutex` 原子配置读写与错误传播、模型目录时间戳扫描缓存、引擎按需加载与秒切、非阻塞闲置卸载、托盘快照构建、§6.2 并发撕裂回归测试 |
 | `styles.rs` | 266 | 3 套皮肤（`Win11Fluent` / `ShadcnCompact` / `SoftCapsule`）× 深浅色 `Palette`、全局字体缩放与 GPUI 主题同步 |
 | `win_bridge.rs` | 2491 | 独立 Win32 后台桥接线程：托盘图标与点击事件、4 组全局热键、双击 `Ctrl+C` 监听、按需 `Esc` 低级钩子（防穿透）、多屏混合 DPI 错位定位、几何遮挡检测与 DWM 圆角 |
-| `core/config.rs` | 1369 | `AppConfig`（100% 兼容 PascalCase JSON）、Windows DPAPI 加密（失败中止不降级）、显式 `null` 清理、损坏 `.bad-YYYYMMDD-HHMMSS` 滚动 3 份备份与 Toast、`MoveFileExW` 原子替换 |
+| `core/config.rs` | 1295 | `AppConfig`（100% 兼容 PascalCase JSON）、Windows DPAPI 加密（失败中止不降级）、显式 `null` 清理、损坏 `.bad-YYYYMMDD-HHMMSS` 滚动 3 份备份与 Toast、`MoveFileExW` 原子替换 |
 | `core/manifest.rs` | 1106 | 内置组件清单：纯文本 9 款、视觉一体 11 款、离线 OCR 9 款、OCR 引擎包，均配双镜像与 SHA-256 |
 | `core/downloader.rs` | 782 | 异步后台下载队列：断点续传（`.part`）、暂停/取消清理、SHA-256 校验、Zip Slip 安全解压 |
 | `core/updater.rs` | 733 | `version.json` 双源拉取、SemVer 比较、压缩包精准主程序提取/PE 校验、`%` 路径转义与失败自动回滚重启批处理 |
@@ -74,7 +74,7 @@
 ## 2. 构建、测试与发版命令
 
 ```powershell
-# 开发检查、风格修复与全量单元测试（当前 61 项，含 5 国 i18n 834 键审计、DPAPI 失败拦截、.bad 滚动备份、更新回滚、OCR 管道白名单等）
+# 开发检查、风格修复与全量单元测试（当前 95 项，含 5 国 i18n 834 键审计、DPAPI 失败拦截、.bad 滚动备份、更新 PID 等待/回滚/Content-Range 校验、OCR 管道白名单与超时保护、§6.2 配置并发撕裂回归、替换翻译全链路防重入与设置页热键录制/互换校验等）
 cd D:\QuickTrans-Dev\rust-gpui
 cargo check
 cargo test
@@ -112,3 +112,34 @@ cargo build --release
 - **§6.27 朗读按钮高对比态与多浮窗互斥**：朗读进行中按钮保持主题强调色底 + 高对比前景，任意浮窗启动新朗读时自动同步重置其余浮窗的朗读状态。
 - **§6.28 零常驻热键占用探测**：设置页热键冲突检测须跳过本进程当前已注册的热键，通过瞬时 `RegisterHotKey` + 立即 `UnregisterHotKey` 探测外部占用，绝不遗留常驻测试热键。
 - **§6.29 压缩包防路径穿越与更新包精准匹配回滚**：所有 ZIP 解压必须拦截 `..`、根路径与盘符前缀（防 Zip Slip）；在线更新包仅精确匹配 `QuickTrans.exe` / `quicktrans-gpui.exe`（严禁回退取任意 `.exe`）并校验 PE `MZ` 头与体积，批处理替换失败时自动把 `.old` 回滚回原路径。
+
+---
+
+## 7. 待办技术债（暂不排期，想做时再开）
+
+### §7.1 UI 层硬编码中文未走 i18n（169 行）
+
+**现状**（2026-12-16 统计）：5 国语言已支持，但以下 8 个 UI 文件仍有**未经 `i18n::t()` 的硬编码中文字符串**，英文/日文/韩文用户会看到「中文状态栏 + 本国语言译文」的混合界面：
+
+| 文件 | 含硬编码中文的行数 | 典型内容 |
+|---|---:|---|
+| `ui/popup.rs` | 41 | `"正在识别图片中的文字…"`、`"正在连接翻译引擎…"`、`"翻译失败：{err}"`、`"请求出错，请检查设置或模型状态"` |
+| `ui/settings/ocr_tts.rs` | 29 | OCR 与朗读页文案 |
+| `ui/settings/general.rs` | 27 | 常规与热键页文案 |
+| `ui/settings/engine.rs` | 19 | 模型与引擎页文案 |
+| `ui/settings/api.rs` | 18 | 在线接口页文案 |
+| `ui/components.rs` | 15 | 组件与下载中心文案 |
+| `ui/settings/mod.rs` | 12 | 设置中心宿主文案 |
+| `ui/settings/about.rs` | 8 | 关于与更新页文案 |
+| **合计** | **169** | |
+
+**为什么现有测试抓不到**：`core/i18n.rs` 的 `all_referenced_i18n_keys_in_src_exist_in_all_five_locales` 只校验「被 `i18n::t()` 引用的键在 5 国语言表里都存在」，对**从未走 `i18n::t()` 的硬编码字符串完全无感知**，因此测试全绿也不代表 i18n 完整。
+
+**要做时的建议顺序**：
+
+1. **先冻结（几分钟，防继续增长）**：给 `core/i18n.rs` 加一条反向审计测试——扫描 `ui/**` 中不含 `i18n::t(` 的行里的 CJK 字符串，命中即 fail。**务必同时提供逃生舱**（如行内 `// i18n-ignore` 标记或独立白名单文件），否则日常新增一句中文提示就会被迫同步改 5 份 JSON，反而拖慢迭代；也可先只对 `ui/popup.rs`（用户每天看到的状态/错误文案）生效，其余页面继续自由迭代。
+2. **再分批抽取**：优先级 `ui/popup.rs` > 设置页 > 组件页。`rust-gpui/assets/i18n/zh-CN.json` 已有 834 键、约 62 KB，扩展成本低。
+3. 抽取时注意：`theme` / `ui_skin` 等字段值不属于文案，不要误抽；错误信息里的动态部分（`{err}`）应保留模板占位符。
+
+**影响评估**：纯体验问题，不影响功能、安全与稳定性，因此不阻塞发版。
+

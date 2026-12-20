@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -16,7 +16,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_DISABLED, DWMNCRENDERINGPOLICY, DWMWA_BORDER_COLOR,
-    DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
+    DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
@@ -43,16 +43,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HHOOK, HICON, HTCLOSE, HTMINBUTTON,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    IsIconic, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LR_LOADFROMFILE,
-    LR_SHARED, LoadImageW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SIZE_RESTORED, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_BORDER,
+    IsIconic, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LR_DEFAULTCOLOR,
+    LR_LOADFROMFILE, LR_SHARED, LoadImageW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SIZE_RESTORED, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN,
+    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -148,6 +147,8 @@ pub enum BridgeCommand {
         replace: String,
         double_ctrl_c: bool,
     },
+    /// 临时挂起全部全局热键（设置页录制热键期间避免软件自身抢占按键）
+    SuspendHotkeys,
     RefreshTray(TrayMenuSnapshot),
 }
 
@@ -189,16 +190,25 @@ const HOTKEY_ID_TRANSLATE: i32 = 0x5154;
 const HOTKEY_ID_OCR: i32 = 0x5155;
 const HOTKEY_ID_OCR_COPY: i32 = 0x5156;
 const HOTKEY_ID_REPLACE: i32 = 0x5157;
+const ALL_HOTKEY_IDS: [i32; 4] = [
+    HOTKEY_ID_TRANSLATE,
+    HOTKEY_ID_OCR,
+    HOTKEY_ID_OCR_COPY,
+    HOTKEY_ID_REPLACE,
+];
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 10;
 const WM_BRIDGE_QUIT: u32 = WM_APP + 11;
 const WM_SET_ESC_HOOK: u32 = WM_APP + 12;
 const WM_ACTIVATE_INSTANCE: u32 = WM_APP + 13;
+const TIMER_ID_ESC_SWALLOW_EXPIRE: usize = 0x5154_0010;
+const ESC_SWALLOW_TTL_MS: u64 = 800;
 const SUBCLASS_ID_NOACTIVATE: usize = 0x5154_0001;
 const SUBCLASS_ID_AUX_WINDOW: usize = 0x5154_0002;
 
 static UNPINNED_POPUP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DELAYED_OCR_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SWALLOW_NEXT_ESC_UP: AtomicBool = AtomicBool::new(false);
+/// `SWALLOW_NEXT_ESC_UP` 截止单调时间戳（毫秒；0 表示未激活；超过 800ms 自动失效，防丢 KEYUP 导致永久卡死）
+static SWALLOW_ESC_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static POPUP_TOPMOST_YIELDED: AtomicBool = AtomicBool::new(false);
 static AUX_OPENING_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -207,6 +217,8 @@ static CLIPBOARD_LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ESC_SENDER: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static BRIDGE_EVENT_TX: OnceLock<Sender<NativeEvent>> = OnceLock::new();
 static BRIDGE_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
+static BRIDGE_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BRIDGE_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static ESC_HOOK_RAW: Mutex<isize> = Mutex::new(0);
 static POPUP_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
@@ -617,6 +629,19 @@ fn get_visible_window_rect(hwnd: HWND) -> Option<RECT> {
         {
             return None;
         }
+        // 过滤 DWM cloaked 的隐形 UWP / 虚拟桌面窗口，避免误触发浮窗遮挡自动关闭
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
         let mut rect = RECT::default();
         let dwm_ok = DwmGetWindowAttribute(
             hwnd,
@@ -665,20 +690,73 @@ pub fn is_popup_covered_by_window(popup_hwnd: isize, fg_hwnd: isize, threshold: 
     ratio >= threshold
 }
 
-fn sync_esc_hook_state() {
-    let need = UNPINNED_POPUP_COUNT.load(Ordering::Acquire) > 0
+fn arm_esc_swallow_at(now_ms: u64) {
+    let until = now_ms.saturating_add(ESC_SWALLOW_TTL_MS).max(1);
+    SWALLOW_ESC_UNTIL_MS.store(until, Ordering::Release);
+}
+
+fn clear_esc_swallow() {
+    SWALLOW_ESC_UNTIL_MS.store(0, Ordering::Release);
+}
+
+fn is_esc_swallow_active_at(now_ms: u64) -> bool {
+    let until = SWALLOW_ESC_UNTIL_MS.load(Ordering::Acquire);
+    if until == 0 {
+        return false;
+    }
+    if now_ms >= until {
+        let _ = SWALLOW_ESC_UNTIL_MS.compare_exchange(
+            until,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        return false;
+    }
+    true
+}
+
+fn consume_esc_swallow_at(now_ms: u64) -> bool {
+    let until = SWALLOW_ESC_UNTIL_MS.swap(0, Ordering::AcqRel);
+    until != 0 && now_ms < until
+}
+
+fn should_esc_hook_be_installed_at(now_ms: u64) -> bool {
+    UNPINNED_POPUP_COUNT.load(Ordering::Acquire) > 0
         || DELAYED_OCR_ACTIVE.load(Ordering::Acquire)
-        || SWALLOW_NEXT_ESC_UP.load(Ordering::Acquire);
+        || is_esc_swallow_active_at(now_ms)
+}
+
+fn sync_esc_hook_state() {
+    // 仅发唤醒信号，桥接线程在 WM_SET_ESC_HOOK 中直接读取最新原子状态决定挂/卸，避免多线程 wparam 乱序错位
     let raw = BRIDGE_MSG_HWND.load(Ordering::Acquire);
     if raw != 0 {
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(raw as *mut _)),
                 WM_SET_ESC_HOOK,
-                WPARAM(if need { 1 } else { 0 }),
+                WPARAM(0),
                 LPARAM(0),
             );
         }
+    }
+}
+
+fn cleanup_hwnd_caches(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Some(ime_map) = SAVED_IME_HIMC.get() {
+        ime_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd_raw);
+    }
+    if let Some(dwm_map) = DWM_DARK_CACHE.get() {
+        dwm_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd_raw);
     }
 }
 
@@ -1706,6 +1784,7 @@ unsafe extern "system" fn aux_window_subclass_proc(
         }
         WM_NCDESTROY => {
             unregister_aux_hwnd(hwnd);
+            cleanup_hwnd_caches(hwnd.0 as isize);
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(aux_window_subclass_proc), uid_subclass);
             }
@@ -1785,6 +1864,7 @@ unsafe extern "system" fn no_activate_subclass_proc(
         }
         WM_NCDESTROY => {
             unregister_popup_hwnd(hwnd);
+            cleanup_hwnd_caches(hwnd.0 as isize);
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(no_activate_subclass_proc), uid_subclass);
             }
@@ -1916,10 +1996,14 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             if kb.vkCode == VK_ESCAPE.0 as u32 {
+                let now_ms = monotonic_now_ms();
                 if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                    if SWALLOW_NEXT_ESC_UP.swap(false, Ordering::AcqRel) {
+                    if consume_esc_swallow_at(now_ms) {
                         sync_esc_hook_state();
                         return LRESULT(1);
+                    }
+                    if !should_esc_hook_be_installed_at(now_ms) {
+                        sync_esc_hook_state();
                     }
                 } else {
                     let has_unpinned = UNPINNED_POPUP_COUNT.load(Ordering::Acquire) > 0;
@@ -1928,15 +2012,19 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         let fg = unsafe { GetForegroundWindow().0 as isize };
                         // 遵循 §6.5：设置页/历史窗/下载中心/欢迎页在前台时，不吞 Esc 也不关浮窗
                         if delayed_ocr || !is_quicktrans_aux_foreground(fg) {
-                            SWALLOW_NEXT_ESC_UP.store(true, Ordering::Release);
+                            arm_esc_swallow_at(now_ms);
                             if let Some(tx) = ESC_SENDER.get() {
                                 let _ = tx.try_send(NativeEvent::EscapePressed);
                             }
+                            sync_esc_hook_state();
                             return LRESULT(1);
                         }
-                    } else if SWALLOW_NEXT_ESC_UP.load(Ordering::Acquire) {
-                        // 长按 Esc 尚未松手时的连发 KEYDOWN 一并吞掉，防止穿透到前台窗口
+                    } else if is_esc_swallow_active_at(now_ms) {
+                        // 长按 Esc 尚未松手时的连发 KEYDOWN 一并吞掉（800ms 内有效），防止穿透到前台窗口
                         return LRESULT(1);
+                    } else {
+                        // 吞键窗口已超时过期，异步触发卸载钩子且放行本次无关 Esc
+                        sync_esc_hook_state();
                     }
                 }
             }
@@ -1975,9 +2063,31 @@ fn load_tray_icon(style: i32, custom_path: &str) -> Option<tray_icon::Icon> {
     tray_icon::Icon::from_rgba(rgba, 32, 32).ok()
 }
 
+/// 先全量解绑全部热键 ID，再统一注册新组合：确保互换两组热键（如 Alt+Q <-> Alt+W）不会互相占用失败
+fn apply_hotkey_batch<U, R>(
+    slots: &[(i32, &str, &str)],
+    mut unregister: U,
+    mut register: R,
+) -> Vec<String>
+where
+    U: FnMut(i32),
+    R: FnMut(i32, &str) -> bool,
+{
+    for &(id, _, _) in slots {
+        unregister(id);
+    }
+    let mut failed = Vec::new();
+    for &(id, label, spec) in slots {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() && !register(id, trimmed) {
+            failed.push(format!("{label}({trimmed})"));
+        }
+    }
+    failed
+}
+
 fn register_single_hotkey(hwnd: HWND, id: i32, spec: &str) -> bool {
     unsafe {
-        let _ = UnregisterHotKey(Some(hwnd), id);
         if spec.trim().is_empty() {
             return true;
         }
@@ -2008,29 +2118,50 @@ unsafe fn apply_hotkeys_and_clipboard_listener(
         replace
     };
 
-    let mut failed: Vec<String> = Vec::new();
-    if !translate.trim().is_empty() && !register_single_hotkey(hwnd, HOTKEY_ID_TRANSLATE, translate)
-    {
-        failed.push(format!("划词({translate})"));
-    } else if translate.trim().is_empty() {
-        let _ = register_single_hotkey(hwnd, HOTKEY_ID_TRANSLATE, "");
-    }
-    if !ocr.trim().is_empty() && !register_single_hotkey(hwnd, HOTKEY_ID_OCR, ocr) {
-        failed.push(format!("截图({ocr})"));
-    } else if ocr.trim().is_empty() {
-        let _ = register_single_hotkey(hwnd, HOTKEY_ID_OCR, "");
-    }
-    if !ocr_copy.trim().is_empty() && !register_single_hotkey(hwnd, HOTKEY_ID_OCR_COPY, ocr_copy) {
-        failed.push(format!("纯OCR({ocr_copy})"));
-    } else if ocr_copy.trim().is_empty() {
-        let _ = register_single_hotkey(hwnd, HOTKEY_ID_OCR_COPY, "");
-    }
-    if !register_single_hotkey(hwnd, HOTKEY_ID_REPLACE, eff_replace) {
-        failed.push(format!("替换({eff_replace})"));
-    }
+    let slots = [
+        (HOTKEY_ID_TRANSLATE, "划词", translate),
+        (HOTKEY_ID_OCR, "截图", ocr),
+        (HOTKEY_ID_OCR_COPY, "纯OCR", ocr_copy),
+        (HOTKEY_ID_REPLACE, "替换", eff_replace),
+    ];
+    let failed = apply_hotkey_batch(
+        &slots,
+        |id| unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), id);
+        },
+        |id, spec| register_single_hotkey(hwnd, id, spec),
+    );
 
     if !failed.is_empty() {
-        let msg = format!("热键注册被占用：{}", failed.join("、"));
+        let mut invalid = Vec::new();
+        let mut occupied = Vec::new();
+        for &(id, label, spec) in &slots {
+            let trimmed = spec.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tag = format!("{label}({trimmed})");
+            if failed.contains(&tag) {
+                if hotkey::parse_hotkey(trimmed).is_err() {
+                    invalid.push(tag);
+                } else {
+                    let _ = id;
+                    occupied.push(tag);
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        if !invalid.is_empty() {
+            parts.push(format!("热键格式无效：{}", invalid.join("、")));
+        }
+        if !occupied.is_empty() {
+            parts.push(format!("热键注册被占用：{}", occupied.join("、")));
+        }
+        let msg = if parts.is_empty() {
+            format!("热键注册失败：{}", failed.join("、"))
+        } else {
+            parts.join("；")
+        };
         logger::log(&msg);
         let dark = crate::state::is_windows_dark_mode();
         toast::show_toast_categorized("hotkey", msg, 3.0, dark, true);
@@ -2140,6 +2271,11 @@ unsafe extern "system" fn bridge_wnd_proc(
                             double_ctrl_c,
                         );
                     },
+                    BridgeCommand::SuspendHotkeys => unsafe {
+                        for id in ALL_HOTKEY_IDS {
+                            let _ = UnregisterHotKey(Some(hwnd), id);
+                        }
+                    },
                     BridgeCommand::RefreshTray(snap) => {
                         BRIDGE_TRAY.with(|cell| {
                             if let Some(tray) = cell.borrow().as_ref() {
@@ -2156,8 +2292,12 @@ unsafe extern "system" fn bridge_wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_SET_ESC_HOOK => {
-            let want_hook = wparam.0 != 0;
+        WM_SET_ESC_HOOK | WM_TIMER => {
+            if msg == WM_TIMER && wparam.0 != TIMER_ID_ESC_SWALLOW_EXPIRE {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            let now_ms = monotonic_now_ms();
+            let want_hook = should_esc_hook_be_installed_at(now_ms);
             let mut slot = ESC_HOOK_RAW.lock().unwrap_or_else(|e| e.into_inner());
             if want_hook {
                 if *slot == 0 {
@@ -2173,11 +2313,30 @@ unsafe extern "system" fn bridge_wnd_proc(
                         *slot = h.0 as isize;
                     }
                 }
-            } else if *slot != 0 {
-                let h = HHOOK(*slot as *mut _);
-                *slot = 0;
+                // 仅剩 SWALLOW_ESC_UNTIL_MS 维持钩子时，挂一个 850ms 定时器兜底自动卸载
+                if UNPINNED_POPUP_COUNT.load(Ordering::Acquire) == 0
+                    && !DELAYED_OCR_ACTIVE.load(Ordering::Acquire)
+                {
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            TIMER_ID_ESC_SWALLOW_EXPIRE,
+                            (ESC_SWALLOW_TTL_MS as u32) + 50,
+                            None,
+                        );
+                    }
+                }
+            } else {
+                clear_esc_swallow();
                 unsafe {
-                    let _ = UnhookWindowsHookEx(h);
+                    let _ = KillTimer(Some(hwnd), TIMER_ID_ESC_SWALLOW_EXPIRE);
+                }
+                if *slot != 0 {
+                    let h = HHOOK(*slot as *mut _);
+                    *slot = 0;
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
                 }
             }
             return LRESULT(0);
@@ -2261,6 +2420,9 @@ pub fn start_native_bridge(
         }
     }));
 
+    BRIDGE_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    BRIDGE_READY.store(false, Ordering::Release);
+
     let bridge_handle = std::thread::Builder::new()
         .name("qt-win32-bridge".into())
         .spawn(move || unsafe {
@@ -2289,7 +2451,15 @@ pub fn start_native_bridge(
             )
             .unwrap_or_default();
 
+            if msg_hwnd.0.is_null() {
+                logger::log("Failed to create win32 bridge message window; exiting bridge thread");
+                BRIDGE_MSG_HWND.store(0, Ordering::Release);
+                BRIDGE_READY.store(true, Ordering::Release);
+                return;
+            }
+
             BRIDGE_MSG_HWND.store(msg_hwnd.0 as isize, Ordering::Release);
+            BRIDGE_READY.store(true, Ordering::Release);
 
             if let BridgeCommand::ReloadHotkeys {
                 translate,
@@ -2326,10 +2496,12 @@ pub fn start_native_bridge(
             // 消化启动竞态期间积压的指令
             let _ = PostMessageW(Some(msg_hwnd), WM_RELOAD_HOTKEYS, WPARAM(0), LPARAM(0));
 
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            if !BRIDGE_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
 
             BRIDGE_TRAY.with(|cell| {
@@ -2338,10 +2510,11 @@ pub fn start_native_bridge(
             if CLIPBOARD_LISTENER_ACTIVE.swap(false, Ordering::AcqRel) {
                 let _ = RemoveClipboardFormatListener(msg_hwnd);
             }
-            let _ = UnregisterHotKey(Some(msg_hwnd), HOTKEY_ID_TRANSLATE);
-            let _ = UnregisterHotKey(Some(msg_hwnd), HOTKEY_ID_OCR);
-            let _ = UnregisterHotKey(Some(msg_hwnd), HOTKEY_ID_OCR_COPY);
-            let _ = UnregisterHotKey(Some(msg_hwnd), HOTKEY_ID_REPLACE);
+            for id in ALL_HOTKEY_IDS {
+                let _ = UnregisterHotKey(Some(msg_hwnd), id);
+            }
+            let _ = KillTimer(Some(msg_hwnd), TIMER_ID_ESC_SWALLOW_EXPIRE);
+            clear_esc_swallow();
             let hook_raw = {
                 let mut slot = ESC_HOOK_RAW.lock().unwrap_or_else(|e| e.into_inner());
                 let prev = *slot;
@@ -2353,6 +2526,7 @@ pub fn start_native_bridge(
             }
             let _ = DestroyWindow(msg_hwnd);
             BRIDGE_MSG_HWND.store(0, Ordering::Release);
+            BRIDGE_READY.store(true, Ordering::Release);
         });
 
     match bridge_handle {
@@ -2360,6 +2534,7 @@ pub fn start_native_bridge(
             *BRIDGE_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
         }
         Err(e) => {
+            BRIDGE_READY.store(true, Ordering::Release);
             logger::log(format!("Failed to spawn win32 bridge thread: {e}"));
         }
     }
@@ -2367,24 +2542,29 @@ pub fn start_native_bridge(
     cmd_tx
 }
 
-/// 优雅关闭 Win32 后台桥接线程：通知退出消息循环，确保销毁托盘图标、钩子、热键与剪贴板监听
+/// 优雅关闭 Win32 后台桥接线程：联动关闭标志与就绪等待，确保未建窗或建窗失败时也能安全退出不死等
 pub fn shutdown_native_bridge() {
-    let raw = BRIDGE_MSG_HWND.load(Ordering::Acquire);
-    if raw != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(raw as *mut _)),
-                WM_BRIDGE_QUIT,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
-    }
-    if let Some(handle) = BRIDGE_THREAD
+    BRIDGE_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    let handle = BRIDGE_THREAD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+        .take();
+    if let Some(handle) = handle {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !BRIDGE_READY.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let raw = BRIDGE_MSG_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut _)),
+                    WM_BRIDGE_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         let _ = handle.join();
     }
 }
@@ -2487,5 +2667,142 @@ mod tests {
         assert!(image::load_from_memory(&raw).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_batch_unregisters_all_before_register_allowing_swap() {
+        // 模拟 Windows 全局热键表（按组合键唯一占用）
+        let os_table = RefCell::new(HashMap::<i32, hotkey::ParsedHotkey>::new());
+        os_table
+            .borrow_mut()
+            .insert(HOTKEY_ID_TRANSLATE, hotkey::parse_hotkey("Alt+Q").unwrap());
+        os_table
+            .borrow_mut()
+            .insert(HOTKEY_ID_OCR, hotkey::parse_hotkey("Alt+W").unwrap());
+
+        // 互换 Alt+Q <-> Alt+W：先全量解绑再注册必须 0 冲突
+        let swapped = [
+            (HOTKEY_ID_TRANSLATE, "划词", "Alt+W"),
+            (HOTKEY_ID_OCR, "截图", "Alt+Q"),
+            (HOTKEY_ID_OCR_COPY, "纯OCR", ""),
+            (HOTKEY_ID_REPLACE, "替换", "Alt+T"),
+        ];
+        let failed = apply_hotkey_batch(
+            &swapped,
+            |id| {
+                os_table.borrow_mut().remove(&id);
+            },
+            |id, spec| {
+                let Ok(parsed) = hotkey::parse_hotkey(spec) else {
+                    return false;
+                };
+                let mut tbl = os_table.borrow_mut();
+                if tbl.values().any(|&v| v == parsed) {
+                    return false;
+                }
+                tbl.insert(id, parsed);
+                true
+            },
+        );
+        assert!(failed.is_empty(), "swapping hotkeys should not fail: {failed:?}");
+        let tbl = os_table.borrow();
+        assert_eq!(
+            tbl.get(&HOTKEY_ID_TRANSLATE).copied(),
+            Some(hotkey::parse_hotkey("Alt+W").unwrap())
+        );
+        assert_eq!(
+            tbl.get(&HOTKEY_ID_OCR).copied(),
+            Some(hotkey::parse_hotkey("Alt+Q").unwrap())
+        );
+    }
+
+    #[test]
+    fn esc_swallow_expires_after_ttl_and_clears_on_unhook() {
+        UNPINNED_POPUP_COUNT.store(0, Ordering::Release);
+        DELAYED_OCR_ACTIVE.store(false, Ordering::Release);
+        clear_esc_swallow();
+
+        arm_esc_swallow_at(1000);
+        assert!(is_esc_swallow_active_at(1000));
+        assert!(is_esc_swallow_active_at(1799));
+        assert!(should_esc_hook_be_installed_at(1799));
+
+        // 超过 800ms TTL 后自动过期并清零，不再吞后续无关 Esc，且允许卸载钩子
+        assert!(!is_esc_swallow_active_at(1800));
+        assert_eq!(SWALLOW_ESC_UNTIL_MS.load(Ordering::Acquire), 0);
+        assert!(!should_esc_hook_be_installed_at(1800));
+
+        // 正常收到 KEYUP 立即消费并清零
+        arm_esc_swallow_at(2000);
+        assert!(consume_esc_swallow_at(2100));
+        assert!(!is_esc_swallow_active_at(2100));
+
+        // 卸载钩子路径显式清零
+        arm_esc_swallow_at(3000);
+        clear_esc_swallow();
+        assert!(!is_esc_swallow_active_at(3001));
+    }
+
+    #[test]
+    fn cleanup_hwnd_caches_removes_ime_and_dwm_entries() {
+        let fake_hwnd: isize = 0x0012_3456;
+        SAVED_IME_HIMC
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(fake_hwnd, 0x00AB_CDEF);
+        DWM_DARK_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(fake_hwnd, true);
+
+        cleanup_hwnd_caches(fake_hwnd);
+
+        assert!(
+            !SAVED_IME_HIMC
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains_key(&fake_hwnd)
+        );
+        assert!(
+            !DWM_DARK_CACHE
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains_key(&fake_hwnd)
+        );
+    }
+
+    #[test]
+    fn shutdown_native_bridge_does_not_hang_without_window() {
+        // 1. 未启动桥接线程时调用必须立即返回
+        shutdown_native_bridge();
+
+        // 2. 模拟桥接线程尚未建窗（BRIDGE_MSG_HWND == 0）即收到关闭信号（如早期失败或 CreateWindowExW 失败）
+        BRIDGE_MSG_HWND.store(0, Ordering::Release);
+        BRIDGE_READY.store(false, Ordering::Release);
+        BRIDGE_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+
+        let dummy = std::thread::spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !BRIDGE_SHUTDOWN_REQUESTED.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            BRIDGE_READY.store(true, Ordering::Release);
+        });
+        *BRIDGE_THREAD.lock().unwrap() = Some(dummy);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            shutdown_native_bridge();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown_native_bridge hung without message window");
     }
 }
