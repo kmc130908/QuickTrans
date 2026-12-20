@@ -1,5 +1,3 @@
-# QuickTrans v3.1.1
-
 Windows 轻量原生桌面划词翻译工具（**Rust + GPUI + llama.cpp Vulkan + ONNX Runtime**），彻底零 `.NET` 运行时依赖、开箱即用，支持本地离线纯文本/视觉一体大模型、纯 Rust 离线 PP-OCRv5/v6 与多套在线接口，闲置自动回收工作集内存。
 
 ## 主要功能
