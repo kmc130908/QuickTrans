@@ -1,9 +1,9 @@
 {
-  "version": "3.1.1",
-  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.1.1/QuickTrans-3.1.1-win-x64.zip",
-  "zipSha256": "98759994709ce47415f62e4abcf0978c243fdeff395e4e2dc3572d3d0a47032c",
-  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.1.1/QuickTrans-3.1.1-win-x64.zip",
-  "liteZipSha256": "98759994709ce47415f62e4abcf0978c243fdeff395e4e2dc3572d3d0a47032c",
-  "notes": "稳定性与安全收口版：配置并发单锁收口与设置页写盘失败红色胶囊提示；DPAPI 加密异常中止保存（绝不明文降级）与损坏配置 .bad 滚动备份；在线更新支持 % 路径转义、5 秒轮询与失败自动回滚；离线 OCR 命名管道增加父进程 PID 校验与截图路径白名单；后台非阻塞闲置卸载与模型目录扫描缓存，彻底消除设置滑块扫盘卡顿。",
-  "releaseNotes": "稳定性与安全收口版：配置并发单锁收口与设置页写盘失败红色胶囊提示；DPAPI 加密异常中止保存（绝不明文降级）与损坏配置 .bad 滚动备份；在线更新支持 % 路径转义、5 秒轮询与失败自动回滚；离线 OCR 命名管道增加父进程 PID 校验与截图路径白名单；后台非阻塞闲置卸载与模型目录扫描缓存，彻底消除设置滑块扫盘卡顿。"
+  "version": "3.1.2",
+  "zipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.1.2/QuickTrans-3.1.2-win-x64.zip",
+  "zipSha256": "d8374d33901eb4004cae1906b2e7c00a77738676f1e65d5860322a5a67207a47",
+  "liteZipUrl": "https://github.com/kmc130908/QuickTrans/releases/download/v3.1.2/QuickTrans-3.1.2-win-x64.zip",
+  "liteZipSha256": "d8374d33901eb4004cae1906b2e7c00a77738676f1e65d5860322a5a67207a47",
+  "notes": "稳定性专项加固版：修复 SAPI5 非 ASCII 音色名越界/XML 注入/句柄竞态、GGUF 深度栈溢出与 mmproj 配对、非 UTF-8 配置历史恢复及日志防重入；翻译租约 RAII 与 onPopupClose 卸载修复、复读熔断恢复、流式即时中止与 OCR 子进程 Job Object/超时加固；更新脚本按 PID 等待退出、下载代次守卫与 Content-Range 偏移校验；替换翻译全链路防重入、设置页热键组合录制/一键互换/挂起恢复与多屏免打扰修复。",
+  "releaseNotes": "稳定性专项加固版：修复 SAPI5 非 ASCII 音色名越界/XML 注入/句柄竞态、GGUF 深度栈溢出与 mmproj 配对、非 UTF-8 配置历史恢复及日志防重入；翻译租约 RAII 与 onPopupClose 卸载修复、复读熔断恢复、流式即时中止与 OCR 子进程 Job Object/超时加固；更新脚本按 PID 等待退出、下载代次守卫与 Content-Range 偏移校验；替换翻译全链路防重入、设置页热键组合录制/一键互换/挂起恢复与多屏免打扰修复。"
 }
